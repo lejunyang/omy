@@ -86,6 +86,10 @@ pub async fn remote_copy(
     if req.target_place_id != req.source.place_id {
         crate::telegram_cmds::ensure_connected(&reg, &req.target_place_id, &keks).await?;
     }
+    if let Some(source) = reg.get(&req.source.place_id)
+        && let Some(metadata) = source.store.stat(&req.source.path).await.map_err(remote_cmd_error)? {
+        req.source.size = metadata.size.ok_or_else(|| CmdError::code("remote_copy_invalid"))?;
+    }
     validate_request(&reg, &req).await?;
     let target = reg
         .get(&req.target_place_id)
@@ -144,7 +148,7 @@ pub fn retry_copy(
 }
 
 pub(crate) async fn validate_request(reg: &PlaceRegistry, req: &RemoteCopyRequest) -> CmdResult<()> {
-    if req.source.size == 0 || req.target_name.trim().is_empty() {
+    if req.target_name.trim().is_empty() {
         return Err(CmdError::code("remote_copy_invalid"));
     }
     let target = reg
@@ -239,7 +243,8 @@ pub(crate) async fn execute_copy(
     }
 
     let (mut writer, reader) = tokio::io::duplex(PIPE_CAPACITY);
-    let total = req.source.size;
+    let total = source.total_size();
+    if total != req.source.size { return Err(String::from("remote_conflict")); }
     let producer_handle = Arc::clone(handle);
     let app_for_progress = app.clone();
     let xfer_for_progress = Arc::clone(xfer);
@@ -329,7 +334,8 @@ fn remote_code(e: &RemoteError) -> &'static str {
         RemoteError::Unsupported(_) => "remote_unsupported",
         RemoteError::Network(_) => "remote_network",
         RemoteError::Conflict => "remote_conflict",
-        RemoteError::Uncertain(_) | RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",
+        RemoteError::Uncertain(_) => "feishu_uncertain",
+        RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",
     }
 }
 

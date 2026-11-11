@@ -76,7 +76,10 @@ pub async fn remote_place_vaults(
         if e.is_dir {
             continue;
         }
-        let size = e.size.unwrap_or(0);
+        let size = match e.size {
+            Some(size) => size,
+            None => match store.stat(&e.id).await { Ok(Some(meta)) => meta.size.unwrap_or(0), _ => continue },
+        };
         // 只读头部，载荷一个字节都不碰。
         //
         // 这条路径与浏览用的是同一批头部：解锁时走到这里，多半刚刚才浏览过
@@ -178,6 +181,8 @@ pub async fn remote_place_open(
         .get(&place_id)
         .ok_or_else(|| CmdError::code("remote_no_such_place"))?;
     let store = Arc::clone(&place.store);
+    let size = if has_complete_pinned_candidate(&reg, &cache, &place_id, &path, size) { size }
+        else if let Some(meta) = store.stat(&path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(size) } else { size };
     let stable_source = PlaceRegistry::place_source(&place);
 
     // 读完整头部（识别窗口 + 按需补读到 header_len），载荷一个字节都不碰。
@@ -425,6 +430,8 @@ pub async fn remote_decrypt_to_local(
         .get(&place_id)
         .ok_or_else(|| CmdError::code("remote_no_such_place"))?;
     let store = Arc::clone(&place.store);
+    let size = if has_complete_pinned_candidate(&reg, &cache, &place_id, &path, size) { size }
+        else if let Some(meta) = store.stat(&path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(size) } else { size };
     let stable_source = PlaceRegistry::place_source(&place);
 
     let header = fetch_full_header(
@@ -567,10 +574,13 @@ pub(crate) async fn build_remote_source_with_cache(
     let store = Arc::clone(&place.store);
     let source_ref = PlaceRegistry::place_source(&place)
         .ok_or_else(|| CmdError::code("remote_source_unidentified"))?;
+    // 已有完整永久副本时不先 stat 联网，否则“离线保留”会被新驱动破坏。
+    let pinned = cache.as_ref().is_some_and(|c| c.has_pinned_candidate(&source_ref, &req.path, req.size));
+    let size = if pinned { req.size } else if let Some(meta) = store.stat(&req.path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(req.size) } else { req.size };
     let header = fetch_full_header(
         store.as_ref(),
         &req.path,
-        req.size,
+        size,
         cache.as_ref(),
         &req.place_id,
         Some(&source_ref),
@@ -591,7 +601,7 @@ pub(crate) async fn build_remote_source_with_cache(
         req.place_id.clone(),
         req.path.clone(),
         &header,
-        req.size,
+        size,
         cache.clone(),
         rt.clone(),
     ) {
@@ -600,7 +610,7 @@ pub(crate) async fn build_remote_source_with_cache(
             store,
             req.place_id.clone(),
             req.path.clone(),
-            req.size,
+            size,
             cache,
             rt,
         ),

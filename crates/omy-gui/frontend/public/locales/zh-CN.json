@@ -1,4 +1,21 @@
 {
+  "feishu": {
+    "title": "飞书云盘",
+    "desc": "使用你自己的飞书应用授权，仅处理普通文件和文件夹。",
+    "app_id": "App ID",
+    "app_secret": "App Secret",
+    "root": "根文件夹（可选）",
+    "root_hint": "文件夹 token 或飞书文件夹链接；留空为我的云盘",
+    "writable": "请求写入权限",
+    "permissions": "应用需开通并发布云盘权限；读取使用 drive:drive:readonly 和 drive:drive.metadata:readonly，写入使用 drive:drive，自动刷新需 offline_access。文件夹权限仍由飞书检查，不支持同名覆盖。",
+    "waiting": "请在浏览器完成授权，omy 正在等待结果。",
+    "no_callback": "无需设置回调地址，也不需要开放本地端口。凭据加密保存在本机，换设备需重新授权。",
+    "open": "打开授权链接",
+    "copy": "复制链接",
+    "copy_hint": "请手动选择并复制链接到浏览器",
+    "starting": "正在请求授权…",
+    "authorize": "开始授权"
+  },
   "file_keys": {
     "title": "公钥／私钥",
     "explain": "公钥可分享并用于加密，私钥用于打开对应文件。每个文件或加密目录最多 8 个公钥入口，软件保存的密钥对不限于 8 对。",

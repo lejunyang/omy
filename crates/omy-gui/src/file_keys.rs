@@ -55,12 +55,13 @@ pub async fn file_key_manage(
     vreg: State<'_, std::sync::Arc<crate::virtual_place::VirtualRegistry>>,
     password_managers: State<'_, std::sync::Arc<crate::password_manager::PasswordManagerState>>,
     external_edits: State<'_, std::sync::Arc<crate::external_edit::ExternalEdits>>,
+    feishu_login: State<'_, crate::feishu_cmds::SharedLogin>,
 ) -> CmdResult<Option<KeyInfo>> {
     let shared: Shared = std::sync::Arc::clone(&state);
     // 所有锁定都走现有完整后端收尾，含外部编辑明文授权。不能靠 Vue
     // 记得先调 lock，否则直接 IPC 调用就能留下活着的云盘／预览句柄。
     if req.action == "lock" || req.action == "remove" {
-        crate::commands::lock(app, state, devices, remote, place_files, place_thumbs, place_containers, places, vreg, password_managers, external_edits).await?;
+        crate::commands::lock(app, state, devices, remote, place_files, place_thumbs, place_containers, places, vreg, password_managers, external_edits, feishu_login).await?;
     }
     tauri::async_runtime::spawn_blocking(move || {
         let book = KeyBook::default_location().map_err(error)?;

@@ -6,7 +6,7 @@ title: Remote locations (cloud / WebDAV / Telegram)
 
 Mount a NAS, cloud drive, or any WebDAV-capable service as a **remote location**, browse its `.omy` files like a local folder, and **stream videos and preview images directly — only ciphertext ever leaves the device, and decryption happens on your machine**.
 
-Two kinds of remote location are supported today: **WebDAV** and **Telegram**.
+Three remote providers are supported: **WebDAV**, **Telegram**, and **Feishu Drive for ordinary files and folders**.
 
 WebDAV is the common standard across most self-hosted NAS (Synology, QNAP, TrueNAS) and aggregators (AList, Nextcloud, ownCloud), so a single WebDAV driver covers a large class of storage without adapting to each vendor.
 
@@ -136,6 +136,31 @@ In a Telegram location's conversation list, right-click a group on desktop, or t
 All selected conditions are combined with **AND**. Confirming creates a global download parent task immediately; child file tasks appear progressively while history is scanned. Files already fully present in temporary cache or permanent storage are marked as skipped. The parent or any child can be paused, resumed, or cancelled; retryable failures can be retried individually or together from the parent. Downloads go to the temporary block cache governed by its size limit and LRU eviction—they are not silently promoted to permanent storage.
 
 Set the number of simultaneous child downloads under **Settings → Remote locations → Parallel downloads**. This is separate from the directory-scan concurrency setting; raising it consumes more bandwidth and increases the chance of Telegram rate limiting.
+
+## Feishu Drive
+
+Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads.
+
+- Enable and publish `drive:drive:readonly` plus `drive:drive.metadata:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
+- Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Closing the dialog cancels the wait.
+- App Secret and tokens are encrypted on this device and never returned in frontend lists. Authorize again on another device. Single-use refresh tokens are protected by shared serialization and atomic storage; uncertain results require reauthorization, not blind replay.
+- Only ordinary `file` / `folder` objects are listed. Online documents and shortcuts are skipped. Listings are fully paginated; unknown file sizes are probed on demand instead of downloading every file before showing a folder.
+- `.omy` authentication, public/private-key opening, preview, and random access reuse the core. Range offsets, total length, and body lengths are checked; seeking never scans a large file from the start.
+- Uploads use bounded 4 MiB parts and commit only after the complete source is read. **Same-name files conflict: no in-place overwrite or rename.** `--force` never deletes an old file before uploading. CLI supports ordinary folder creation and deletion; asynchronous folder deletion must finish before reporting success.
+- Feishu checks resource permissions when an operation runs. Public permission introspection does not enumerate folder; application scopes are not presented as verified folder edit permission. A 403 is not retried.
+- A strong content revision is not confirmed by the public API. Browsing again rotates temporary cache epochs and rereads headers; same-size in-place changes before refreshing are not guaranteed strongly consistent. Permanently retained files are explicit local copies, not proof of the latest remote version.
+- Only Bearer authorization is implemented. DPoP tokens are rejected rather than misused as Bearer. Public third-party Doubao Drive compatibility is unconfirmed and is not claimed.
+
+CLI authorization also needs no callback and accepts no plaintext App Secret argument:
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET --root-folder fldxxx --writable
+omy remote ls <place-ID>
+omy remote upload <place-ID> ./archive.omy /
+omy remote download <place-ID> fs:file:<file-token> ./archive.omy
+```
+
+`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. Live Feishu authorization and Drive operations have not been tested.
 
 ## Telegram
 
@@ -304,6 +329,9 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 
 | Capability | GUI | CLI |
 |---|---|---|
+| Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
+| Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |
+| Feishu: ordinary mkdir/delete; same-name overwrite and in-place rename | No general mkdir/delete UI; overwrite/rename unsupported | mkdir/delete available; overwrite/rename unsupported |
 | WebDAV location: add (with liveness probe) / list / show / rename / remove | ✅ | ✅ |
 | Telegram: QR-code login (terminal QR) | ✅ | ✅ |
 | Telegram: phone-number `phone`, import desktop `tdata` | ✅ | ✅ (wired, not tested against a real account) |

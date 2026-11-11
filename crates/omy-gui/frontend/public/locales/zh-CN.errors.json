@@ -1,4 +1,9 @@
 {
+  "feishu_failed": "飞书授权失败或已过期，请检查应用设置后重新授权",
+  "feishu_uncertain": "飞书操作结果不确定，请核对远端或重新授权，不要直接重试",
+  "feishu_token_type": "此应用返回了需要证明密钥的 DPoP 令牌，当前不支持；不会将其冒充 Bearer 使用",
+  "feishu_write_scope": "飞书未授予云盘写入权限，请在自建应用开通 drive:drive 后重新授权",
+  "feishu_open_failed": "无法打开浏览器，请复制授权链接自行打开",
   "file_key_not_found": "找不到这把文件密钥",
   "file_key_public_only": "这条记录只有公钥，无法装入私钥",
   "file_key_invalid_backup": "私钥备份或已保存的密钥无效",

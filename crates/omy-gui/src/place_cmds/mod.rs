@@ -78,6 +78,7 @@ pub struct RemoteEntry {
 /// 而这件事对用户其实有明确的下一步（改用官方客户端下载），值得一句自己的话。
 fn to_cmd_err(e: &RemoteError) -> CmdError {
     let code = match e {
+        RemoteError::Uncertain(_) => "feishu_uncertain",
         RemoteError::Unauthorized => "remote_unauthorized",
         RemoteError::Forbidden => "remote_forbidden",
         RemoteError::NotFound(_) => "remote_not_found",

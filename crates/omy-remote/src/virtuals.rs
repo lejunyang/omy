@@ -92,6 +92,9 @@ pub struct SourceRef {
     /// WebDAV 登录账号（仅 webdav；匿名时为空串）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_username: Option<String>,
+    /// 飞书应用/账号/根目录。与位置配置同一形状，旧引用缺省为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<omy_config::FeishuPlace>,
 }
 
 impl SourceRef {
@@ -103,6 +106,7 @@ impl SourceRef {
             telegram_user_id: Some(user_id),
             webdav_url: None,
             webdav_username: None,
+            feishu: None,
         }
     }
 
@@ -114,7 +118,14 @@ impl SourceRef {
             telegram_user_id: None,
             webdav_url: Some(normalize_webdav_url(&url)),
             webdav_username: Some(username),
+            feishu: None,
         }
+    }
+
+    /// 飞书稳定源，不按本机位置名或 pN 判等。
+    #[must_use]
+    pub fn feishu(identity: omy_config::FeishuPlace) -> Self {
+        Self { kind:"feishu".into(), telegram_user_id:None, webdav_url:None, webdav_username:None, feishu:Some(identity) }
     }
 
     /// 这个稳定标识是否指向「同一个真实远程」。
@@ -136,6 +147,7 @@ impl SourceRef {
                     && self.webdav_url == other.webdav_url
                     && self.webdav_username == other.webdav_username
             }
+            "feishu" => self.feishu.as_ref().is_some_and(|id| !id.app_id.is_empty() && !id.account_id.is_empty()) && self.feishu == other.feishu,
             _ => false,
         }
     }
@@ -1040,6 +1052,7 @@ mod tests {
             telegram_user_id: None,
             webdav_url: None,
             webdav_username: None,
+            feishu: None,
         };
         assert!(!known.matches(&unknown));
         assert!(!unknown.matches(&unknown), "两个都没 user_id 也不能判等");

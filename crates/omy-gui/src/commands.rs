@@ -319,7 +319,9 @@ pub async fn lock(
     vreg: State<'_, std::sync::Arc<crate::virtual_place::VirtualRegistry>>,
     password_managers: State<'_, std::sync::Arc<crate::password_manager::PasswordManagerState>>,
     external_edits: State<'_, std::sync::Arc<crate::external_edit::ExternalEdits>>,
+    feishu_login: State<'_, crate::feishu_cmds::SharedLogin>,
 ) -> CmdResult<()> {
+    feishu_login.clear().await;
     // 加密远程文件交给外部应用的是明文工作副本；锁定不仅要清内存密钥，
     // 还要撤销它们的 FileProvider 授权。普通文件本来就是明文，不受影响。
     crate::external_edit::revoke_encrypted_grants(&app, &external_edits);

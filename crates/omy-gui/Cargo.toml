@@ -67,6 +67,7 @@ dirs.workspace = true
 # 配对与共享要在后台等待，需要异步运行时。
 # 版本必须与 omy-net 一致，否则 runtime 类型不兼容
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 # 设备库密码留在会话里以免反复询问，Drop 时必须抹掉
 zeroize = { workspace = true }
 uuid = { workspace = true }

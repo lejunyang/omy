@@ -443,6 +443,18 @@ pub struct SavedPlace {
     /// 拿到后再补上。少了这个默认，老配置会直接反序列化失败、所有位置丢失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<i64>,
+    /// 飞书公开应用/账号/根目录；App Secret 与令牌另行机器保护，不在配置中。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<FeishuPlace>,
+}
+
+/// 飞书普通云盘的公开定位信息，不含凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeishuPlace {
+    pub app_id: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub root_folder: String,
 }
 
 impl Default for Remote {
@@ -926,6 +938,7 @@ theme = \"dark\"
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         }
     }
 

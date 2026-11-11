@@ -1,4 +1,9 @@
 {
+  "feishu_failed": "Feishu authorization failed or expired. Check your app settings and authorize again.",
+  "feishu_uncertain": "The Feishu operation result is uncertain. Check the remote result or authorize again; do not retry blindly.",
+  "feishu_token_type": "This app returned a DPoP token requiring a proof key. It is not supported and will never be treated as Bearer.",
+  "feishu_write_scope": "Feishu did not grant Drive write access. Enable drive:drive in your app and authorize again.",
+  "feishu_open_failed": "Could not open a browser. Copy and open the authorization link manually.",
   "file_key_not_found": "File key not found",
   "file_key_public_only": "This entry has a public key only; no private key can be loaded",
   "file_key_invalid_backup": "The private-key backup or saved key is invalid",

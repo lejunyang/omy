@@ -402,7 +402,7 @@ Unless you pass `--anonymous`, the password is **required** (interactive hidden 
 | `move <location> <src> <dst>` | Rename/move within the same directory; cross-directory move is not supported and errors out |
 | `decrypt <location> <remote.omy> <local-dir>` | Stream a single remote `.omy` down-and-decrypt into a local directory |
 
-These write operations take `--force`: by default they **refuse to overwrite** an existing same-name target — add it to confirm. `upload` overwrites an existing remote file, `download` / `decrypt` overwrite an existing local file, `copy` overwrites an existing target remote file. For `delete`, `--force` skips the "permanent delete" confirm.
+These write operations take `--force`: they **refuse same-name overwrites by default**, and force only enables overwrites supported by the provider. Feishu always conflicts on same names; `download` / `decrypt` overwrite local files. For `delete`, `--force` skips the permanent-delete confirmation.
 
 **`ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin` / `cache unpin` all share one set of `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>`.** That is the **place session password**, not a `.omy` file password, and it is **only actually needed for a per-place-encrypted Telegram place whose local machine key cannot auto-unlock it**: WebDAV places never need it (their password is unwrapped by the local credential-store envelope); an unencrypted Telegram place does not; an encrypted place the machine key can already open does not either. When it is not needed, the command **neither prompts nor consumes stdin** — piping `--password-stdin` at an unencrypted place will not swallow the input a later stage of your pipeline needs. If it *is* needed but no channel was given and you are not on a TTY, you get `TG_PLACE_PASSWORD_REQUIRED` (exit 1).
 
@@ -426,6 +426,16 @@ Real behavior worth knowing:
 | `cache unpin <location> <remote-file>` | Delete that complete permanent copy; existing temporary blocks remain under LRU management |
 
 The cache directory and limit use the same keys as the GUI (`remote.cache_dir` / `remote.cache_limit`). The temporary tier remains internally hashed and block-based. The permanent tier stores complete original files under stable remote identities: Telegram uses `userId/chatId/messageId/server filename`; WebDAV separates sources by normalized URL + username and items by remote-path hash. Copying or merging the whole `pinned` directory lets another machine reuse it after adding the same remote. Ordinary unencrypted remote files remain visible in their original format there.
+
+### Feishu Drive
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
+```
+
+Read-only is the default. `--writable` requests writes, `--root-folder` selects an ordinary folder token or URL, and `--name` sets a local label. App Secret also accepts `--app-secret-file`, `--app-secret-stdin`, or hidden terminal input, never a plaintext argument. Device authorization needs no callback URL; closing or Ctrl+C cancels the wait. Enable and publish the relevant Drive scopes plus `offline_access`. GUI/CLI share the configuration and encrypted session; authorize again after changing devices.
+
+File and folder identities are `fs:file:<token>` and `fs:folder:<token>`. `/name/path` and `fs:folder:<token>/child/path` also work; ambiguous names are rejected. `ls` / `upload` / `download` / `copy` / `mkdir` / `delete` are supported, including empty file upload/download/copy. Feishu does not support in-place rename or same-name overwrites: `--force` still conflicts and never deletes an old object first. `remove` only removes registration, leaving remote files and the machine-encrypted session untouched. See [Feishu Drive](../guide/remote-locations#feishu-drive) for current verification limits.
 
 ### Telegram
 

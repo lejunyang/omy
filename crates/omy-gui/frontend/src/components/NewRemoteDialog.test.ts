@@ -9,7 +9,7 @@ vi.mock('../i18n', () => ({
 import NewRemoteDialog from './NewRemoteDialog.vue';
 
 describe('NewRemoteDialog', () => {
-  it.each(['webdav', 'telegram', 'virtual'] as const)('选择 %s 时上报对应类型', async (kind) => {
+  it.each(['webdav', 'telegram', 'feishu', 'virtual'] as const)('选择 %s 时上报对应类型', async (kind) => {
     const wrapper = mount(NewRemoteDialog);
     await wrapper.find(`[data-new-remote="${kind}"]`).trigger('click');
     // 不这样会怎样：三张卡片可能被误接到同一个后续流程，用户选 Telegram 却看到 WebDAV 表单。

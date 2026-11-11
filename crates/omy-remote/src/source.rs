@@ -49,6 +49,8 @@ pub struct RemoteSource<S: RemoteStore> {
     /// 新的随机 nonce / 盐，头部字节必然改变，把头部哈希混进键里即可让旧块失效。
     /// 头部本身是密文，参与哈希不会泄露明文信息（文件名也不会进路径）。
     cache_version: String,
+    /// 仅临时块使用的会话世代，不能进入永久文件版本，否则换机无法复用。
+    cache_epoch: String,
     cache: Option<BlockCache>,
     /// 可跨机器重建的完整永久文件目标。测试与不需要永久能力的调用方可不设。
     pinned_target: Option<PinnedTarget>,
@@ -91,6 +93,7 @@ impl<S: RemoteStore> RemoteSource<S> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let cache_epoch = store.cache_namespace();
 
         Ok(Self {
             store,
@@ -101,6 +104,7 @@ impl<S: RemoteStore> RemoteSource<S> {
             header: Some(header),
             header_bytes: header_bytes.to_vec(),
             cache_version,
+            cache_epoch,
             cache,
             pinned_target: None,
             rt,
@@ -150,7 +154,7 @@ impl<S: RemoteStore> RemoteSource<S> {
     /// 使同名文件覆盖更新后不会复用旧密文块（见 `cache_version` 文档）。
     fn cache_key(&self) -> String {
         // 用控制字符分隔，正常 URL/路径里不会出现，避免 id 与版本号粘连
-        format!("{}\u{1}{}", self.id, self.cache_version)
+        format!("{}\u{1}{}{}", self.id, self.cache_version, self.cache_epoch)
     }
 
     /// 为一个**未加密的普通文件**构造来源。
@@ -186,10 +190,13 @@ impl<S: RemoteStore> RemoteSource<S> {
         rt: tokio::runtime::Handle,
     ) -> Self {
         let id = id.into();
+        let cache_version = format!("plain{total_size}");
+        let cache_epoch = store.cache_namespace();
         Self {
             store,
             place: place.into(),
-            cache_version: format!("plain{total_size}"),
+            cache_version,
+            cache_epoch,
             id,
             payload_start: 0,
             payload_len: total_size,

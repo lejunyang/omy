@@ -235,8 +235,19 @@ export async function confirmTgUnlock(password) {
   }
 }
 
+const feishuTrails = new Map<string, { id: string; name: string }[]>();
+export function resetRemoteTrail(place: string) { feishuTrails.delete(place); }
+
 /** 进入远程子目录。 */
 export async function enterRemoteDir(id: string, name?: string) {
+  if (state.remotePlaces.find((p) => p.id === state.remotePlace)?.kind === 'feishu') {
+    if (!id) feishuTrails.delete(state.remotePlace);
+    else if (id !== state.remoteDir) {
+      const trail = feishuTrails.get(state.remotePlace) || [];
+      trail.push({ id: state.remoteDir, name: state.remoteDirName });
+      feishuTrails.set(state.remotePlace, trail);
+    }
+  }
   state.remoteDir = id;
   state.remoteSelected = [];
   state.remoteMessageSelected = [];
@@ -261,6 +272,17 @@ export async function remoteGoUp() {
   const cur = state.remoteDir.replace(/\/+$/, '');
   if (!cur) {
     leaveRemotePlace();
+    return;
+  }
+  if (state.remotePlaces.find((p) => p.id === state.remotePlace)?.kind === 'feishu') {
+    const trail = feishuTrails.get(state.remotePlace) || [];
+    const previous = trail.pop();
+    // ID 是不透明 token，不能按斜杠切父目录；返回时不再推入一条新历史。
+    state.remoteDir = previous?.id || '';
+    state.remoteDirName = previous?.name || '';
+    state.remoteSelected = [];
+    state.remoteMessageSelected = [];
+    await reloadRemoteDir();
     return;
   }
   // 上一级怎么算，取决于 provider 的 id 形状——不能一律按 '/' 切。

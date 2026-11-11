@@ -128,6 +128,7 @@ pub fn webdav_to_saved(
         secret: seal_password(key, &cfg.password),
         // WebDAV 无账号 user id
         user_id: None,
+        feishu: None,
     }
 }
 
@@ -162,6 +163,7 @@ pub fn saved_source_ref(sp: &SavedPlace) -> Option<SourceRef> {
     match sp.kind.as_str() {
         "telegram" => sp.user_id.map(SourceRef::telegram),
         "webdav" => Some(SourceRef::webdav(sp.url.clone(), sp.username.clone())),
+        "feishu" => sp.feishu.clone().map(SourceRef::feishu),
         _ => None,
     }
 }
@@ -287,6 +289,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+        feishu: None,
         };
         assert!(saved_to_webdav(&sp, None).is_none());
     }

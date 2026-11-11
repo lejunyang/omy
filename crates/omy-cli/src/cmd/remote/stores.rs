@@ -38,6 +38,10 @@ pub(crate) async fn connect_store(
         "webdav" => connect_webdav(sp),
         // Telegram 位置需要联网：先确认本机能拿到登录态，拿不到就提前报错。
         "telegram" => connect_telegram(sp, password, config_path).await,
+        "feishu" => {
+            let path = omy_remote::feishu::register::config_path(config_path)?;
+            Ok(AnyStore::Feishu(omy_remote::feishu::register::store(sp, &path)?))
+        }
         other => bail!("位置 {} 是不支持的类型 {other:?}", sp.id),
     }
 }

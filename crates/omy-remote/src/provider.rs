@@ -32,6 +32,7 @@
 
 use crate::store::{Entry, RemoteStore, UploadMediaHint};
 use tokio::io::AsyncRead;
+use crate::feishu::FeishuStore;
 use crate::telegram::TelegramStore;
 use crate::webdav::WebDavStore;
 use crate::{Capabilities, Result};
@@ -52,6 +53,8 @@ pub enum PlaceStore {
     /// 因为那时没有真的；现在有了，那个假的已经删掉：用一个与产品不同源的
     /// 东西去验证产品，通过了也说明不了产品对。
     Telegram(TelegramStore),
+    /// 飞书普通文件和文件夹。
+    Feishu(FeishuStore),
 }
 
 impl PlaceStore {
@@ -64,7 +67,13 @@ impl PlaceStore {
         match self {
             Self::WebDav(_) => "webdav",
             Self::Telegram(_) => "telegram",
+            Self::Feishu(_) => "feishu",
         }
+    }
+
+    /// 飞书专有配置与登录态，不绕过统一文件业务。
+    pub const fn as_feishu(&self) -> Option<&FeishuStore> {
+        match self { Self::Feishu(s) => Some(s), _ => None }
     }
 
     /// 取 WebDAV 驱动；不是 WebDAV 位置时返回 `None`。
@@ -76,7 +85,7 @@ impl PlaceStore {
     pub const fn as_webdav(&self) -> Option<&WebDavStore> {
         match self {
             Self::WebDav(s) => Some(s),
-            Self::Telegram(_) => None,
+            Self::Telegram(_) | Self::Feishu(_) => None,
         }
     }
 
@@ -89,7 +98,7 @@ impl PlaceStore {
     pub const fn as_telegram(&self) -> Option<&TelegramStore> {
         match self {
             Self::Telegram(s) => Some(s),
-            Self::WebDav(_) => None,
+            Self::WebDav(_) | Self::Feishu(_) => None,
         }
     }
 }
@@ -106,11 +115,16 @@ impl From<TelegramStore> for PlaceStore {
     }
 }
 
+impl From<FeishuStore> for PlaceStore {
+    fn from(s: FeishuStore) -> Self { Self::Feishu(s) }
+}
+
 impl RemoteStore for PlaceStore {
     fn capabilities(&self) -> Capabilities {
         match self {
             Self::WebDav(s) => s.capabilities(),
             Self::Telegram(s) => s.capabilities(),
+            Self::Feishu(s) => s.capabilities(),
         }
     }
 
@@ -123,6 +137,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.effective_capabilities(dir_id).await,
             Self::Telegram(s) => s.effective_capabilities(dir_id).await,
+            Self::Feishu(s) => s.effective_capabilities(dir_id).await,
         }
     }
 
@@ -130,13 +145,25 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.describe(),
             Self::Telegram(s) => s.describe(),
+            Self::Feishu(s) => s.describe(),
         }
+    }
+
+    fn cache_namespace(&self) -> String {
+        match self { Self::WebDav(s) => s.cache_namespace(), Self::Telegram(s) => s.cache_namespace(), Self::Feishu(s) => s.cache_namespace() }
+    }
+    fn reuse_header_cache(&self) -> bool {
+        match self { Self::WebDav(s) => s.reuse_header_cache(), Self::Telegram(s) => s.reuse_header_cache(), Self::Feishu(s) => s.reuse_header_cache() }
+    }
+    async fn stat(&self, id: &str) -> Result<Option<Entry>> {
+        match self { Self::WebDav(s) => s.stat(id).await, Self::Telegram(s) => s.stat(id).await, Self::Feishu(s) => RemoteStore::stat(s, id).await }
     }
 
     async fn list(&self, dir_id: &str) -> Result<Vec<Entry>> {
         match self {
             Self::WebDav(s) => s.list(dir_id).await,
             Self::Telegram(s) => s.list(dir_id).await,
+            Self::Feishu(s) => s.list(dir_id).await,
         }
     }
 
@@ -144,6 +171,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.read_range(id, offset, len).await,
             Self::Telegram(s) => s.read_range(id, offset, len).await,
+            Self::Feishu(s) => s.read_range(id, offset, len).await,
         }
     }
 
@@ -153,6 +181,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.search(dir_id, query, limit).await,
             Self::Telegram(s) => s.search(dir_id, query, limit).await,
+            Self::Feishu(s) => s.search(dir_id, query, limit).await,
         }
     }
 
@@ -160,6 +189,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.child_id(dir_id, name),
             Self::Telegram(s) => s.child_id(dir_id, name),
+            Self::Feishu(s) => s.child_id(dir_id, name),
         }
     }
 
@@ -167,6 +197,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.upload_media_hint(id).await,
             Self::Telegram(s) => s.upload_media_hint(id).await,
+            Self::Feishu(s) => s.upload_media_hint(id).await,
         }
     }
 
@@ -174,6 +205,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.write(dir_id, name, data).await,
             Self::Telegram(s) => s.write(dir_id, name, data).await,
+            Self::Feishu(s) => s.write(dir_id, name, data).await,
         }
     }
 
@@ -187,6 +219,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.write_stream(dir_id, name, size, reader).await,
             Self::Telegram(s) => s.write_stream(dir_id, name, size, reader).await,
+            Self::Feishu(s) => s.write_stream(dir_id, name, size, reader).await,
         }
     }
 
@@ -201,6 +234,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.write_stream_with_hint(dir_id, name, size, reader, hint).await,
             Self::Telegram(s) => s.write_stream_with_hint(dir_id, name, size, reader, hint).await,
+            Self::Feishu(s) => s.write_stream_with_hint(dir_id, name, size, reader, hint).await,
         }
     }
 
@@ -208,6 +242,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.delete(id).await,
             Self::Telegram(s) => s.delete(id).await,
+            Self::Feishu(s) => s.delete(id).await,
         }
     }
 
@@ -215,6 +250,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.rename(id, new_name).await,
             Self::Telegram(s) => s.rename(id, new_name).await,
+            Self::Feishu(s) => s.rename(id, new_name).await,
         }
     }
 
@@ -222,6 +258,7 @@ impl RemoteStore for PlaceStore {
         match self {
             Self::WebDav(s) => s.create_dir(parent_id, name).await,
             Self::Telegram(s) => s.create_dir(parent_id, name).await,
+            Self::Feishu(s) => s.create_dir(parent_id, name).await,
         }
     }
 }

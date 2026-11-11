@@ -84,6 +84,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl From<omy_config::Error> for Error {
+    fn from(e: omy_config::Error) -> Self { Self::Io(std::io::Error::other(e.to_string())) }
+}
+
 /// 结果别名。
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -95,6 +95,7 @@ pub fn code_retryable(code: &str) -> bool {
         | "remote_not_found"
         | "remote_unsupported"
         // 目标端无法清理不完整对象：再次重试可能覆盖或制造重复，必须先人工处理
+        | "feishu_uncertain" | "feishu_token_type"
         | "remote_copy_residue"
         | "tg_cdn_unsupported"
         | "tg_broadcast_no_messages"
@@ -741,6 +742,8 @@ mod tests {
             "remote_forbidden",
             "remote_not_found",
             "remote_unsupported",
+            "feishu_uncertain",
+            "feishu_token_type",
             "remote_copy_residue",
             "tg_cdn_unsupported",
             "tg_broadcast_no_messages",

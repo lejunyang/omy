@@ -20,6 +20,7 @@
 
 pub mod cache;
 pub mod files;
+pub mod feishu;
 pub mod qrterm;
 mod stores;
 pub mod telegram;
@@ -71,6 +72,9 @@ pub enum Cmd {
     /// Telegram 账号扫码登录与位置管理
     #[command(subcommand)]
     Telegram(telegram::Cmd),
+    /// 飞书自建应用设备授权，无回调，仅普通文件与文件夹
+    #[command(subcommand)]
+    Feishu(feishu::Cmd),
     /// 虚拟远程位置（本地收藏夹）：位置/文件夹/引用的脚本化管理，不发网络请求
     #[command(subcommand)]
     Virtual(virt::Cmd),
@@ -151,6 +155,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
         Cmd::Move(a) => files::r#move(ctx, a),
         Cmd::Decrypt(a) => files::decrypt(ctx, a),
         Cmd::Telegram(c) => telegram::run(ctx, c),
+        Cmd::Feishu(c) => feishu::run(ctx, c),
         Cmd::Virtual(c) => virt::run(ctx, c),
         Cmd::Cache(c) => cache::run(ctx, c),
     }
@@ -578,6 +583,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+            feishu: None,
             },
             SavedPlace {
                 id: String::from("p2"),
@@ -589,6 +595,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+            feishu: None,
             },
         ];
         // id 精确命中
@@ -616,6 +623,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let rt = rt().expect("可建 runtime");
         let res = rt.block_on(connect_store(&sp, None, None));
@@ -634,6 +642,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         }
     }
 

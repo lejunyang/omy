@@ -68,6 +68,7 @@ mod settings;
 mod state;
 mod storage;
 mod telegram_cmds;
+mod feishu_cmds;
 pub mod transfers;
 mod vault_reg;
 mod video;
@@ -176,6 +177,7 @@ pub fn run() {
 
     // Telegram 扫码登录任务。同一时刻只允许一个：并发扫码会让两条流程抢同一份
     // session，而且必然撞限流——Telegram 对 exportLoginToken 的频率限制很紧。
+    let feishu_login: feishu_cmds::SharedLogin = Arc::new(feishu_cmds::LoginState::default());
     let telegram_login: telegram_cmds::SharedLogin = Arc::new(telegram_cmds::LoginTask::new());
     let telegram_phone_login: telegram_cmds::SharedPhoneLogin =
         Arc::new(telegram_cmds::PhoneLoginTask::new());
@@ -218,6 +220,7 @@ pub fn run() {
         .manage(Arc::clone(&cache_batches))
         .manage(Arc::clone(&advanced_batches))
         .manage(Arc::clone(&telegram_login))
+        .manage(Arc::clone(&feishu_login))
         .manage(Arc::clone(&telegram_phone_login))
         .manage(Arc::clone(&password_managers))
         .manage(Arc::clone(&external_edits))
@@ -402,6 +405,10 @@ pub fn run() {
             telegram_cmds::telegram_tdata_check,
             telegram_cmds::telegram_tdata_import,
             telegram_cmds::telegram_login_start,
+            feishu_cmds::feishu_login_start,
+            feishu_cmds::feishu_login_finish,
+            feishu_cmds::feishu_login_cancel,
+            feishu_cmds::feishu_authorization_open,
             telegram_cmds::telegram_submit_password,
             telegram_cmds::telegram_login_cancel,
             telegram_cmds::telegram_phone_start,

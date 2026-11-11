@@ -68,6 +68,7 @@ pub fn fold_into_places(
         writable: true,
         secret: None,
         user_id,
+        feishu: None,
     });
     (id, false)
 }
@@ -87,6 +88,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: uid,
+            feishu: None,
         }
     }
 
@@ -144,6 +146,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: Some(42),
+            feishu: None,
         }];
         let (id, dup) = fold_into_places(&mut places, Some(42), "tg");
         assert_eq!(id, "p2", "WebDAV 的 user_id 不算命中 Telegram 账号");

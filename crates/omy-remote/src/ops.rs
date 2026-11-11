@@ -302,7 +302,7 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     let from_pinned = pinned_probe.is_some();
     let mut buf = if let Some(hit) = pinned_probe {
         hit
-    } else if size > 0
+    } else if size > 0 && store.reuse_header_cache()
         && let Some(c) = cache
             && let Some(hit) = c.get(place_id, &key, HEADER_BLOCK)
     {
@@ -361,6 +361,13 @@ pub async fn ensure_remote_dir<S: RemoteStore + ?Sized>(store: &S, path: &str) -
         } else {
             format!("{current}/{seg}")
         };
+        // 不透明目录 id 可能作为路径起点；不能把 token 当成待创建的文件夹名字。
+        match store.stat(&current).await {
+            Ok(Some(entry)) if entry.is_dir => continue,
+            Ok(Some(_)) => return Err(Error::Conflict),
+            Ok(None) | Err(Error::NotFound(_)) => {},
+            Err(e) => return Err(e),
+        }
         let listed = store.list(&parent).await?;
         if listed.iter().any(|e| e.is_dir && e.name == seg) {
             continue;

@@ -20,6 +20,13 @@ pub struct Identity {
     pub root_folder: String,
 }
 
+impl From<omy_config::FeishuPlace> for Identity {
+    fn from(p: omy_config::FeishuPlace) -> Self { Self { app_id:p.app_id, account_id:p.account_id, root_folder:p.root_folder } }
+}
+impl From<Identity> for omy_config::FeishuPlace {
+    fn from(p: Identity) -> Self { Self { app_id:p.app_id, account_id:p.account_id, root_folder:p.root_folder } }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     version: u8,

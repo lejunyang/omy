@@ -10,17 +10,17 @@ use super::auth::{Account, AppCredentials, OAuthClient, Tokens, now};
 use super::session::{Identity, Session};
 use crate::Error;
 
-struct Server {
-    base: String,
-    requests: Arc<Mutex<Vec<(tokio::time::Instant, String)>>>,
+pub(super) struct Server {
+    pub(super) base: String,
+    pub(super) requests: Arc<Mutex<Vec<(tokio::time::Instant, String)>>>,
     job: tokio::task::JoinHandle<()>,
 }
 impl Drop for Server { fn drop(&mut self) { self.job.abort(); } }
 impl Server {
-    async fn responses(bodies: Vec<String>) -> Self {
+    pub(super) async fn responses(bodies: Vec<String>) -> Self {
         Self::raw(bodies.into_iter().map(|b| format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{b}", b.len())).collect()).await
     }
-    async fn raw(responses: Vec<String>) -> Self {
+    pub(super) async fn raw(responses: Vec<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("本地端口");
         let base = format!("http://{}", listener.local_addr().expect("地址"));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -102,15 +102,15 @@ async fn denial_expiry_and_dpop_are_terminal() {
 }
 
 #[derive(Default)]
-struct MemoryProtector(Mutex<HashMap<String, ProtectKey>>);
+pub(super) struct MemoryProtector(Mutex<HashMap<String, ProtectKey>>);
 impl Protector for MemoryProtector {
     fn name(&self) -> &'static str { "test" }
     fn retrieve(&self, id: &str) -> omy_secret::Result<ProtectKey> { self.0.lock().expect("后端").get(id).cloned().ok_or(omy_secret::Error::NotFound) }
     fn store(&self, id: &str, key: &ProtectKey) -> omy_secret::Result<()> { self.0.lock().expect("后端").insert(id.into(), key.clone()); Ok(()) }
     fn delete(&self, id: &str) -> omy_secret::Result<()> { self.0.lock().expect("后端").remove(id); Ok(()) }
 }
-struct Temp(std::path::PathBuf);
-impl Temp { fn new() -> Self { let p = std::env::temp_dir().join(format!("omy-fs-{}", crate::virtuals::random_id())); std::fs::create_dir_all(&p).expect("临时目录"); Self(p) } }
+pub(super) struct Temp(pub(super) std::path::PathBuf);
+impl Temp { pub(super) fn new() -> Self { let p = std::env::temp_dir().join(format!("omy-fs-{}", crate::virtuals::random_id())); std::fs::create_dir_all(&p).expect("临时目录"); Self(p) } }
 impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 fn identity() -> Identity { Identity { app_id:"cli_test".into(), account_id:"account-test".into(), root_folder:"folder-test".into() } }
 fn expired() -> Tokens { Tokens { access_token:"OLD-ACCESS-CANARY".into(), refresh_token:Some("OLD-REFRESH-CANARY".into()), expires_at:now().saturating_sub(1), refresh_expires_at:Some(now()+86400), scope:"drive:drive offline_access".into() } }

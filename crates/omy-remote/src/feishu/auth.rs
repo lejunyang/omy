@@ -224,7 +224,7 @@ pub(crate) async fn response_bytes(mut resp: Response, limit: usize) -> Result<(
 }
 
 pub(crate) async fn api_data(resp: Response) -> Result<serde_json::Value> {
-    let (status, bytes) = response_bytes(resp, MAX_JSON).await?;
+    let (status, bytes) = response_bytes(resp, 8 * 1024 * 1024).await?;
     if status == reqwest::StatusCode::UNAUTHORIZED { return Err(Error::Unauthorized); }
     if status == reqwest::StatusCode::FORBIDDEN { return Err(Error::Forbidden); }
     if status == reqwest::StatusCode::NOT_FOUND { return Err(Error::NotFound("飞书对象".into())); }

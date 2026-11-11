@@ -306,6 +306,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: Some(1),
+                feishu: None,
             },
             omy_config::SavedPlace {
                 id: String::from("dav"),
@@ -317,6 +318,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+                feishu: None,
             },
         ];
 

@@ -36,6 +36,7 @@ omy-secret = { path = "../omy-secret", version = "0.0.1" }
 # 命令行加的位置 GUI 必须认得出、解得了密码。
 omy-remote = { path = "../omy-remote", version = "0.0.1" }
 tokio.workspace = true
+tokio-util.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 anyhow.workspace = true

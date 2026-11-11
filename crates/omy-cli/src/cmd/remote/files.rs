@@ -257,7 +257,7 @@ async fn upload_one(
             .iter()
             .any(|e: &omy_remote::Entry| !e.is_dir && e.name == name);
         if exists {
-            bail!("远程已存在同名文件 {name:?}；确认覆盖请加 --force");
+            bail!("远程已存在同名文件 {name:?}；仅支持覆盖的驱动可通过 --force 确认，飞书不支持覆盖");
         }
     }
     let caps = store.effective_capabilities(remote_dir).await?;
@@ -395,6 +395,7 @@ pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
 /// `416 Range Not Satisfiable` 错误，而不是空响应。若靠「读到空就停」循环，
 /// 最后一次必然发越界 Range 而崩——这正是端到端测试抓到的真缺陷。
 async fn entry_by_path(store: &AnyStore, path: &str) -> Result<omy_remote::Entry> {
+    if let Some(entry) = store.stat(path).await? { return Ok(entry); }
     let (parent, name) = parent_name(path);
     let entries = store
         .list(&parent)
@@ -426,9 +427,6 @@ pub fn download(ctx: &Ctx, a: &DownloadArgs) -> Result<()> {
         .block_on(entry_by_path(&store, &id))?
         .size
         .ok_or_else(|| anyhow!("远程文件 {id} 大小未知"))?;
-    if total == 0 {
-        bail!("远程文件 {id} 为空");
-    }
 
     let mut out = std::fs::File::create(&a.local)
         .with_context(|| format!("创建本地文件 {} 失败", a.local.display()))?;
@@ -526,9 +524,6 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         .block_on(entry_by_path(&src, &src_id))?
         .size
         .ok_or_else(|| anyhow!("源文件 {src_id} 大小未知"))?;
-    if total == 0 {
-        bail!("源文件 {src_id} 为空");
-    }
 
     // 覆盖守卫：目标已存在同名文件时必须显式 --force。
     if !a.force {
@@ -537,7 +532,7 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
             .iter()
             .any(|e: &omy_remote::Entry| !e.is_dir && e.name == dst_name);
         if exists {
-            bail!("目标已存在 {dst_name:?}；确认覆盖请加 --force");
+            bail!("目标已存在 {dst_name:?}；仅支持覆盖的驱动可通过 --force 确认，飞书不支持覆盖");
         }
     }
 
@@ -628,11 +623,10 @@ fn connect_with_caps(
 pub fn mkdir(ctx: &Ctx, a: &MkdirArgs) -> Result<()> {
     let path = abs(&a.path);
     ensure_safe_remote(&path)?;
-    let dir = if path == "/" { String::new() } else { path.clone() };
-
     let sp = find_place(ctx.cfg, &a.place)?;
     let pw = resolve_place_password(&sp, &a.pw)?;
-    let (rt, store, caps) = connect_with_caps(ctx, &a.place, &dir, pw.as_deref())?;
+    // 待创建目录尚不存在，不能先解析它查询权限；各级创建仍由驱动按真实父目录校验。
+    let (rt, store, caps) = connect_with_caps(ctx, &a.place, "", pw.as_deref())?;
     omy_remote::require_capability("create_dir", caps.create_dir)
         .map_err(|e| anyhow!(e.to_string()))?;
 
@@ -988,6 +982,16 @@ mod tests {
             "成功只留下最终对象"
         );
         assert_eq!(src.bytes, b"abc", "复制成功仍保留源数据");
+    }
+
+    /// 不这样会怎样：零长度文件被拒绝或等待一个永远不会产生的源分块。
+    #[tokio::test]
+    async fn empty_copy_commits_an_empty_object() {
+        let src = CopyStore::new(Vec::new());
+        let dst = CopyStore::new(Vec::new());
+        let entry = copy_stream(&src,&dst,"/empty","/target","empty",0,dst.capabilities()).await.expect("空文件复制");
+        assert_eq!(entry.size,Some(0),"不能把空文件当未知长度");
+        assert_eq!(entry.id,"/target/empty","空文件同样要提交最终身份");
     }
 
     /// 远程路径必须统一成绝对路径，且父子拆分正确。

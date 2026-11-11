@@ -130,6 +130,9 @@ pub trait RemoteStore: Send + Sync {
     /// 不必显示上传按钮」）都会漏掉该目录，表现为「某个目录里明明能传，
     /// 入口却不出现」。
     ///
+    /// 不支持目录权限探测的驱动只能按配置和真实授权 scope 收窄，并明确注明
+    /// 资源权限仍由服务端执行时检查；调用方不能把这类结果说成“已验证目录可写”。
+    ///
     /// # Errors
     ///
     /// 需要向服务端查询权限而查询失败时返回。此时调用方应当按**位置级能力
@@ -141,6 +144,15 @@ pub trait RemoteStore: Send + Sync {
 
     /// 位置的可读描述，用于错误信息与日志。
     fn describe(&self) -> String;
+
+    /// 远端缺少强版本时用会话世代隔离普通块缓存，不能把同长度当成未修改。
+    fn cache_namespace(&self) -> String { String::new() }
+
+    /// 无强版本的驱动每次重新读取文件头，防等长覆盖命中旧认证头。
+    fn reuse_header_cache(&self) -> bool { true }
+
+    /// 按需补齐未知大小等元信息；默认驱动继续使用列目录得到的元信息。
+    async fn stat(&self, id: &str) -> Result<Option<Entry>> { let _ = id; Ok(None) }
 
     /// 列出目录内容。`dir_id` 为空表示根。
     ///

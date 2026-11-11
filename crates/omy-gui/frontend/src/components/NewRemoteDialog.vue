@@ -7,7 +7,7 @@
 import * as i18n from '../i18n';
 
 const emit = defineEmits<{
-  (e: 'pick', kind: 'webdav' | 'telegram' | 'virtual'): void;
+  (e: 'pick', kind: 'webdav' | 'telegram' | 'feishu' | 'virtual'): void;
   (e: 'cancel'): void;
 }>();
 </script>
@@ -30,6 +30,11 @@ const emit = defineEmits<{
           <b>{{ i18n.t('rplace.new_telegram') }}</b>
           <span class="d">{{ i18n.t('rplace.new_telegram_desc') }}</span>
         </button>
+        <button class="mcard" data-new-remote="feishu" @click="$emit('pick', 'feishu')">
+          <AppIcon class="mi" name="cloud" />
+          <b>{{ i18n.t('feishu.title') }}</b>
+          <span class="d">{{ i18n.t('feishu.desc') }}</span>
+        </button>
         <button class="mcard" data-new-remote="virtual" @click="$emit('pick', 'virtual')">
           <AppIcon class="mi" name="archive" />
           <b>{{ i18n.t('rplace.new_virtual') }}</b>
@@ -51,7 +56,7 @@ const emit = defineEmits<{
 }
 .methods {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 10px;
   margin: 6px 0 12px;
 }

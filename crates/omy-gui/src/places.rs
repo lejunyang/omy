@@ -89,6 +89,8 @@ pub struct PlaceInfo {
 #[derive(Default)]
 pub struct PlaceRegistry {
     places: Mutex<HashMap<String, Arc<Place>>>,
+    /// 飞书在共享注册函数里即时落盘；整体保存不能把其它进程新加的位置冲掉。
+    removed_feishu: Mutex<std::collections::HashSet<String>>,
     /// 注册顺序，用于让列表顺序稳定。
     ///
     /// HashMap 的遍历顺序每次都不同，直接用它会让侧栏的位置顺序乱跳。
@@ -196,6 +198,15 @@ impl PlaceRegistry {
         m.insert(id.clone(), place);
         o.push(id.clone());
         Ok(id)
+    }
+
+    /// 飞书已授权位置或冷启动占位共用同一接入点，保留共享注册分配的 id。
+    pub fn add_feishu_with_id(&self, saved: &omy_config::SavedPlace, store: omy_remote::feishu::FeishuStore) -> omy_remote::Result<()> {
+        let place = Arc::new(Place { id:saved.id.clone(), name:saved.name.clone(), kind:"feishu".into(), connected_proxy:None, user_id:None, store:Arc::new(store.into()) });
+        let (Ok(mut m),Ok(mut o))=(self.places.lock(),self.order.lock()) else { return Err(omy_remote::Error::Protocol("注册表锁失效".into())); };
+        if let Ok(mut removed) = self.removed_feishu.lock() { removed.remove(&saved.id); }
+        if m.insert(saved.id.clone(),place).is_none() { o.push(saved.id.clone()); }
+        Ok(())
     }
 
     /// 添加一个 Telegram 位置，返回其 id。
@@ -370,6 +381,7 @@ impl PlaceRegistry {
                 let c = w.config();
                 omy_remote::virtuals::SourceRef::webdav(c.base_url.clone(), c.username.clone())
             }),
+            "feishu" => p.store.as_feishu().map(|s| omy_remote::virtuals::SourceRef::feishu(s.config().identity.clone().into())),
             _ => None,
         }
     }
@@ -444,6 +456,8 @@ impl PlaceRegistry {
     /// 移除一个位置。
     pub fn remove(&self, id: &str) {
         if let Ok(mut m) = self.places.lock() {
+            if m.get(id).is_some_and(|p| p.kind == "feishu")
+                && let Ok(mut removed) = self.removed_feishu.lock() { removed.insert(id.to_owned()); }
             m.remove(id);
         }
         if let Ok(mut o) = self.order.lock() {
@@ -543,14 +557,21 @@ impl PlaceRegistry {
             Self::assemble_saved_places(&m, &o, key.as_ref())
         };
 
-        // 位置注册表是 GUI 进程内位置的权威视图；写它时进共享跨进程锁，
-        // 让这次「读-改-写」与 CLI `mutate_places`、`config_set` 串行，
-        // 不会出现两个进程各读一份再各自整体回写、互相冲掉数组。
-        omy_config::Config::update(|fresh| {
-            fresh.remote.places = saved.clone();
+        // 飞书注册已单独原子保存。这里保留磁盘最新飞书记录，仅删除本进程明确移除的 id；
+        // 否则 GUI 旧快照会覆盖 CLI 新授权的位置，跨进程锁本身不能解决旧数组回写。
+        let mut removed = self.removed_feishu.lock().map_err(|_| "注册表锁失效".to_owned())?;
+        let result = omy_config::Config::update(|fresh| {
+            fresh.remote.places = Self::preserve_latest_feishu(&fresh.remote.places, &saved, &removed);
             Ok::<(), omy_config::Error>(())
-        })
-        .map_err(|e| e.to_string())
+        }).map_err(|e| e.to_string());
+        if result.is_ok() { removed.clear(); }
+        result
+    }
+
+    fn preserve_latest_feishu(fresh: &[omy_config::SavedPlace], snapshot: &[omy_config::SavedPlace], removed: &std::collections::HashSet<String>) -> Vec<omy_config::SavedPlace> {
+        let mut saved: Vec<_> = snapshot.iter().filter(|p| p.kind != "feishu").cloned().collect();
+        saved.extend(fresh.iter().filter(|p| p.kind == "feishu" && !removed.contains(&p.id)).cloned());
+        saved
     }
 
     /// 把注册表里的全部位置组装成可持久化的记录。**纯逻辑，不碰磁盘。**
@@ -596,6 +617,10 @@ impl PlaceRegistry {
             .map(|(p, c)| webdav_to_saved(p.id.as_str(), p.name.as_str(), c, key))
             .collect();
         saved.extend(webdav_saved);
+        saved.extend(o.iter().filter_map(|id| m.get(id)).filter_map(|p| p.store.as_feishu().map(|s| omy_config::SavedPlace {
+            id:p.id.clone(), name:p.name.clone(), kind:"feishu".into(), url:String::new(), username:String::new(), vendor:String::new(), writable:s.config().writable,
+            secret:None, user_id:None, feishu:Some(s.config().identity.clone().into()),
+        })));
         saved
     }
 
@@ -641,6 +666,7 @@ impl PlaceRegistry {
                 secret: None,
                 // 账号 user id：登录去重的判据，公开数字 id、可明文存
                 user_id: p.user_id,
+                feishu: None,
             })
             .collect()
     }
@@ -669,6 +695,12 @@ impl PlaceRegistry {
         let mut need_login = 0usize;
 
         for sp in &cfg.places {
+            if sp.kind == "feishu" {
+                if let Some(path) = omy_config::config_path()
+                    && let Ok(store) = omy_remote::feishu::register::store(sp, &path)
+                    && self.add_feishu_with_id(sp, store).is_ok() { total += 1; }
+                continue;
+            }
             // Telegram 恢复成一个**未连接**的占位。
             //
             // 不在这里建连：建连要走网络，可能超时几十秒，而 restore 跑在
@@ -734,6 +766,18 @@ impl PlaceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不这样会怎样：GUI 旧快照抹掉 CLI 新授权的位置，或把 CLI 已移除的位置重新加回。
+    #[test]
+    fn saving_gui_keeps_latest_feishu_and_applies_explicit_removal() {
+        let p = |id: &str| omy_config::SavedPlace { id:id.into(),name:id.into(),kind:"feishu".into(),url:String::new(),username:String::new(),vendor:String::new(),writable:false,secret:None,user_id:None,feishu:Some(omy_config::FeishuPlace {app_id:"cli_test".into(),account_id:"account-test".into(),root_folder:id.into()}) };
+        let fresh = vec![p("kept"),p("new")];
+        let old = vec![p("kept"),p("deleted-elsewhere")];
+        let merged = PlaceRegistry::preserve_latest_feishu(&fresh,&old,&std::collections::HashSet::new());
+        assert_eq!(merged,fresh,"最新注册和其它进程移除必须保留");
+        let removed = std::collections::HashSet::from(["kept".to_owned()]);
+        assert_eq!(PlaceRegistry::preserve_latest_feishu(&fresh,&old,&removed),vec![p("new")],"明确移除不能在保存时复活");
+    }
 
     fn cfg(writable: bool) -> WebDavConfig {
         WebDavConfig {
@@ -878,6 +922,7 @@ mod tests {
                 })
                 .ok(),
                 user_id: None,
+            feishu: None,
             }],
             ..omy_config::Remote::default()
         };
@@ -907,6 +952,7 @@ mod tests {
             writable: false,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![
@@ -943,6 +989,7 @@ mod tests {
             writable: true,
             secret: toml::Value::try_from(env).ok(),
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![sp],
@@ -1127,6 +1174,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: Some(42),
+            feishu: None,
         });
         let r = PlaceRegistry::new();
         r.restore(&remote);
@@ -1159,6 +1207,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![mk("p1", "甲"), mk("p2", "乙"), mk("p3", "丙")],

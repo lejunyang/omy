@@ -387,7 +387,7 @@ omy remote <COMMAND>
 | `move <位置> <源路径> <目标路径>` | 同目录内改名/移动；跨目录暂不支持，会明确报错 |
 | `decrypt <位置> <远程.omy> <本地目录>` | 远程单个 `.omy` 流式边下边解到本地目录 |
 
-这些写操作都有 `--force`：**默认拒绝覆盖同名目标**，确认要覆盖才加它——`upload` 覆盖远程同名文件、`download` / `decrypt` 覆盖本地已存在文件、`copy` 覆盖目标远程文件。`delete` 的 `--force` 是跳过「永久删除」确认。
+这些写操作都有 `--force`：**默认拒绝覆盖同名目标**，确认要覆盖且驱动支持覆盖才加它。飞书同名始终冲突；`download` / `decrypt` 的覆盖针对本地文件。`delete` 的 `--force` 是跳过「永久删除」确认。
 
 **`ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin` / `cache unpin` 都带同一组 `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>`。** 它是**位置 session 密码**，与 `.omy` 文件密码是两码事，且**只在「per-place 加密的 Telegram 位置、本机机器密钥又自动解不开」时才真的需要**：WebDAV 位置永远不需要（它的密码由本机凭据库信封解开）；未加密的 Telegram 位置不需要；已加密但本机机器密钥能自动开的位置也不需要。判定为不需要时**既不提示、也不消费 stdin**，对未加密位置误喂 `--password-stdin` 不会吃掉后面真正要用 stdin 的输入。需要而又没给通道、且不在 TTY 上时，报 `TG_PLACE_PASSWORD_REQUIRED`（退出 1）。
 
@@ -411,6 +411,16 @@ omy remote <COMMAND>
 | `cache unpin <位置> <远程文件>` | 删除该完整永久副本；已有临时分块仍由 LRU 管理 |
 
 缓存目录与上限与 GUI 同口径（`remote.cache_dir` / `remote.cache_limit`）。临时层仍是内部哈希分块；永久层按稳定远程身份存完整原文件：Telegram 使用 `userId/chatId/messageId/服务端文件名`，WebDAV 使用规范化 URL + username 隔离源、远端路径哈希隔离条目。复制或合并整个 `pinned` 目录后，重新添加同一远程即可复用；普通未加密远端文件在该目录中保持原格式和内容可见。
+
+### 飞书云盘
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
+```
+
+默认只读；`--writable` 请求写入，`--root-folder` 指定普通文件夹 token 或链接，`--name` 指定本机显示名。App Secret 也可通过 `--app-secret-file`、`--app-secret-stdin` 或终端隐藏输入提供，不能写入命令参数。设备授权不需要回调地址，关闭或 Ctrl+C 取消等待。应用需开通并发布对应云盘 scope 和 `offline_access`；配置与加密登录态由 GUI/CLI 共用，换机重新授权。
+
+飞书文件与目录 ID 分别是 `fs:file:<token>`、`fs:folder:<token>`；也支持 `/名称/路径` 和 `fs:folder:<token>/子路径`，重名拒绝猜测。`ls` / `upload` / `download` / `copy` / `mkdir` / `delete` 可用，空文件可上传、下载和复制。飞书不支持原地改名和同名覆盖，即使 `--force` 也会报冲突，不先删除旧对象。`remove` 只移除注册，不删除远端文件，保留机器加密登录态。详情及当前验证边界见 [飞书云盘](../guide/remote-locations#飞书普通云盘)。
 
 ### Telegram
 

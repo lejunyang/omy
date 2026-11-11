@@ -309,8 +309,7 @@ pub(super) fn scan_entries(
     let thumbs_arc: Arc<PlaceThumbs> = thumbs.inner().clone();
 
     for (idx, it) in items.iter().enumerate() {
-        let size = it.size.unwrap_or(0);
-        let too_small = size < omy_core::scan::MIN_FILE_SIZE as u64;
+        let too_small = it.size.is_some_and(|size| size < omy_core::scan::MIN_FILE_SIZE as u64);
         // 「仅 .omy」模式下，扩展名不是 .omy 的文件连头部都不请求——
         // 远程每个文件都要一次往返，这一项省的就是这个。
         let ext_omy = it.name.to_ascii_lowercase().ends_with(".omy");
@@ -579,6 +578,13 @@ pub(super) async fn probe_remote_entry(
     place_id: &str,
     stable_source: Option<&omy_remote::virtuals::SourceRef>,
 ) -> RemoteEntry {
+    if e.size.is_none() {
+        match store.stat(&e.id).await {
+            Ok(Some(metadata)) => e.size = metadata.size,
+            Ok(None) => {},
+            Err(_) => { e.probe_failed = true; e.probing = false; return e; }
+        }
+    }
     let size = e.size.unwrap_or(0);
     match fetch_full_header(store, &e.id, size, cache, place_id, stable_source).await {
         Ok(bytes) => {

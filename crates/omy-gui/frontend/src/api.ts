@@ -18,6 +18,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
+  FeishuLoginRequest,
+  FeishuLoginStarted,
   FileKeyInfo,
   FileKeyRequest,
   PasswordManagerCredential,
@@ -844,6 +846,11 @@ export const telegramTdataCheck = (path: any): Promise<any> => invoke('telegram_
  * `tg_tdata_need_passcode` 再向用户要，然后带着它重调。
  */
 export const telegramTdataImport = (path: any, passcode: any): Promise<any> => invoke('telegram_tdata_import', { path, passcode });
+
+export const feishuLoginStart = (request: FeishuLoginRequest): Promise<FeishuLoginStarted> => invoke('feishu_login_start', { request });
+export const feishuLoginFinish = (handle: string): Promise<string> => invoke('feishu_login_finish', { handle });
+export const feishuLoginCancel = (handle: string): Promise<void> => invoke('feishu_login_cancel', { handle });
+export const feishuAuthorizationOpen = (handle: string): Promise<void> => invoke('feishu_authorization_open', { handle });
 
 /** 开始扫码登录。代理由后端统一按全局设置解析。 */
 export const telegramLoginStart = (): Promise<any> => invoke('telegram_login_start');

@@ -3,6 +3,12 @@
 
 pub mod auth;
 pub mod session;
+pub mod store;
+pub mod register;
+pub use store::{FeishuConfig, FeishuStore};
+
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 mod tests;

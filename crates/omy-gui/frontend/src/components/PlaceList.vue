@@ -118,6 +118,7 @@ function onPlaceRowClick(p) {
 function kindLabel(p) {
   if (p.kind === 'nextcloud') return i18n.t('rplace.vendor_nextcloud');
   if (p.kind === 'telegram') return i18n.t('rplace.vendor_telegram');
+  if (p.kind === 'feishu') return i18n.t('feishu.title');
   if (p.kind === 'webdav') return 'WebDAV';
   return p.kind || '';
 }

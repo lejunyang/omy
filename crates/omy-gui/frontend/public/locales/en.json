@@ -1,4 +1,21 @@
 {
+  "feishu": {
+    "title": "Feishu Drive",
+    "desc": "Authorize your own Feishu app. Ordinary files and folders only.",
+    "app_id": "App ID",
+    "app_secret": "App Secret",
+    "root": "Root folder (optional)",
+    "root_hint": "Folder token or Feishu folder URL; blank means My Space",
+    "writable": "Request write access",
+    "permissions": "Enable and publish Drive scopes in your app: drive:drive:readonly and drive:drive.metadata:readonly for reading, drive:drive for writing, and offline_access for refresh. Feishu checks folder permissions. Same-name overwrites are not supported.",
+    "waiting": "Complete authorization in your browser. omy is waiting for the result.",
+    "no_callback": "No callback URL or local listening port is needed. Credentials are encrypted on this device; authorize again on another device.",
+    "open": "Open authorization link",
+    "copy": "Copy link",
+    "copy_hint": "Select and copy the link to your browser manually",
+    "starting": "Requesting authorization…",
+    "authorize": "Authorize"
+  },
   "file_keys": {
     "title": "Public / private keys",
     "explain": "Share a public key to encrypt files; its private key opens them. Each file or encrypted directory supports up to 8 public-key access entries, not a global limit of 8 key pairs.",

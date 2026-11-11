@@ -116,6 +116,7 @@ import PlaceBrowser from './components/PlaceBrowser.vue';
 import TransferScreen from './components/TransferScreen.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import NewRemoteDialog from './components/NewRemoteDialog.vue';
+import FeishuLoginDialog from './components/FeishuLoginDialog.vue';
 import RemotePlaceDialog from './components/RemotePlaceDialog.vue';
 import TgEncryptDialog from './components/TgEncryptDialog.vue';
 import TgUnlockDialog from './components/TgUnlockDialog.vue';
@@ -141,6 +142,12 @@ const showNewRemote = ref(false);
 const showAddPlace = ref(false);
 /** Telegram 登录对话框是否打开。 */
 const showTelegramLogin = ref(false);
+const showFeishuLogin = ref(false);
+async function onFeishuDone(id: string) {
+  showFeishuLogin.value = false;
+  await afterPlaceAdded(id);
+  state.placeBrowserOpen = true;
+}
 
 /** 扫码登录结束。
  *
@@ -204,12 +211,13 @@ async function onPlaceAdded(id) {
 }
 
 /** 统一新建入口选中一种位置类型后，进入对应的既有流程。 */
-async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'virtual') {
+async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'feishu' | 'virtual') {
   showNewRemote.value = false;
   if (kind === 'webdav') {
     showAddPlace.value = true;
     return;
   }
+  if (kind === 'feishu') { showFeishuLogin.value = true; return; }
   if (kind === 'telegram') {
     showTelegramLogin.value = true;
     return;
@@ -1211,6 +1219,7 @@ function onAndroidBack(source: BackSource = 'back') {
   if (plainPreview.value) { plainPreview.value = null; return true; }
   if (citemPreview.value) { citemPreview.value = null; return true; }
   if (showTelegramLogin.value) { showTelegramLogin.value = false; return true; }
+  if (showFeishuLogin.value) { showFeishuLogin.value = false; return true; }
   if (showAddPlace.value) { showAddPlace.value = false; return true; }
   if (showNewRemote.value) { showNewRemote.value = false; return true; }
   if (showDevices.value) { void onDevicePanelClose(); return true; }
@@ -1703,6 +1712,8 @@ onBeforeUnmount(() => {
     @cancel="showAddPlace = false"
     @added="onPlaceAdded"
   />
+
+  <FeishuLoginDialog v-if="showFeishuLogin" @cancel="showFeishuLogin = false" @done="onFeishuDone" />
 
   <TelegramLoginDialog
     v-if="showTelegramLogin"

@@ -8,6 +8,19 @@
  * 消息时间线（这次 TS 化的重点）与文件条目是最值得先钉住的两条链。
  */
 
+/** 飞书设备授权的公开提示，不含设备秘密或令牌。 */
+export interface FeishuLoginStarted {
+  handle: string;
+  prompt: { verification_uri: string; user_code: string; expires_in: number; interval: number };
+}
+export interface FeishuLoginRequest {
+  appId: string;
+  appSecret: string;
+  name: string;
+  rootFolder: string;
+  writable: boolean;
+}
+
 /** 文件公钥清单；私钥和私钥信封不跨 IPC 返回。 */
 export interface FileKeyInfo {
   id: string;

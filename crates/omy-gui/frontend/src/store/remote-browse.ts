@@ -11,7 +11,7 @@ import { locateFile, locateMessage, tgMsgOfId } from './remote-view';
 import { isVirtualPlace, promptVirtualUnlock } from './virtual';
 import { alignToGrid, viewportFillCount } from './grid';
 import { applyBufferedRemoteEntries, remoteDirCache, remoteFileCacheKeyFor } from './remote-files';
-import { promptTgUnlock } from './places';
+import { promptTgUnlock, resetRemoteTrail } from './places';
 
 /** 进入一个远程位置的根目录。 */
 /** 单调递增的「浏览代号」。
@@ -28,6 +28,7 @@ export async function openRemotePlace(id, opts?: { skipReload?: boolean }) {
   // 否则上一屏晚到的 browse 结果会把这个位置的内容覆盖掉（浏览竞态）。
   browseSeq += 1;
   state.remotePlace = id;
+  resetRemoteTrail(id);
   state.remoteDir = '';
   // 切账号先清掉上一个账号的列表：不清的话，切到一个**从没加载过**的账号时
   // 会先显示上一个账号的内容 + 顶部小刷新图标，而不是「占满区域的大加载圈」。
@@ -183,7 +184,7 @@ export async function activateVirtualEntry(entry, mode: 'file' | 'msg' = 'file')
   const place = entry.source_place;
   const dir = entry.source_dir;
   const fileId = entry.source_file;
-  if (!place || !dir || !fileId) {
+  if (!place || dir == null || !fileId) {
     setNotice(i18n.t('virtual.source_missing'));
     return;
   }
@@ -340,7 +341,7 @@ export async function reloadRemoteDir() {
     // limit 判（不是固定 pageSize），因为分栏首屏 limit 是按视口算的。
     state.hasMoreFiles = inDialog
       ? rows.length >= firstFill
-      : (!!state.remoteDir && rows.length >= state.pageSize);
+      : false;
     // 骨架刚落地，把 await 期间早到的识别结果补贴上去。
     // 少了这一句，识别快于 browse 返回时整屏都会卡在「识别中」
     applyBufferedRemoteEntries();

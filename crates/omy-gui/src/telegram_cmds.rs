@@ -1213,7 +1213,7 @@ pub async fn ensure_connected(
 fn telegram_store_connected(store: &omy_remote::PlaceStore) -> bool {
     match store {
         omy_remote::PlaceStore::Telegram(t) => t.is_connected(),
-        omy_remote::PlaceStore::WebDav(_) => false,
+        _ => false,
     }
 }
 
