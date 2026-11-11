@@ -602,7 +602,7 @@ fn decrypt_into(
             rep.dirs = rep.dirs.saturating_add(1);
             decrypt_into(&path, &sub_out, keks, private_keys, dk, cipher, rep, progress)?;
         } else if md.is_file() {
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(bytes) = crate::scan::read_header_area(&path) else {
                 rep.skipped.push(SkippedEntry {
                     path: name,
                     reason: SkipReason::Unreadable,
@@ -620,13 +620,15 @@ fn decrypt_into(
             }
             let opened = crate::file::open_with_keys(&bytes, keks, private_keys)?;
             let plain_name = opened.filename()?;
-            let data = opened.decrypt_all(&bytes)?;
-            let size = data.len() as u64;
+            let size = opened.header.plaintext_size;
 
-            // 文件名来自密文内部，可能含路径分隔符或 `..`——那是攻击手法。
-            // 必须过 sanitize，与容器模式共用同一套规则
+            // 还原也只保留一个块窗口，不能因为入口变成整树就把大视频
+            // 整份密文与明文同时装进内存。认证与内容哈希通过才原子提交。
             let safe = crate::unpack::sanitize_filename(&plain_name);
-            crate::fsatomic::write_atomic(&out_dir.join(&safe), &data)?;
+            let source = crate::source::LocalFileSource::open(&path)?;
+            let mut writer = crate::fsatomic::AtomicWriter::create(&out_dir.join(&safe))?;
+            crate::source::decrypt_to_sink(&source, &opened, &mut |bytes| writer.write_all(bytes), None)?;
+            writer.commit()?;
             rep.files = rep.files.saturating_add(1);
             if let Some(cb) = progress.as_deref_mut() {
                 cb(&safe, size);
