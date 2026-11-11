@@ -1297,10 +1297,8 @@ fn connect_tg(
     let store = rt
         .block_on(super::connect_store(&sp, pw.as_deref(), ctx.config_path))?;
     match store {
-        super::stores::AnyStore::Tg(tg) => Ok((sp, tg)),
-        super::stores::AnyStore::Dav(_) => {
-            bail!("位置 {} 是 WebDAV，这些是 Telegram 专属操作", sp.id)
-        }
+        super::stores::AnyStore::Telegram(tg) => Ok((sp, tg)),
+        _ => bail!("位置 {} 不是 Telegram，这些是 Telegram 专属操作", sp.id),
     }
 }
 
