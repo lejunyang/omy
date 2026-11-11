@@ -943,7 +943,8 @@ async fn failed_stream_length_keeps_source_and_cleans_temporary_upload() {
             .await.expect_err("不匹配的源长度不能成功");
         assert!(!error.residue, "可精确删除的临时对象必须清理干净");
         assert!(!root.join("final.txt").exists(), "失败不能落最终名");
-        assert!(store.list("").await.expect("失败后列目录").is_empty(), "失败不能残留临时名");
+        let leftovers = store.list("").await.expect("失败后列目录");
+        assert!(leftovers.is_empty(), "失败不能残留临时名；declared={declared} error={error:?} leftovers={leftovers:?} requests={:?}", server.snapshot());
         assert_eq!(std::fs::read(&source).expect("源仍在"), bytes, "上传失败不得删除或修改本地源");
     }
     server.shutdown().await;
