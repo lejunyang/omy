@@ -34,6 +34,49 @@ title: 密码与密钥槽
 `--password-env` 传的是变量名，避免了参数可见的问题，但环境变量本身在部分系统上可通过 `/proc/<pid>/environ` 读到。CI 里优先用 `--password-stdin`。
 :::
 
+## 公钥／私钥与密钥访问
+
+公钥可以分享给需要为你加密文件的人；私钥只由你保管，用来打开对应文件。单文件、目录打包和树形加密都支持，每个对象最多 **8 个公钥访问入口**，与原有 8 个密码／设备／恢复槽分别计数。软件保存的密钥对没有 8 对的总数限制。
+
+GUI 在「设置 → 安全与密码 → 公钥／私钥」生成密钥对、保存公钥、导入／导出私钥备份。先「装入私钥」再浏览文件，预览、缩略图和随机读取仍走原来的按块通道。加密对话框的「密钥访问」可选择已保存公钥或粘贴公钥，每行一个；密码留空时仅用公钥加密，并强制保留原件。
+
+```bash
+omy key pair generate 我的密钥
+omy key pair list
+omy key pair import-public 另一把公钥 --file public-key.txt
+omy key pair export-private <公钥指纹> private-key.omykey --password-env BACKUP_PW
+omy key pair import-private 我的密钥 private-key.omykey --password-env BACKUP_PW
+omy encrypt file.txt --public-key <公钥指纹> --no-password --original keep
+omy encrypt photos/ --mode tree --public-key-file public-key.txt --no-password
+omy decrypt file.txt.omy --private-key <公钥指纹> --output-dir ./out
+omy scan ./ --private-key <公钥指纹>
+omy cat file.txt.omy --private-key <公钥指纹> --range 0-1023
+omy verify file.txt.omy --private-key <公钥指纹>
+```
+
+`--public-key` 接受已保存指纹或 `omy-public-v1:` 开头的完整公开文本；`--private-key` 只接本机保存条目的指纹，不接私钥正文。省略 `--no-password` 时可以同时设置密码和公钥；显式私钥与密码来源也可以一起尝试。
+
+私钥加密保存在配置中，保护密钥由本机凭据库保存，按配置位置隔离。直接复制配置到另一台机器、移动配置路径或丢失系统凭据，不等于完成私钥迁移：请先导出带密码的 `.omykey`，在新位置导入。备份密码忘记后无法找回。Windows 使用常规 Credential Manager 保护，不是不可导出的 TPM 私钥，也不要求 Windows Hello；无法防止以你身份运行的恶意程序。私钥绝不写入用户的加密文件或 `.omy-keys`。
+
+### 修改对象的公钥访问
+
+GUI 选中已解锁的加密文件或树，在「密码管理」对话框的「密钥访问」读取／保存公钥集合。CLI 的 `key access` 支持同样操作：
+
+```bash
+omy key access file.omy --list --private-key <当前私钥指纹>
+omy key access file.omy --private-key <当前私钥指纹> --public-key <新公钥指纹>
+omy key access <加密树目录> --password-env PW --public-key-file public-key.txt
+omy key access file.omy --password-env PW --clear
+```
+
+传入的是**修改后完整集合**，不是只追加一把。清除全部公钥必须有可用密码入口，不能删除最后一个访问入口；整树部分失败会列出失败路径，已经成功的项不会自动回滚。
+
+首次给旧文件加公钥，文件头实际增长 **1 KiB**，需原子搬运原密文载荷；此后增删公钥保留固定区域，不重加密载荷。新公钥文件不兼容旧客户端，旧客户端必须拒绝，不会丢弃授权。
+
+::: warning 移除不等于收回
+移除公钥只修改当前副本，不能收回旧副本、已解出的文件密钥或明文。移除本机密钥也不会修改文件的公钥访问。真正更换文件密钥需要重新加密，仍不能收回已泄露的数据。
+:::
+
 ## 一个文件挂多个密码
 
 每个 `.omy` 有 **8 个密钥槽**。每个槽独立包裹同一个文件密钥（FEK），所以任一密码都能单独解开文件，彼此不需要知道对方。
@@ -221,7 +264,7 @@ omy key recovery 文件夹.omy     # 整棵树共用一份恢复码
 复制或移动文件夹时请连它一起带走。它放在文件夹**内部**正是为了这个：
 跟着文件夹走，单独拷一个子目录出去也仍然能解开。
 
-它固定 408 字节，不随密码数量变化——所以外人看不出你配了几个密码。
+不启用公钥时边车为 408 B（可管理模式为 448 B）；启用公钥时分别为 1512 B／1552 B，不随实际公钥数量变化。每个目录都要保留 `.omy-keys`。
 
 ### 换密码不会改文件夹名
 

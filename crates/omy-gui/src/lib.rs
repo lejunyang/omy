@@ -50,6 +50,7 @@ mod devices;
 mod encrypt;
 mod external_edit;
 mod fileops;
+mod file_keys;
 mod keymgmt;
 mod lan;
 mod mime;
@@ -271,6 +272,10 @@ pub fn run() {
             fileops::delete_paths,
             fileops::rename_path,
             fileops::create_folder,
+            file_keys::file_key_list,
+            file_keys::file_key_manage,
+            file_keys::file_key_pick_backup,
+            file_keys::file_key_access,
             keymgmt::manage_key,
             keymgmt::list_slots,
             device_key::device_key_status,

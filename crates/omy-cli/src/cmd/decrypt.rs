@@ -50,6 +50,10 @@ pub struct Args {
     #[arg(long)]
     pub password_stdin: bool,
 
+    /// 使用本机已保存私钥的指纹，可重复；可与显式密码来源一起尝试
+    #[arg(long, conflicts_with = "device")]
+    pub private_key: Vec<String>,
+
     /// 用这台机器上的设备密钥解锁，不输密码（需要系统生物识别确认）
     ///
     /// 要求先用 `omy key device <文件> add` 挂过。
@@ -93,18 +97,12 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         bail!("-o/--output 只能用于单个输入；多个输入请用 --output-dir");
     }
 
-    // 设备密钥路径没有「密码」这个东西，所以密码留空，
-    // 后面按文件取 KEK 时再分流
-    let pw = if a.device {
+    let private = super::file_keys::private_keys(ctx, &a.private_key)?;
+    let src = PasswordSource { env: a.password_env.clone(), file: a.password_file.clone(), stdin: a.password_stdin };
+    src.validate()?;
+    let pw = zeroize::Zeroizing::new(if a.device || (!private.is_empty() && src.is_interactive()) {
         Vec::new()
-    } else {
-        let src = PasswordSource {
-            env: a.password_env.clone(),
-            file: a.password_file.clone(),
-            stdin: a.password_stdin,
-        };
-        read_password(&src, t("prompt.password"), false)?
-    };
+    } else { read_password(&src, t("prompt.password"), false)? });
 
     let mut results = Vec::new();
 
@@ -113,7 +111,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         // read_possibly_sharded 会拿目录去读，得到一个「拒绝访问」之类的
         // IO 错误——用户完全无法从中看出「这是树形加密的目录」
         if f.is_dir() {
-            results.push(decrypt_as_tree(ctx, f, a, &pw)?);
+            results.push(decrypt_as_tree(ctx, f, a, &pw, &private)?);
             continue;
         }
 
@@ -134,12 +132,10 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
 
         // 每个文件的 vault_salt 可能不同，故按文件派生 KEK。
         // 同一 salt 的多个文件由 SessionKeys 缓存复用（见 scan 命令）。
-        let kek = if a.device {
-            device_kek(&h.vault_salt)?
-        } else {
-            Kek::from_password(&pw, &h.vault_salt, h.argon2_params())?
-        };
-        let opened = omy_core::file::open(&data, &[kek])?;
+        let keks = if a.device { vec![device_kek(&h.vault_salt)?] }
+            else if !pw.is_empty() { vec![Kek::from_password(&pw, &h.vault_salt, h.argon2_params())?] }
+            else { Vec::new() };
+        let opened = omy_core::file::open_with_keys(&data, &keks, &private)?;
 
         if opened.is_container() {
             let idx = opened.folder_index()?;
@@ -324,17 +320,12 @@ fn decrypt_as_tree(
     root: &Path,
     a: &Args,
     pw: &[u8],
+    private: &[omy_core::asymmetric::PrivateKey],
 ) -> Result<serde_json::Value> {
-    let Some(sample) = omy_core::tree::find_any_file(root) else {
-        bail!(
-            "{} 看起来不是树形加密的目录（里面找不到任何 .omy 文件）",
-            root.display()
-        );
-    };
-    // 只读头部那一小段：为了取 16 字节的盐去读一个几百 MB 的文件没有道理
-    let head = read_head(&sample, 4096)?;
-    let h = omy_core::file::peek_header(&head)?;
-    let kek = Kek::from_password(pw, &h.vault_salt, h.argon2_params())?;
+    let (salt, cipher, params) = super::file_keys::object_params(root)?;
+    let keks = if a.device { vec![device_kek(&salt)?] }
+        else if !pw.is_empty() { vec![Kek::from_password(pw, &salt, params)?] }
+        else { Vec::new() };
 
     if a.verify_only {
         // 校验模式不落盘，解到临时目录再删。放在密文旁边而不是系统 temp：
@@ -342,12 +333,13 @@ fn decrypt_as_tree(
         let tmp = root.with_file_name(format!(".omy-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
-        let out = omy_core::tree::decrypt_tree(
+        let out = omy_core::tree::decrypt_tree_with_keys(
             root,
             &tmp,
-            &[kek],
-            &h.vault_salt,
-            h.cipher_id,
+            &keks,
+            private,
+            &salt,
+            cipher,
             None,
         );
         // 无论成败都清掉临时明文——它是完整的明文副本，留着是安全问题
@@ -376,12 +368,13 @@ fn decrypt_as_tree(
     let mut on_file = |name: &str, size: u64| {
         ctx.out.trace(&format!("  文件 {} （{}）", name, human_bytes(size)));
     };
-    let rep = omy_core::tree::decrypt_tree(
+    let rep = omy_core::tree::decrypt_tree_with_keys(
         root,
         &target,
-        &[kek],
-        &h.vault_salt,
-        h.cipher_id,
+        &keks,
+        private,
+        &salt,
+        cipher,
         Some(&mut on_file),
     )
     .with_context(|| format!("解开 {} 失败", root.display()))?;
@@ -404,11 +397,6 @@ fn decrypt_as_tree(
         "files": rep.files,
         "dirs": rep.dirs,
     }))
-}
-
-/// 只读文件开头若干字节。
-fn read_head(p: &Path, n: usize) -> Result<Vec<u8>> {
-    omy_core::scan::read_prefix(p, n).with_context(|| format!("打开 {} 失败", p.display()))
 }
 
 /// 把容器载荷展开到磁盘，并把结果展示给用户。

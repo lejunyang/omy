@@ -205,6 +205,36 @@ impl AppState {
         self.inner.lock().ok().map(|mut g| f(&mut g.session))
     }
 
+    /// 用当前会话打开完整头部。私钥与密码均在锁内复制、锁外做认证，
+    /// 预览、还原、远程与缩略图共用入口，不能各自忘记某一种凭据。
+    pub fn open_file(&self, data: &[u8]) -> omy_core::Result<omy_core::file::OpenedFile> {
+        let header = omy_core::file::peek_header(data)?;
+        let (keks, private) = self.with_session(|s| {
+            let keks: Vec<omy_core::crypto::Kek> = s.all_for(&header.vault_salt).into_iter().map(|c| c.kek).collect();
+            let private: Vec<omy_core::asymmetric::PrivateKey> = s.private_keys().into_iter().map(|(_, k)| k).collect();
+            (keks, private)
+        }).ok_or(omy_core::Error::NoMatchingSlot)?;
+        omy_core::file::open_with_keys(data, &keks, &private)
+    }
+
+    /// 读取目录名使用的随机 DK；v2 自描述边车让空目录也可用私钥打开。
+    pub fn open_directory(&self, blob: &[u8], fallback: Option<&omy_core::header::FixedHeader>) -> omy_core::Result<(omy_core::dirsidecar::DirKey, omy_core::crypto::CipherId)> {
+        let (salt, cipher) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
+            let params = omy_core::dirsidecar::public_sidecar_params(blob)?;
+            (params.vault_salt, params.cipher)
+        } else {
+            let header = fallback.ok_or(omy_core::Error::NoMatchingSlot)?;
+            (header.vault_salt, header.cipher_id)
+        };
+        let (keks, private) = self.with_session(|s| {
+            let keks: Vec<omy_core::crypto::Kek> = s.all_for(&salt).into_iter().map(|c| c.kek).collect();
+            let private: Vec<omy_core::asymmetric::PrivateKey> = s.private_keys().into_iter().map(|(_, k)| k).collect();
+            (keks, private)
+        }).ok_or(omy_core::Error::NoMatchingSlot)?;
+        let (dk, _) = omy_core::dirsidecar::open_sidecar_with_keys(blob, &keks, &private, &salt, cipher)?;
+        Ok((dk, cipher))
+    }
+
     /// 是否有任何已解锁的凭据。
     pub fn is_unlocked(&self) -> bool {
         self.inner

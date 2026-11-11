@@ -48,6 +48,9 @@ pub struct Args {
     /// 从标准输入读取密码
     #[arg(long)]
     pub password_stdin: bool,
+    /// 本机已保存私钥的指纹，可重复
+    #[arg(long)]
+    pub private_key: Vec<String>,
 }
 
 /// 执行 `cat`。
@@ -55,22 +58,24 @@ pub struct Args {
 /// # Errors
 ///
 /// 读取失败、密码不匹配、认证失败或写出失败时返回错误。
-pub fn run(_ctx: &Ctx<'_>, a: &Args) -> Result<()> {
+pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
+    let private = super::file_keys::private_keys(ctx, &a.private_key)?;
     let src = PasswordSource {
         env: a.password_env.clone(),
         file: a.password_file.clone(),
         stdin: a.password_stdin,
     };
-    let pw = read_password(&src, t("prompt.password"), false)?;
+    src.validate()?;
+    let pw = if private.is_empty() || !src.is_interactive() { Some(zeroize::Zeroizing::new(read_password(&src, t("prompt.password"), false)?)) } else { None };
 
     let source = LocalFileSource::open(&a.file)?;
     let h = source.header();
 
-    let kek = Kek::from_password(&pw, &h.vault_salt, h.argon2_params())?;
+    let keks = pw.as_ref().map(|pw| Kek::from_password(pw, &h.vault_salt, h.argon2_params()).map(|key| vec![key])).transpose()?.unwrap_or_default();
 
     // open 需要完整头部字节。只读头部那一段，不读载荷。
     let head = read_head(&a.file, h.header_len as usize)?;
-    let opened = omy_core::file::open(&head, &[kek])?;
+    let opened = omy_core::file::open_with_keys(&head, &keks, &private)?;
 
     let total = h.plaintext_size;
     // 统一用「偏移 + 长度」表达，避免闭/开区间混淆。

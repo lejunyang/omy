@@ -337,7 +337,7 @@ export const restorable = computed(() =>
     ? []
     : state.selected
         .map((p) => state.entries.find((e) => e.path === p))
-        .filter((e) => e && e.is_encrypted && e.unlocked),
+        .filter((e) => e && (e.is_encrypted || e.is_encrypted_dir) && e.unlocked),
 );
 
 /** 选中项里可以管理密码的那**一个**。

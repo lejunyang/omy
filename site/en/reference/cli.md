@@ -69,6 +69,9 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--output-dir <DIR>` | Batch output directory |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | Add a key slot, repeatable, up to 8. Interactive only |
+| `--public-key <TEXT_OR_ID>` | Public-key text or a saved fingerprint; repeats, at most 8 per object |
+| `--public-key-file <PATH>` | Public-key text file; repeats |
+| `--no-password` | Public-key-only encryption; no password prompt, originals must be kept |
 | `--kdf-profile <PROFILE>` | `mobile` / `interactive` / `moderate` / `sensitive` |
 | `--vault <PATH>` | Join an existing vault, reusing its salt and KDF parameters |
 | `--cipher <CIPHER>` | `xchacha20` / `aes256gcm` |
@@ -298,6 +301,14 @@ Silicon; only the **Touch ID passwordless unlock** itself is not yet available.
 
 It uses the "any enrolled finger" policy: adding or removing a fingerprint later does
 not invalidate existing device keys.
+
+## key pair / key access
+
+`key pair` manages saved local public/private keys: `list`, `generate <NAME>`, `import-public <NAME> --file <PATH>`, `import-private <NAME> <PATH>`, `export-private <ID> <PATH>` and `remove <ID>`. Private-key import/export requires a backup password through the existing `--password-env`, `--password-file` or `--password-stdin` channels.
+
+`key access <PATH>` manages public-key access for a file, directory container or encrypted tree: `--list` is read-only; `--public-key <TEXT_OR_ID>` / `--public-key-file <PATH>` supplies the entire desired set; `--clear` explicitly removes all public keys but requires a working password entry. Unlock with `--private-key <ID>` or existing password inputs.
+
+`decrypt`, `cat`, `verify` and `scan` also accept repeatable `--private-key <ID>`. An ID is a saved entry's public fingerprint, not private-key text. Without an explicit password channel they use only private keys and do not prompt for a password. Private keys are never printed or placed in encrypted user files. See [Public/private keys](../guide/passwords.md#public-private-keys-and-key-access) for the workflow and old-copy boundary.
 
 ## shard
 

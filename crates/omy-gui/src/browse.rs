@@ -308,44 +308,10 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
         return;
     }
 
-    // 取 vault 参数的样本：先在当前目录里找，找不到再往加密子目录里找。
-    //
-    // 「往子目录里找」是必要的：用户站在密文树的**根的父目录**时，当前层
-    // 只有一个加密目录、没有任何 .omy 文件，此时拿不到 salt 就解不出那个
-    // 目录的名字——而这恰好是最常见的场景（刚加密完，站在原地看产物）。
-    let Some(sample) = omy_core::tree::find_any_file(root) else {
-        return;
-    };
-    // 4 KiB 足够覆盖固定头 + slot 区：这里只要 vault_salt 与 KDF 参数
-    let Ok(prefix) = read_head(&sample, 4096) else {
-        return;
-    };
-    let Ok(header) = omy_core::file::peek_header(&prefix) else {
-        return;
-    };
-
-    let keks: Vec<omy_core::crypto::Kek> = state
-        .with_session(|s| {
-            s.all_for(&header.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keks.is_empty() {
-        return;
-    }
-    // 目录名由每个目录自己的 .omy-keys 边车提供密钥。
-    //
-    // 不再用 DirnameKey::derive(kek)：目录名改成两层结构之后，加密它的
-    // 是一个随机的目录密钥 DK，而 DK 被每把 KEK 各包一份放在边车里。
-    // 沿用旧路径的后果实测过——GUI 里加密文件夹永远解不开，而错误提示
-    // 说「密码不正确」，把人引向完全错误的方向（CLI 明明能开）。
-    //
-    // 顺带解决了一个旧隐患：以前逐个 KEK 派生再逐个试，而 all_for 底层
-    // 是 HashMap、返回顺序每次运行都可能不同，表现为「同一个目录这次
-    // 名字解开了下次变回 base32」。现在任一把钥匙都能从边车解出同一个
-    // DK，顺序不再有影响。
+    // v1 才需要样本文件；v2 边车自描述，空公钥目录也能直接打开。
+    let fallback = omy_core::tree::find_any_file(root)
+        .and_then(|sample| read_head(&sample, 4096).ok())
+        .and_then(|prefix| omy_core::file::peek_header(&prefix).ok());
     for e in entries.iter_mut() {
         if e.is_encrypted_dir {
             let dir = Path::new(&e.path);
@@ -353,12 +319,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             else {
                 continue;
             };
-            let Ok((dk, _)) = omy_core::dirsidecar::open_sidecar(
-                &blob,
-                &keks,
-                &header.vault_salt,
-                header.cipher_id,
-            ) else {
+            let Ok((dk, cipher)) = state.open_directory(&blob, fallback.as_ref()) else {
                 continue;
             };
             // 超长名截断过时，完整密文在 .omy-name 里。它与 .omy-keys
@@ -368,7 +329,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
                 &e.name,
                 long_name.as_deref(),
                 &dk,
-                header.cipher_id,
+                cipher,
             ) {
                 e.real_name = Some(real);
                 e.unlocked = true;
@@ -379,7 +340,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             // 而浏览进密文树时没人调过 scan——所以这里要自己解一次。
             //
             // 这一支本来就是把整组 keks 传下去逐个试的，没有上面那个缺陷
-            if let Some(real) = real_name_of(Path::new(&e.path), &keks) {
+            if let Some(real) = real_name_of(Path::new(&e.path), state) {
                 e.unlocked = true;
                 // 真名的后缀才是有意义的那个：磁盘上一律是 .omy
                 let (kind, mime) = crate::mime::by_extension(&real);
@@ -407,9 +368,9 @@ fn read_head(p: &Path, n: usize) -> std::io::Result<Vec<u8>> {
 ///
 /// 只读头部区域：文件名在 TLV 区，不需要把载荷读进来。1 MiB 与
 /// `enrich_file` 取同一个上限——那里的注释说明了它足够覆盖含缩略图的 TLV 区。
-fn real_name_of(path: &Path, keks: &[omy_core::crypto::Kek]) -> Option<String> {
-    let bytes = read_head(path, 1 << 20).ok()?;
-    let opened = omy_core::file::open(&bytes, keks).ok()?;
+fn real_name_of(path: &Path, state: &Shared) -> Option<String> {
+    let bytes = omy_core::scan::read_header_area(path).ok()?;
+    let opened = state.open_file(&bytes).ok()?;
     opened.filename().ok()
 }
 

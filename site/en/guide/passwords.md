@@ -30,6 +30,49 @@ The reason: command line arguments are visible to other users on the machine and
 `--password-env` passes a name rather than a value, avoiding the visible-argument problem, but the environment itself can be read via `/proc/<pid>/environ` on some systems. Prefer `--password-stdin` in CI.
 :::
 
+## Public / private keys and key access
+
+Share a public key with someone encrypting files for you; keep the private key yourself to open them. Standalone files, directory containers and encrypted trees all work. Each object supports **8 public-key access entries**, separate from its original 8 password/device/recovery slots. There is no global limit of 8 saved key pairs.
+
+In the GUI, **Settings → Security & passwords → Public / private keys** generates pairs, saves public keys and imports/exports private-key backups. Load a private key before browsing. Preview, thumbnails and seeking keep using the same chunked access path. **Key access** in the encrypt dialog selects saved keys or accepts pasted public keys, one per line. A blank password enables public-key-only encryption and always keeps originals.
+
+```bash
+omy key pair generate personal
+omy key pair list
+omy key pair import-public other --file public-key.txt
+omy key pair export-private <fingerprint> private-key.omykey --password-env BACKUP_PW
+omy key pair import-private personal private-key.omykey --password-env BACKUP_PW
+omy encrypt file.txt --public-key <fingerprint> --no-password --original keep
+omy encrypt photos/ --mode tree --public-key-file public-key.txt --no-password
+omy decrypt file.txt.omy --private-key <fingerprint> --output-dir ./out
+omy scan ./ --private-key <fingerprint>
+omy cat file.txt.omy --private-key <fingerprint> --range 0-1023
+omy verify file.txt.omy --private-key <fingerprint>
+```
+
+`--public-key` accepts a saved fingerprint or a complete public text beginning `omy-public-v1:`. `--private-key` accepts only a saved local entry's fingerprint, never private-key text. Omitting `--no-password` allows a password alongside public keys. Explicit private keys and password sources may be tried together.
+
+Private keys are encrypted in configuration; the local credential store holds the protection key, isolated by configuration location. Copying configuration to another machine, moving its path or losing the system credential is not key migration: export a password-protected `.omykey` first and import it at the new location. A lost backup password cannot be recovered. Windows uses ordinary Credential Manager protection, not a non-exportable TPM private key or Windows Hello. Malware running as you is outside this protection. Private keys are never placed in encrypted user files or `.omy-keys`.
+
+### Change an object's public-key access
+
+Select an unlocked encrypted file or tree in the GUI and use **Key access** inside the password-management dialog. The CLI offers the same operations:
+
+```bash
+omy key access file.omy --list --private-key <current-fingerprint>
+omy key access file.omy --private-key <current-fingerprint> --public-key <new-fingerprint>
+omy key access <encrypted-tree> --password-env PW --public-key-file public-key.txt
+omy key access file.omy --password-env PW --clear
+```
+
+Supply the **entire desired set**, not one key to append. Clearing all public keys requires a working password access entry; the last access entry cannot be removed. A partially failed tree update lists failed paths; successful objects are not rolled back.
+
+Adding public keys to an old file grows its header by exactly **1 KiB**, atomically moving the existing ciphertext payload. Later changes keep the fixed region without re-encrypting the payload. Old clients must reject this critical extension rather than discard its access entries.
+
+::: warning Removal cannot recall copies
+Removing a public key changes only the current copy. It cannot recall old copies, extracted file keys or plaintext. Removing a local key does not change file access. Replacing file keys requires re-encryption and still cannot recall leaked data.
+:::
+
 ## Several passwords on one file
 
 Every `.omy` has **8 key slots**. Each independently wraps the same file encryption key (FEK), so any one password opens the file, and none of them needs to know about the others.
@@ -210,8 +253,7 @@ Keep it with the folder when copying or moving. It lives *inside* the folder
 for exactly this reason: it travels with it, so even a single subdirectory
 copied out on its own still opens.
 
-It is a fixed 408 bytes regardless of how many passwords you have, so it
-does not reveal that count to anyone.
+Without public keys the sidecar is 408 B (448 B in manageable mode); with public keys it is 1512 B or 1552 B respectively, independent of the actual public-key count. Keep `.omy-keys` in every directory.
 
 ### Changing the password does not rename the folder
 

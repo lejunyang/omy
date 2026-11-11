@@ -371,6 +371,22 @@ mod tests {
     }
 
     #[test]
+    fn public_key_commands_are_reachable_and_do_not_accept_private_text() {
+        use clap::CommandFactory as _;
+        let root = Cli::command();
+        for name in ["decrypt", "cat", "scan", "verify"] {
+            let mut cmd = root.find_subcommand(name).expect("命令存在").clone();
+            let help = cmd.render_help().to_string();
+            assert!(help.contains("--private-key"), "否则 {name} 只能用密码，私钥功能无法使用");
+            assert!(!help.contains("--private-key-text"), "不能把私钥正文暴露在进程参数里");
+        }
+        assert!(Cli::try_parse_from(["omy", "encrypt", "file.txt", "--no-password", "--public-key", "id"]).is_ok(), "仅公钥必须无需密码可解析");
+        assert!(Cli::try_parse_from(["omy", "encrypt", "file.txt", "--no-password", "--password-env", "PW"]).is_err(), "否则互斥密码来源被悄悄忽略");
+        assert!(Cli::try_parse_from(["omy", "key", "pair", "generate", "本机"]).is_ok(), "保存命令必须真的注册");
+        assert!(Cli::try_parse_from(["omy", "key", "access", "file.omy", "--clear", "--public-key", "id"]).is_err(), "清除与替换不应同时成立");
+    }
+
+    #[test]
     fn subcommand_required() {
         assert!(Cli::try_parse_from(["omy"]).is_err());
     }

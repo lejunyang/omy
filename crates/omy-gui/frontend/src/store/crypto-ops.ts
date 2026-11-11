@@ -78,7 +78,8 @@ export async function restoreSelected(opts) {
   // 字段是 entry_id 不是 id：DirEntry 里的 id 专指「已登记的 FileEntry
   // 的 id」，与磁盘条目本身区分开
   const ids = restorable.value.map((e) => e.entry_id).filter(Boolean);
-  if (!ids.length) {
+  const trees = restorable.value.filter((e) => e.is_encrypted_dir).map((e) => e.path);
+  if (!ids.length && !trees.length) {
     state.error = i18n.te('empty_selection');
     return null;
   }
@@ -101,7 +102,7 @@ export async function restoreSelected(opts) {
   }
 
   try {
-    const summary = await api.decryptPaths({ ids, ...opts });
+    const summary = await api.decryptPaths({ ids, trees, ...opts });
 
     if (summary.failed.length) {
       // 部分失败要说清是哪个、为什么。只报数字的话用户无从下手，

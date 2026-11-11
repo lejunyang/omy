@@ -25,6 +25,7 @@ import { isMobile } from '../viewport';
 import { isAndroid, registerMobileBack } from '../mobile-platform';
 import { setAccent, setTheme } from '../theme';
 import AccentPicker from './AccentPicker.vue';
+import FileKeysPanel from './FileKeysPanel.vue';
 import * as api from '../api';
 import { state, setNotice, reloadRemotePlaces } from '../store';
 
@@ -966,6 +967,7 @@ async function openLogDir() {
 
           <!-- 安全 -->
           <template v-else-if="(isMobile ? mobilePane : pane) === 'security'">
+            <FileKeysPanel />
             <div class="row">
               <label class="lb">{{ i18n.t('settings.auto_lock') }}</label>
               <div class="fld">

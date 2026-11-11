@@ -28,6 +28,7 @@
 
 import { ref, computed, onMounted, useTemplateRef } from 'vue';
 import * as i18n from '../i18n';
+import KeyAccessPanel from './KeyAccessPanel.vue';
 
 const props = defineProps({
   /** 目标条目，需要 path 与显示名。 */
@@ -228,6 +229,7 @@ function submit() {
         </button>
       </div>
 
+      <KeyAccessPanel :path="entry.path" :disabled="busy" />
       <div class="hr"></div>
 
       <div class="field">

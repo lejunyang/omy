@@ -54,6 +54,9 @@ pub struct EncryptRequest {
     /// 密码。
     #[serde(default)]
     pub password: String,
+    /// 允许访问的公开公钥文本，最多八个。无需在加密端持有私钥。
+    #[serde(default)]
+    pub public_keys: Vec<String>,
     /// 密码管理器候选的临时 UUID。设置后由 Rust 后端取出秘密，前端永远
     /// 看不到密码内容；与 `password` 二选一。
     #[serde(default)]
@@ -148,7 +151,7 @@ fn slot_directory_for(req: &EncryptRequest) -> Option<Vec<u8>> {
     }
     let mut dir = omy_core::slotdir::SlotDirectory::new();
     // set 只会在下标越界时失败，0 不可能越界
-    if dir
+    if !req.password.is_empty() && dir
         .set(
             0,
             omy_core::slotdir::SlotEntry::of(omy_core::slotdir::SlotKind::Vault),
@@ -236,8 +239,14 @@ pub async fn encrypt_paths(
         let entry = password_managers.take(&id)?;
         req.password = entry.secret.expose().to_owned();
     }
-    if req.password.is_empty() {
+    if req.password.is_empty() && req.public_keys.is_empty() {
         return Err(CmdError::code("password_required"));
+    }
+    validate_public_keys(&req)?;
+    // 公钥可单独用于加密，但加密端未必有私钥可做还原自检。保留原件，
+    // 不让缺少自检的远程公钥上传变成自动销毁唯一明文。
+    if req.password.is_empty() && req.original != "keep" {
+        return Err(CmdError::code("file_key_keep_original"));
     }
 
     let handle: Shared = std::sync::Arc::clone(&state);
@@ -257,7 +266,15 @@ pub async fn encrypt_paths(
 }
 
 /// 把刚用过的密码装进会话，使新加密的文件立即可见。
+fn validate_public_keys(req: &EncryptRequest) -> CmdResult<Vec<omy_core::asymmetric::PublicKey>> {
+    let keys = req.public_keys.iter().map(|text| omy_core::asymmetric::PublicKey::from_text(text)).collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CmdError::code("file_key_invalid"))?;
+    omy_core::asymmetric::validate_public_keys(&keys).map_err(|_| CmdError::code("file_key_limit"))?;
+    Ok(keys)
+}
+
 fn adopt_credential(state: &Shared, sample: &str, req: &EncryptRequest) {
+    if req.password.is_empty() { return; }
     // 树形模式的产物是**目录**，读它的「前 256 字节」只会失败，
     // 于是这个函数静默返回，用户刚加密完的树立刻显示成锁定——
     // 然后被要求输入他三秒前刚打过的密码。所以目录要先往里找一个文件。
@@ -319,9 +336,12 @@ fn run_encrypt(req: &EncryptRequest, app: Option<&tauri::AppHandle>) -> CmdResul
         None => (omy_core::util::random_16(), params_of(&req.kdf_profile)),
     };
 
-    let kek = Kek::from_password(req.password.as_bytes(), &vault_salt, params)
-        .map_err(|_| CmdError::code("kdf_failed"))?;
-    let keks = [kek];
+    validate_public_keys(req)?;
+    if req.password.is_empty() && req.public_keys.is_empty() { return Err(CmdError::code("password_required")); }
+    if req.password.is_empty() && req.original != "keep" { return Err(CmdError::code("file_key_keep_original")); }
+    let keks = if req.password.is_empty() { Vec::new() } else {
+        vec![Kek::from_password(req.password.as_bytes(), &vault_salt, params).map_err(|_| CmdError::code("kdf_failed"))?]
+    };
 
     let mut items = Vec::new();
     let mut failed = Vec::new();
@@ -445,6 +465,7 @@ fn encrypt_one(
         compress: req.compress,
         chunk_size: req.chunk_size,
         slot_directory: slot_dir,
+        public_keys: validate_public_keys(req).map_err(|e| e.code)?,
         // 必须显式传入！头部记录的 KDF 参数取自这里，而 KEK 是用
         // 外面那份 `params` 派生的。两者不一致时，解密方读头部按错误的
         // 参数派生，就得到一个**永远打不开这个文件的 KEK**——
@@ -536,8 +557,9 @@ fn encrypt_one(
     //
     // 注意必须用 `open_with_password` 而不是复用手上的 `keks`：
     // 后者会跳过「按头部参数重新派生」这一步，恰好绕过要防的问题。
-    omy_core::file::open_with_password(&streamed.head, req.password.as_bytes())
-        .map_err(|_| String::from("verify_failed"))?;
+    if !req.password.is_empty() {
+        omy_core::file::open_with_password(&streamed.head, req.password.as_bytes()).map_err(|_| String::from("verify_failed"))?;
+    }
     writer.commit().map_err(|_| String::from("write_failed"))?;
 
     Ok(EncryptedItem {
@@ -608,6 +630,7 @@ fn encrypt_one_as_tree(
         compress: req.compress,
         chunk_size: req.chunk_size,
         slot_directory: slot_dir,
+        public_keys: validate_public_keys(req).map_err(|e| e.code)?,
         // 与容器模式同一个理由：必须显式传，否则头部记的参数与
         // 实际派生 KEK 用的参数不一致，文件永远打不开
         argon2: params,
@@ -811,6 +834,7 @@ mod tests {
         EncryptRequest {
             paths,
             password: String::from("test-password"),
+            public_keys: Vec::new(),
             password_manager_credential_id: None,
             encrypt_filename: true,
             preserve_extension: false,

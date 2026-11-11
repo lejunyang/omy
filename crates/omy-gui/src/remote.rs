@@ -26,7 +26,6 @@
 //! 请求-响应模型，本来就不允许在一条信道上并发发送。
 
 use crate::devices::{DeviceError, DeviceSession};
-use omy_core::crypto::Kek;
 use omy_net::wire::{Entry, Handle, Request, Response};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -317,27 +316,8 @@ fn describe(e: &Entry, state: &crate::state::AppState) -> RemoteFile {
         header: e.header.clone(),
     };
 
-    // header 里带 vault_salt，据此找会话里可能匹配的 KEK
-    let Ok(peeked) = omy_core::file::peek_header(&e.header) else {
-        return f;
-    };
-    let Some(keks) = state.with_session(|s| {
-        s.all_for(&peeked.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect::<Vec<Kek>>()
-    }) else {
-        return f;
-    };
-    if keks.is_empty() {
-        return f;
-    }
-
-    // open 只访问 data[..header_len]（解 slot、验 MAC、读 TLV 都在头里），
-    // 所以**只传头部字节就够了**——不需要先把整个文件拉下来。
-    // 这正是远端预览能做到「点开就播」的关键：文件名、媒体元信息、
-    // 缩略图全在头部，载荷等播放器真的要了再按需取。
-    let Ok(opened) = omy_core::file::open(&e.header, &keks) else {
+    // 统一打开仅访问完整头部，私钥与密码走同一认证入口，不先取整份载荷。
+    let Ok(opened) = state.open_file(&e.header) else {
         return f;
     };
 

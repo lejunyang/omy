@@ -193,7 +193,7 @@ pub async fn remote_place_open(
     .await
     .map_err(|e| to_cmd_err(&e))?;
 
-    let parsed = match omy_core::file::peek_header(&header) {
+    let _parsed = match omy_core::file::peek_header(&header) {
         Ok(h) => h,
         Err(_) => {
             // 不是 omy 文件 —— 在远程位置里这是**正常情况而不是错误**。
@@ -253,20 +253,7 @@ pub async fn remote_place_open(
         }
     };
 
-    let keks: Vec<Kek> = state
-        .with_session(|s| {
-            s.all_for(&parsed.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let opened = if keks.is_empty() {
-        None
-    } else {
-        omy_core::file::open(&header, &keks).ok()
-    };
+    let opened = state.open_file(&header).ok();
 
     let Some(opened) = opened else {
         // 是 omy 但当前密码集打不开——明确告诉前端是「未解锁」，
@@ -450,24 +437,9 @@ pub async fn remote_decrypt_to_local(
     )
     .await
     .map_err(|e| to_cmd_err(&e))?;
-    let parsed =
-        omy_core::file::peek_header(&header).map_err(|_| CmdError::code("not_an_omy_file"))?;
-
-    let keks: Vec<Kek> = state
-        .with_session(|s| {
-            s.all_for(&parsed.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keks.is_empty() {
-        return Err(CmdError::code("locked"));
-    }
-
-    // 先 open 一次做能力判定与取名/大小；真正解密在阻塞线程里再 open 一次
-    // （OpenedFile 不长期持有，与 omystream 每请求重开一致）。
-    let probe = omy_core::file::open(&header, &keks).map_err(|_| CmdError::code("locked"))?;
+    let shared: Shared = Arc::clone(&state);
+    // 先按会话打开做能力判定，阻塞写出前再次认证，锁定后不会继续授予新访问。
+    let probe = shared.open_file(&header).map_err(|_| CmdError::code("locked"))?;
     // 容器（加密文件夹）需要整份索引后解压，无法走单文件流式，本期明确拒绝，
     // 不静默产出一个打不开的东西
     if probe.is_container() {
@@ -506,7 +478,7 @@ pub async fn remote_decrypt_to_local(
                     stable_source.ok_or_else(|| "remote_source_unidentified".to_string())?,
                     server_name.unwrap_or_else(|| path.clone()),
                 );
-        let opened = omy_core::file::open(&header, &keks).map_err(|_| "locked".to_string())?;
+        let opened = shared.open_file(&header).map_err(|_| "locked".to_string())?;
 
         use std::io::Write;
         let _ = std::fs::remove_file(&part_path);
@@ -679,14 +651,7 @@ pub async fn remote_list_container(
     let header = f.header.clone();
     let shared: Shared = Arc::clone(&state);
     let idx = tauri::async_runtime::spawn_blocking(move || {
-        let h = omy_core::file::peek_header(&header).ok()?;
-        let keks: Vec<omy_core::crypto::Kek> = shared.with_session(|s| {
-            s.all_for(&h.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })?;
-        let opened = omy_core::file::open(&header, &keks).ok()?;
+        let opened = shared.open_file(&header).ok()?;
         opened.folder_index().ok()
     })
     .await

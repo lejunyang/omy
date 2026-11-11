@@ -57,6 +57,11 @@ pub enum Cmd {
     Restore(RestoreArgs),
     /// 管理设备密钥（用系统生物识别免密解锁：Windows Hello / Touch ID）
     Device(DeviceArgs),
+    /// 管理本机保存的文件公钥／私钥
+    #[command(subcommand)]
+    Pair(super::file_keys::Cmd),
+    /// 读取或替换单文件、目录包、加密树的公钥访问
+    Access(super::file_keys::AccessArgs),
 }
 
 /// 设备密钥的操作。
@@ -207,6 +212,8 @@ pub fn run(ctx: &Ctx<'_>, c: &Cmd) -> Result<()> {
         Cmd::Recovery(a) => recovery(ctx, a),
         Cmd::Restore(a) => restore(ctx, a),
         Cmd::Device(a) => device(ctx, a),
+        Cmd::Pair(cmd) => super::file_keys::run(ctx, cmd),
+        Cmd::Access(args) => super::file_keys::access(ctx, args),
     }
 }
 

@@ -8,6 +8,25 @@
  * 消息时间线（这次 TS 化的重点）与文件条目是最值得先钉住的两条链。
  */
 
+/** 文件公钥清单；私钥和私钥信封不跨 IPC 返回。 */
+export interface FileKeyInfo {
+  id: string;
+  name: string;
+  public_key: string;
+  has_private_key: boolean;
+  unlocked: boolean;
+}
+
+/** 只承载公开公钥、条目标识、备份路径及短暂输入的备份密码。 */
+export interface FileKeyRequest {
+  action: 'generate' | 'import_public' | 'import_private' | 'export_private' | 'unlock' | 'lock' | 'remove';
+  name?: string;
+  id?: string;
+  public_key?: string;
+  path?: string;
+  password?: string;
+}
+
 /** 一条 Telegram 消息行（后端 telegram::store::MessageRow 的投影）。
  *  字段大多可空：纯文本消息没有 file_*；没有缩略图/时长/回复时对应字段为 null。 */
 export interface MessageRow {

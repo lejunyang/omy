@@ -51,7 +51,10 @@ pub struct ConfigPaths {
 /// 配置文件存在但损坏时返回 `config_read_failed`。
 #[tauri::command]
 pub fn config_get() -> CmdResult<omy_config::Config> {
-    omy_config::Config::load().map_err(|e| to_cmd_err("config_read_failed", &e))
+    let mut config = omy_config::Config::load().map_err(|e| to_cmd_err("config_read_failed", &e))?;
+    // 设置页只可读公钥；私钥信封也不需要进入 WebView。
+    for key in &mut config.file_keys { key.private_secret = None; }
+    Ok(config)
 }
 
 pub(crate) fn clear_telegram_place_urls(config: &mut omy_config::Config) -> bool {
@@ -114,7 +117,9 @@ pub fn config_set(
         let disk_api_id = fresh.remote.telegram_api_id;
         let disk_api_hash = fresh.remote.telegram_api_hash.clone();
         let disk_associations = fresh.password_managers.keepassxc.associations.clone();
+        let disk_file_keys = fresh.file_keys.clone();
         *fresh = config.clone();
+        fresh.file_keys = disk_file_keys;
         fresh.remote.places = disk_places;
         fresh.remote.telegram_api_id = disk_api_id;
         fresh.remote.telegram_api_hash = disk_api_hash;

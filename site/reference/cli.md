@@ -69,6 +69,9 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--output-dir <DIR>` | 批量输出目录 |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | 追加密码 slot，可重复，最多 8 个。仅交互式 |
+| `--public-key <TEXT_OR_ID>` | 公钥文本或已保存指纹，可重复，每对象最多 8 个 |
+| `--public-key-file <PATH>` | 公钥文本文件，可重复 |
+| `--no-password` | 仅用公钥加密，不提示密码，必须保留原件 |
 | `--kdf-profile <PROFILE>` | `mobile` / `interactive` / `moderate` / `sensitive` |
 | `--vault <PATH>` | 加入已有库，复用其 vault salt 与 KDF 参数 |
 | `--cipher <CIPHER>` | `xchacha20` / `aes256gcm` |
@@ -283,6 +286,14 @@ omy decrypt secret.omy --device      # 用它解锁
 位置等）已在 Apple Silicon 上真机验证过；只是**Touch ID 免密这一项**尚未可用。
 
 用的是「任意已录入指纹均可」这一档：之后增删指纹不会让已有设备密钥失效。
+
+## key pair / key access
+
+`key pair` 管理本机保存的公钥／私钥：`list`、`generate <NAME>`、`import-public <NAME> --file <PATH>`、`import-private <NAME> <PATH>`、`export-private <ID> <PATH>`、`remove <ID>`。私钥导入／导出必须提供备份密码，使用现有 `--password-env`／`--password-file`／`--password-stdin` 通道。
+
+`key access <PATH>` 管理单文件、目录包或整棵加密树的公钥访问：`--list` 只读；`--public-key <TEXT_OR_ID>`／`--public-key-file <PATH>` 指定修改后完整集合；`--clear` 明确清除全部公钥，但必须保留可用密码入口。用 `--private-key <ID>` 或现有密码通道解锁。
+
+`decrypt`、`cat`、`verify`、`scan` 也接受可重复的 `--private-key <ID>`。ID 是保存条目的公钥指纹，不是私钥内容；未显式指定密码通道时只用私钥，不出现密码提示。私钥不会输出到终端或写进用户加密文件。详细流程和旧副本边界见[公钥／私钥](../guide/passwords.md#公钥／私钥与密钥访问)。
 
 ## shard
 

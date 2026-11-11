@@ -811,26 +811,9 @@ pub(super) fn probe_omy(
     bytes: &[u8],
     state: &crate::commands::Shared,
 ) -> Option<(bool, Option<String>, Option<u64>, bool)> {
-    let header = omy_core::file::peek_header(bytes).ok()?;
-
-    // 能解析出头部就说明是 omy 文件，即便打不开
-    let keks = state.with_session(|s| {
-        s.all_for(&header.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect::<Vec<_>>()
-    });
-
-    let Some(keks) = keks else {
-        return Some((false, None, None, false));
-    };
-    if keks.is_empty() {
-        return Some((false, None, None, false));
-    }
-
-    // open 只访问 data[..header_len]，所以传头部字节就够——
-    // 这正是远程不必下载整个文件也能显示真实文件名的原因
-    match omy_core::file::open(bytes, &keks) {
+    omy_core::file::peek_header(bytes).ok()?;
+    // 所有访问凭据共用同一认证入口，私钥扫描不能被空 KEK 列表挡住。
+    match state.open_file(bytes) {
         Ok(opened) => {
             let name = opened.filename().ok();
             let has_thumb = opened.thumbnail().is_ok();

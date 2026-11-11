@@ -1,4 +1,13 @@
 {
+  "file_key_not_found": "File key not found",
+  "file_key_public_only": "This entry has a public key only; no private key can be loaded",
+  "file_key_invalid_backup": "The private-key backup or saved key is invalid",
+  "file_key_name_required": "Enter a key name with 1–128 characters",
+  "file_key_protection_failed": "Device credential protection is unavailable; the private key was not saved. Check the system credential store.",
+  "file_key_invalid": "Invalid public or private key; check the type, version and checksum",
+  "file_key_limit": "Each file or encrypted directory supports at most 8 distinct public keys",
+  "file_key_keep_original": "Public-key-only encryption must keep originals until decryption with the private key is verified",
+  "file_key_access_failed": "Could not update key access; the original file was not changed. The last usable access entry cannot be removed.",
   "tg_advanced_invalid": "The advanced query, selection or cursor is invalid; search again",
   "tg_advanced_target": "The batch action requires a matching destination",
   "tg_forward_uncertain": "The forward result could not be confirmed; check the destination before sending again",

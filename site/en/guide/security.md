@@ -90,9 +90,9 @@ The interface also **does not enable** Tauri's `protocol-asset`, which would exp
 
 ## A forgotten password means lost data
 
-There is deliberately no backdoor, master key or recovery phrase.
+There is no backdoor or platform master key. A recovery code configured ahead of time, another password, or the private key corresponding to an allowed public key can provide independent access. If every usable credential is lost, the data cannot be recovered. Local encryption of saved private keys does not defend against malware running as you; export a password-protected backup before migrating.
 
-This is not an oversight: any recovery mechanism is another route around the password, and therefore another attack surface. Back up your passwords yourself.
+Back up access credentials yourself. Removing a public key or password from the current file cannot recall old copies, extracted file keys or plaintext.
 
 ## High KDF profiles cost both ways
 

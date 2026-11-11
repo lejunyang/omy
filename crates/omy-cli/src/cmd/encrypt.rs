@@ -62,6 +62,16 @@ pub struct Args {
     #[arg(long)]
     pub password_stdin: bool,
 
+    /// 仅公钥加密，不提示输入密码；必须提供公钥并保留原件
+    #[arg(long, conflicts_with_all = ["password_env", "password_file", "password_stdin", "add_password"])]
+    pub no_password: bool,
+    /// 公钥文本或本机保存的公钥指纹，可重复，单对象最多 8 个
+    #[arg(long)]
+    pub public_key: Vec<String>,
+    /// 公钥文本文件，可重复
+    #[arg(long)]
+    pub public_key_file: Vec<PathBuf>,
+
     /// 追加更多密码 slot（可重复，最多 8 个）。仅交互式输入。
     #[arg(long, action = clap::ArgAction::Count)]
     pub add_password: u8,
@@ -320,8 +330,13 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         file: a.password_file.clone(),
         stdin: a.password_stdin,
     };
-    let mut passwords: Vec<Vec<u8>> = Vec::new();
-    passwords.push(read_password(&src, t("prompt.password"), src.is_interactive())?);
+    let public_keys = super::file_keys::public_keys(ctx, &a.public_key, &a.public_key_file)?;
+    if a.no_password && public_keys.is_empty() { bail!("--no-password 必须提供至少一个公钥"); }
+    if a.no_password && original != OriginalAction::Keep { bail!("仅公钥加密必须 --original keep，确认对应私钥可以解密后再处理原件"); }
+    let mut passwords = zeroize::Zeroizing::new(Vec::<Vec<u8>>::new());
+    if !a.no_password {
+        passwords.push(read_password(&src, t("prompt.password"), src.is_interactive())?);
+    }
     for i in 0..a.add_password {
         let p = read_password(
             &PasswordSource::default(),
@@ -373,7 +388,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     ));
 
     let mut keks = Vec::with_capacity(passwords.len());
-    for pw in &passwords {
+    for pw in passwords.iter() {
         keks.push(Kek::from_password(pw, &vault_salt, params)?);
     }
 
@@ -408,10 +423,10 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         // 没有单一的「明文载荷 + 密文字节」可以交给下面那条流水线。
         // 硬塞进去的话，进度条、媒体探测、JSON 契约全都要加分支判断，
         // 而它们对树形模式没有一个是适用的
+        let mut base_opts = opts_base(name_mode, compress, level, chunk_u32, cipher, params, slot_dir.clone());
+        base_opts.public_keys = public_keys.clone();
         if meta.is_dir() && a.mode == DirMode::Tree {
-            let one = encrypt_as_tree(ctx, p, a, &keks, &vault_salt, &opts_base(
-                name_mode, compress, level, chunk_u32, cipher, params, slot_dir.clone(),
-            ), original)?;
+            let one = encrypt_as_tree(ctx, p, a, &keks, &vault_salt, &base_opts, original)?;
             total_in += one.0;
             total_out += one.1;
             results.push(one.2);
@@ -479,7 +494,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             moov_cache: prepared.moov_cache.clone(),
             folder_index: folder_placeholder,
             slot_directory: slot_dir.clone(),
-            public_keys: Vec::new(),
+            public_keys: public_keys.clone(),
             reserve_key_access: false,
         };
 

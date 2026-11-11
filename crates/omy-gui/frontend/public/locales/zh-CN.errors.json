@@ -1,4 +1,13 @@
 {
+  "file_key_not_found": "找不到这把文件密钥",
+  "file_key_public_only": "这条记录只有公钥，无法装入私钥",
+  "file_key_invalid_backup": "私钥备份或已保存的密钥无效",
+  "file_key_name_required": "请输入 1–128 字符的密钥名称",
+  "file_key_protection_failed": "无法使用本机凭据保护，私钥未保存；请检查系统凭据库",
+  "file_key_invalid": "公钥或私钥格式无效，请检查类型、版本与校验码",
+  "file_key_limit": "单个文件或加密目录最多 8 个不重复的公钥",
+  "file_key_keep_original": "仅公钥加密必须保留原件，请先确认对应私钥能够解密",
+  "file_key_access_failed": "无法修改公钥访问，原文件未改动；不能移除最后一个可用入口",
   "tg_advanced_invalid": "高级搜索条件、选择范围或游标无效，请重新搜索",
   "tg_advanced_target": "批量操作缺少正确的目标，请重新选择",
   "tg_forward_uncertain": "转发结果未能确认，请检查目标对话，避免重复转发",

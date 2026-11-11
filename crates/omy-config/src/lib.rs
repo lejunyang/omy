@@ -112,6 +112,22 @@ pub struct Config {
     pub password_managers: PasswordManagers,
     /// 远程位置与缓存。
     pub remote: Remote,
+    /// 文件公钥与加密保存的私钥，与局域网设备身份完全独立。
+    pub file_keys: Vec<SavedFileKey>,
+}
+
+/// 保存的文件密钥条目。最多八个是单对象限制，不限制本清单长度。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFileKey {
+    /// 公钥指纹，作为稳定条目标识。
+    pub id: String,
+    /// 用户给密钥起的名字。
+    pub name: String,
+    /// 可以分享的公钥文本。
+    pub public_key: String,
+    /// 机器保护的私钥信封，绝不明文保存或返回给前端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_secret: Option<String>,
 }
 
 /// 默认加密参数。

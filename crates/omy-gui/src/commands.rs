@@ -427,10 +427,7 @@ fn read_media_extras(
     handle: &Shared,
 ) -> Option<(Option<omy_media::MediaMeta>, bool, bool)> {
     let bytes = read_header_area(Path::new(path)).ok()?;
-    let h = omy_core::file::peek_header(&bytes).ok()?;
-    let keks: Vec<omy_core::crypto::Kek> =
-        handle.with_session(|s| s.all_for(&h.vault_salt).into_iter().map(|c| c.kek).collect())?;
-    let opened = omy_core::file::open(&bytes, &keks).ok()?;
+    let opened = handle.open_file(&bytes).ok()?;
     let has_thumb = opened.thumbnail().is_ok();
     // 目录容器的载荷是多个文件拼接。不认出来的话，前端会把整包
     // 当成单个文件送去预览，得到一堆拼在一起的字节
@@ -675,14 +672,7 @@ pub async fn list_container(
         // 索引在 TLV 区，读头部就够，不必把整个容器载荷读进来。
         // 大容器的索引可达 MB 量级，给 4 MiB 上限
         let bytes = read_prefix(Path::new(&path), 4 << 20).ok()?;
-        let h = omy_core::file::peek_header(&bytes).ok()?;
-        let keks: Vec<omy_core::crypto::Kek> = handle.with_session(|s| {
-            s.all_for(&h.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })?;
-        let opened = omy_core::file::open(&bytes, &keks).ok()?;
+        let opened = handle.open_file(&bytes).ok()?;
         opened.folder_index().ok()
     })
     .await

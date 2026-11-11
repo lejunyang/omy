@@ -38,7 +38,7 @@ const totalSize = computed(() =>
 );
 
 /** 有没有文件夹容器。有的话要提示会建一层目录。 */
-const hasContainer = computed(() => props.targets.some((t) => t.is_container));
+const hasContainer = computed(() => props.targets.some((t) => t.is_container || t.is_encrypted_dir));
 
 /** 最终落点，直接显示给用户。
  *

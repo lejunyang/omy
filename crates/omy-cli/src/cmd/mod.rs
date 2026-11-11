@@ -10,6 +10,7 @@ pub mod completion;
 pub mod decrypt;
 pub mod doctor;
 pub mod encrypt;
+pub mod file_keys;
 pub mod info;
 pub mod key;
 pub mod list;

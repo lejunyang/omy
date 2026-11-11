@@ -52,6 +52,9 @@ pub struct DecryptProgress {
 pub struct DecryptRequest {
     /// 要还原的文件 id（已在会话里登记过的加密文件）。
     pub ids: Vec<String>,
+    /// 整棵树没有文件 id，用目录路径表示；后端须认证目录边车。
+    #[serde(default)]
+    pub trees: Vec<String>,
     /// 目标目录。
     ///
     /// `None` 表示还原到加密文件所在目录——与 CLI 不带 `--output-dir`
@@ -171,7 +174,7 @@ pub async fn decrypt_paths(
     state: State<'_, Shared>,
     req: DecryptRequest,
 ) -> CmdResult<DecryptSummary> {
-    if req.ids.is_empty() {
+    if req.ids.is_empty() && req.trees.is_empty() {
         return Err(CmdError::code("empty_selection"));
     }
 
@@ -197,6 +200,7 @@ pub async fn decrypt_paths(
         }
     }
 
+    for path in &req.trees { jobs.push((path.clone(), PathBuf::from(path))); }
     let handle: Shared = std::sync::Arc::clone(&state);
 
     // 大文件解密 + 写盘是重活，必须离开异步执行器
@@ -216,6 +220,30 @@ pub async fn decrypt_paths(
     .map_err(|_| CmdError::code("internal"))?
 }
 
+/// 整树还原共用核心，目录边车先认证，空公钥树也不依赖样本文件。
+fn restore_tree(state: &Shared, src: &Path, req: &DecryptRequest) -> Result<RestoredItem, String> {
+    let blob = std::fs::read(src.join(omy_core::dirsidecar::KEYS_SIDECAR)).map_err(|_| String::from("read_failed"))?;
+    let fallback = omy_core::tree::find_any_file(src).and_then(|p| omy_core::scan::read_header_area(&p).ok()).and_then(|head| omy_core::file::peek_header(&head).ok());
+    let (dk, cipher) = state.open_directory(&blob, fallback.as_ref()).map_err(|_| String::from("locked"))?;
+    let salt = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
+        omy_core::dirsidecar::public_sidecar_params(&blob).map_err(|_| String::from("corrupted"))?.vault_salt
+    } else { fallback.ok_or_else(|| String::from("not_encrypted_tree"))?.vault_salt };
+    let disk_name = src.file_name().map(|s| s.to_string_lossy().into_owned()).ok_or_else(|| String::from("not_encrypted_tree"))?;
+    let long_name = if disk_name.contains('~') { Some(std::fs::read(src.join(omy_core::dirname::DIRNAME_SIDECAR)).map_err(|_| String::from("read_failed"))?) } else { None };
+    let name = omy_core::dirname::decrypt_dirname_with(&disk_name, long_name.as_deref(), &dk, cipher).map_err(|_| String::from("corrupted"))?;
+    let target = req.target_dir.as_ref().map(PathBuf::from).or_else(|| src.parent().map(Path::to_path_buf)).ok_or_else(|| String::from("target_not_a_dir"))?;
+    if !req.overwrite && target.join(omy_core::unpack::sanitize_filename(&name)).exists() { return Err(String::from("target_exists")); }
+    let (keks, private) = state.with_session(|s| (s.all_for(&salt).into_iter().map(|c| c.kek).collect::<Vec<_>>(), s.private_keys().into_iter().map(|(_, k)| k).collect::<Vec<_>>())).ok_or_else(|| String::from("locked"))?;
+    let mut size = 0u64;
+    let mut progress = |_: &str, bytes: u64| { size = size.saturating_add(bytes); };
+    let rep = omy_core::tree::decrypt_tree_with_keys(src, &target, &keks, &private, &salt, cipher, Some(&mut progress)).map_err(|_| String::from("decrypt_failed"))?;
+    Ok(RestoredItem {
+        source: src.to_string_lossy().into_owned(), output: rep.root.to_string_lossy().into_owned(), is_container: true, files: rep.files, dirs: rep.dirs, size,
+        adjusted: Vec::new(), skipped: rep.skipped.iter().map(|s| (s.path.clone(), s.reason.code().to_owned())).collect(),
+        metadata: MetadataNote { unsupported: vec![(String::from("not_recorded"), rep.files)], ..Default::default() },
+    })
+}
+
 /// 还原单个加密文件。
 fn restore_one(
     state: &Shared,
@@ -223,27 +251,12 @@ fn restore_one(
     req: &DecryptRequest,
     progress: Option<(&tauri::AppHandle, usize, usize)>,
 ) -> Result<RestoredItem, String> {
+    if src.is_dir() { return restore_tree(state, src, req); }
     // 只读头部、载荷按窗口从磁盘取：原来整个密文读进内存再整份解密，
     // 几 GB 的文件峰值内存是文件大小的两倍以上，手机上直接被系统杀掉
     let data = omy_core::scan::read_header_area(src).map_err(|_| String::from("read_failed"))?;
-    let header =
-        omy_core::file::peek_header(&data).map_err(|_| String::from("not_an_omy_file"))?;
-
-    // 用会话里已有的凭据，不再问密码：文件能出现在列表里就说明
-    // 它已经解锁过了。再弹一次密码框是在问用户三秒前刚输过的东西
-    let keks: Vec<omy_core::crypto::Kek> = state
-        .with_session(|s| {
-            s.all_for(&header.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keks.is_empty() {
-        return Err(String::from("locked"));
-    }
-
-    let opened = omy_core::file::open(&data, &keks).map_err(|_| String::from("locked"))?;
+    let opened = state.open_file(&data).map_err(|_| String::from("locked"))?;
+    let header = &opened.header;
     let source =
         omy_core::source::LocalFileSource::open(src).map_err(|_| String::from("read_failed"))?;
 
@@ -386,6 +399,36 @@ fn restore_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_key_restores_tree_and_empty_tree_without_password() {
+        let root = std::env::temp_dir().join(format!("omy-gui-tree-{}", omy_core::util::random_16().iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
+        std::fs::create_dir(&root).expect("独立测试目录");
+        let input = root.join("资料");
+        std::fs::create_dir(&input).expect("原件目录");
+        std::fs::write(input.join("note.txt"), b"public-key tree").expect("原件");
+        let empty = root.join("空目录");
+        std::fs::create_dir(&empty).expect("空树");
+        let private = omy_core::asymmetric::PrivateKey::generate();
+        let public = private.public_key().expect("公钥");
+        let opts = omy_core::file::EncryptOptions { public_keys: vec![public], ..Default::default() };
+        let salt = omy_core::util::random_16();
+        let tree = omy_core::tree::encrypt_tree(&input, &root, &[], &salt, &opts, None).expect("公钥树");
+        let empty_tree = omy_core::tree::encrypt_tree(&empty, &root, &[], &salt, &opts, None).expect("公钥空树");
+        let state = std::sync::Arc::new(crate::state::AppState::new());
+        state.with_session(|s| s.add_private_key("测试", private)).expect("会话").expect("装入私钥");
+        let target = root.join("还原");
+        std::fs::create_dir(&target).expect("还原目录");
+        let req = DecryptRequest { ids: Vec::new(), trees: Vec::new(), target_dir: Some(target.to_string_lossy().into_owned()), overwrite: false };
+        let rep = restore_one(&state, &tree.root, &req, None).expect("仅私钥还原整树");
+        assert_eq!(rep.files, 1, "否则 GUI 会把加密树当作单文件读取");
+        assert_eq!(std::fs::read(target.join("资料/note.txt")).expect("还原原件"), b"public-key tree", "目录名与正文必须同时还原");
+        assert!(restore_one(&state, &tree.root, &req, None).is_err(), "未允许覆盖时不能覆盖既有明文树");
+        let rep = restore_one(&state, &empty_tree.root, &req, None).expect("空树不依赖样本");
+        assert_eq!(rep.files, 0, "空树不能伪造成功文件");
+        assert!(target.join("空目录").is_dir(), "否则空树会被误判为不是加密目录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn metadata_note_keeps_unsupported_and_failures_apart() {

@@ -18,6 +18,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
+  FileKeyInfo,
+  FileKeyRequest,
   PasswordManagerCredential,
   PasswordManagerStatus,
   TgAdvancedQuery,
@@ -157,6 +159,13 @@ export const DECRYPT_PROGRESS_EVENT = 'decrypt://progress';
 /** 订阅还原进度，返回取消订阅的函数。载荷字段与加密进度一致。 */
 export const onDecryptProgress = (handler: (payload: any) => void): Promise<() => void> =>
   listen(DECRYPT_PROGRESS_EVENT, (e) => handler(e.payload));
+
+/* ---------------- 公钥／私钥 ---------------- */
+export const fileKeyList = (): Promise<FileKeyInfo[]> => invoke('file_key_list');
+export const fileKeyManage = (req: FileKeyRequest): Promise<FileKeyInfo | null> => invoke('file_key_manage', { req });
+export const fileKeyPickBackup = (save: boolean, title: string): Promise<string | null> => invoke('file_key_pick_backup', { save, title });
+export const fileKeyAccess = (path: string, write = false, publicKeys: string[] = []): Promise<string[]> =>
+  invoke('file_key_access', { req: { path, public_keys: publicKeys }, write });
 
 /* ---------------- 密码管理 ---------------- */
 

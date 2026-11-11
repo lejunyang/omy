@@ -319,21 +319,11 @@ pub async fn external_edit_open(
         }
         encrypted = omy_core::file::is_omy_file(&remote);
         let (remote, plaintext) = if encrypted {
-            let header =
-                omy_core::file::peek_header(&remote).map_err(|_| CmdError::code("corrupted"))?;
-            let keks: Vec<Kek> = state
-                .with_session(|s| {
-                    s.all_for(&header.vault_salt)
-                        .into_iter()
-                        .map(|c| c.kek)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let shared: Shared = Arc::clone(&state);
             // 密文移进阻塞任务再还回来，而不是克隆一份：文件可能有几百 MB，
             // 克隆会让峰值内存多出整整一份密文
             tokio::task::spawn_blocking(move || {
-                let opened =
-                    omy_core::file::open(&remote, &keks).map_err(|_| CmdError::code("locked"))?;
+                let opened = shared.open_file(&remote).map_err(|_| CmdError::code("locked"))?;
                 if opened.is_container() {
                     return Err(CmdError::code("remote_container_unsupported"));
                 }
@@ -603,7 +593,8 @@ async fn sync_one(
                         .collect()
                 })
                 .unwrap_or_default();
-            if keks.is_empty() {
+            let private: Vec<omy_core::asymmetric::PrivateKey> = state.with_session(|s| s.private_keys().into_iter().map(|(_, k)| k).collect()).unwrap_or_default();
+            if keks.is_empty() && private.is_empty() {
                 return Err(SyncFailure::Pending(String::from("locked")));
             }
             let encrypted = tokio::task::spawn_blocking(move || {
@@ -615,8 +606,8 @@ async fn sync_one(
                 };
                 let mut nonce = [0u8; 7];
                 omy_core::util::fill_random(&mut nonce);
-                omy_core::reencrypt::replace_plaintext_preserving_slots(
-                    &source, &keks, &local, &meta, nonce,
+                omy_core::reencrypt::replace_plaintext_preserving_slots_with_keys(
+                    &source, &keks, &private, &local, &meta, nonce,
                 )
                 .map(|v| v.bytes)
                 .map_err(|_| SyncFailure::Failed(String::from("encrypt_failed")))

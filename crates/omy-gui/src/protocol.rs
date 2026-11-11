@@ -50,7 +50,6 @@
 use crate::place_files::{PlaceFiles, PlaceThumbs};
 use crate::remote::RemoteSession;
 use crate::state::AppState;
-use omy_core::crypto::Kek;
 use omy_core::file::OpenedFile;
 use omy_core::source::{LocalFileSource, read_source_range};
 use std::sync::Arc;
@@ -539,14 +538,7 @@ fn serve_container_item(
 fn open_for(state: &Arc<AppState>, path: &str) -> Option<(LocalFileSource, OpenedFile)> {
     // 头部与载荷分开读，避免长音频每次 seek 都重新把整个密文载入内存。
     let bytes = crate::commands::read_header_area(std::path::Path::new(path)).ok()?;
-    let h = omy_core::file::peek_header(&bytes).ok()?;
-    let keks: Vec<Kek> = state.with_session(|s| {
-        s.all_for(&h.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect()
-    })?;
-    let opened = omy_core::file::open(&bytes, &keks).ok()?;
+    let opened = state.open_file(&bytes).ok()?;
     Some((LocalFileSource::open(path).ok()?, opened))
 }
 
@@ -796,14 +788,7 @@ fn serve_remote_thumb(state: &Arc<AppState>, remote: &Arc<RemoteSession>, id: &s
 ///
 /// 头部字节在 LIST 时就随条目一起拿到了，所以这里不产生任何网络往返。
 fn open_remote(state: &Arc<AppState>, f: &crate::remote::RemoteFile) -> Option<OpenedFile> {
-    let h = omy_core::file::peek_header(&f.header).ok()?;
-    let keks: Vec<Kek> = state.with_session(|s| {
-        s.all_for(&h.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect()
-    })?;
-    omy_core::file::open(&f.header, &keks).ok()
+    state.open_file(&f.header).ok()
 }
 
 /// 返回远程存储位置（WebDAV 等）文件正文，支持 Range。
@@ -1033,14 +1018,7 @@ fn serve_place_container_item(
 
 /// 用会话密钥打开一段远程文件头（播放句柄与缩略图句柄共用）。
 fn open_place_header(state: &Arc<AppState>, header: &[u8]) -> Option<OpenedFile> {
-    let h = omy_core::file::peek_header(header).ok()?;
-    let keks: Vec<Kek> = state.with_session(|s| {
-        s.all_for(&h.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect()
-    })?;
-    omy_core::file::open(header, &keks).ok()
+    state.open_file(header).ok()
 }
 
 #[cfg(test)]
