@@ -14,6 +14,7 @@
 
 pub mod cache;
 pub mod caps;
+pub mod feishu;
 pub mod ops;
 pub mod pinned;
 pub mod placebook;
@@ -63,6 +64,9 @@ pub enum Error {
     /// 服务端内容已在本地编辑期间变化，拒绝覆盖。
     #[error("远端文件已被其他位置修改")]
     Conflict,
+    /// 非幂等请求可能已被服务端消费，必须核对或重新授权，不能盲重试。
+    #[error("飞书操作结果不确定（{0}），请核对远端或重新授权；不要直接重试")]
+    Uncertain(&'static str),
     /// 被服务端限流。
     #[error("请求过于频繁，请稍后再试")]
     RateLimited,

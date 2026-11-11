@@ -329,7 +329,7 @@ fn remote_code(e: &RemoteError) -> &'static str {
         RemoteError::Unsupported(_) => "remote_unsupported",
         RemoteError::Network(_) => "remote_network",
         RemoteError::Conflict => "remote_conflict",
-        RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",
+        RemoteError::Uncertain(_) | RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",
     }
 }
 

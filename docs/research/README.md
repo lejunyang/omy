@@ -46,6 +46,8 @@
 
 | 20 | [公钥／私钥文件加密](20-public-key-encryption.md) | 固定 1 KiB 密钥访问区、8 公钥入口、树形边车 v2、私钥会话、随机读取与改写保留策略；核心已实现，用户入口接线中 | 实现者、安全审计 |
 
+| 21 | [飞书普通云盘接入](21-feishu-drive.md) | 用户自己的应用、无回调设备授权、机器保护登录态、一次性刷新防重放；驱动与两端接线实施中 | 实现者、安全审计 |
+
 **附录**
 - [appendix/ui-prototype.html](appendix/ui-prototype.html) — **可交互界面原型**（浏览器直接打开，可切换深/浅主题、网格/列表、锁定/解锁态）
 - [appendix/remote-locations-prototype.html](appendix/remote-locations-prototype.html) — **远程位置界面原型**（PC + 移动端，可切换可写/只读位置，看能力位图如何投影到界面）

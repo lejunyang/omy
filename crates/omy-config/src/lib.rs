@@ -26,6 +26,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 mod lock;
+
+/// 长操作使用的独立跨进程锁，不占配置写锁；OAuth 单次刷新等事务用。
+/// 锁随句柄析构或进程退出自动释放，调用方必须传独立的状态文件路径。
+pub struct OperationLock { _guard: lock::FileLock }
+impl OperationLock {
+    /// 获取独占锁，等待有明确上限，不修改状态文件内容。
+    pub fn acquire(path: &Path, timeout: Duration) -> Result<Self> {
+        lock::FileLock::acquire(path, timeout).map(|guard| Self { _guard: guard }).map_err(|e| match e {
+            lock::AcquireError::Io { path, source } => Error::LockAcquire { path, source },
+            lock::AcquireError::Timeout { path, waited } => Error::LockTimeout { path, waited },
+        })
+    }
+}
 mod paths;
 #[cfg(target_os = "android")]
 pub use paths::set_android_dirs;
