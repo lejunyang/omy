@@ -50,6 +50,8 @@ pub enum CredentialKind {
     Portable,
     /// 恢复码，熵已足够，直接作 KEK。**不参与扫描**。
     Recovery,
+    /// 跨库复用的文件私钥。参与扫描，但不参与任何对称槽的构造。
+    PrivateKey,
 }
 
 impl CredentialKind {
@@ -59,7 +61,7 @@ impl CredentialKind {
     /// 后者需用户手动输入。两者都只在「手动打开单个文件」时尝试。
     #[must_use]
     pub const fn scannable(self) -> bool {
-        matches!(self, Self::Vault | Self::Device)
+        matches!(self, Self::Vault | Self::Device | Self::PrivateKey)
     }
 
     /// 稳定标识串，用于日志与错误信息（不含任何秘密）。
@@ -70,6 +72,7 @@ impl CredentialKind {
             Self::Device => "device",
             Self::Portable => "portable",
             Self::Recovery => "recovery",
+            Self::PrivateKey => "private_key",
         }
     }
 }
@@ -131,6 +134,8 @@ pub struct UnlockedCredential {
 #[derive(Debug)]
 pub struct SessionKeys {
     cache: HashMap<CacheKey, Kek>,
+    // 私钥不按 vault_salt 派生，独立保存以防误入密码槽或密码去重路径。
+    private_keys: HashMap<crate::asymmetric::PublicKey, (String, crate::asymmetric::PrivateKey)>,
     /// 最近一次活动时间，用于空闲判定。
     last_activity: Instant,
     /// 空闲锁定阈值。
@@ -151,10 +156,39 @@ impl SessionKeys {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            private_keys: HashMap::new(),
             last_activity: Instant::now(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             kdf_runs: 0,
         }
+    }
+
+    /// 装入一把跨库私钥，按公钥去重；重名不覆盖已有密钥对。
+    pub fn add_private_key(&mut self, label: &str, key: crate::asymmetric::PrivateKey) -> Result<bool> {
+        self.touch();
+        let public = key.public_key()?;
+        if self.private_keys.contains_key(&public) { return Ok(false); }
+        self.private_keys.insert(public, (label.to_owned(), key));
+        Ok(true)
+    }
+
+    /// 移除一把已装入的私钥；移除即触发清零。
+    pub fn forget_private_key(&mut self, public: &crate::asymmetric::PublicKey) -> bool {
+        self.private_keys.remove(public).is_some()
+    }
+
+    /// 私钥副本与显示名，供阻塞任务使用；不依赖任何库的盐。
+    #[must_use]
+    pub fn private_keys(&self) -> Vec<(String, crate::asymmetric::PrivateKey)> {
+        self.private_keys.values().map(|(label, key)| (label.clone(), key.duplicate())).collect()
+    }
+
+    /// 会话统一打开入口。载荷不需要读入内存，data 可以只包含完整头部。
+    pub fn open_file(&self, data: &[u8]) -> Result<crate::file::OpenedFile> {
+        let header = crate::file::peek_header(data)?;
+        let keks: Vec<Kek> = self.all_for(&header.vault_salt).into_iter().map(|c| c.kek).collect();
+        let keys: Vec<crate::asymmetric::PrivateKey> = self.private_keys().into_iter().map(|(_, k)| k).collect();
+        crate::file::open_with_keys(data, &keks, &keys)
     }
 
     /// 设置空闲锁定时长。
@@ -435,13 +469,13 @@ impl SessionKeys {
     /// 缓存中的凭据数量。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.cache.len()
+        self.cache.len().saturating_add(self.private_keys.len())
     }
 
     /// 缓存是否为空（即处于锁定状态）。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.cache.is_empty() && self.private_keys.is_empty()
     }
 
     /// 至今执行过的 Argon2 次数。
@@ -459,6 +493,7 @@ impl SessionKeys {
     pub fn lock(&mut self) {
         // HashMap::clear 会 drop 所有 Kek，触发 ZeroizeOnDrop
         self.cache.clear();
+        self.private_keys.clear();
         // label 里虽无秘密，但可能含用户起的名字，一并清理
         self.cache.shrink_to_fit();
     }
@@ -482,7 +517,7 @@ impl SessionKeys {
 
     // 把阈值判定与真实时钟分开，测试无需假定共享 runner 会在几十毫秒内调度。
     fn should_auto_lock_for_idle(&self, idle: Duration) -> bool {
-        !self.cache.is_empty() && idle >= self.idle_timeout
+        !self.is_empty() && idle >= self.idle_timeout
     }
 
     /// 若已空闲超时则锁定，返回是否执行了锁定。
@@ -502,6 +537,7 @@ impl Drop for SessionKeys {
     /// 会话析构时确保清零。
     fn drop(&mut self) {
         self.cache.clear();
+        self.private_keys.clear();
     }
 }
 

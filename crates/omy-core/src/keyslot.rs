@@ -170,6 +170,13 @@ pub fn rewrite_slots(
     keep: &[Kek],
     others: OtherSlots,
 ) -> Result<RewriteOutcome> {
+    rewrite_slots_with_keys(data, unlock, &[], keep, others)
+}
+
+/// 私钥打开后也能配置密码入口；密码槽与公钥授权独立改写。
+pub fn rewrite_slots_with_keys(
+    data: &[u8], unlock: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keep: &[Kek], others: OtherSlots,
+) -> Result<RewriteOutcome> {
     if keep.is_empty() {
         return Err(Error::MalformedHeader {
             reason: "refusing to leave a file with zero key slots; it could never be opened again",
@@ -181,7 +188,7 @@ pub fn rewrite_slots(
 
     // 完整走一遍 open：它会验证头部 MAC。绝不能跳过——若头部已被篡改，
     // 我们会把篡改后的字段连同新 MAC 一起签进去，等于替攻击者背书。
-    let opened = crate::file::open(data, unlock)?;
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
     let header = FixedHeader::parse(data)?;
 
     let old_area = data.get(SLOT_AREA_OFFSET..SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN))

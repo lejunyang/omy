@@ -479,6 +479,8 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             moov_cache: prepared.moov_cache.clone(),
             folder_index: folder_placeholder,
             slot_directory: slot_dir.clone(),
+            public_keys: Vec::new(),
+            reserve_key_access: false,
         };
 
         let plain_len = match &plan {

@@ -2348,6 +2348,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpke"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4917627a14198c3603282c5158b815ad5534795451d3c074b53cf3cee0960b11"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "chacha20poly1305",
+ "digest 0.10.7",
+ "generic-array",
+ "hkdf",
+ "hmac 0.12.1",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3590,12 +3610,14 @@ version = "0.0.1"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "base64 0.22.1",
  "blake2",
  "chacha20poly1305",
  "crc32fast",
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "hpke",
  "proptest",
  "rand_core 0.6.4",
  "serde",
@@ -3604,6 +3626,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "uuid",
+ "x25519-dalek",
  "zeroize",
  "zstd",
 ]
@@ -7322,6 +7345,17 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core 0.6.4",
+ "zeroize",
 ]
 
 [[package]]

@@ -83,7 +83,15 @@ pub fn replace_plaintext_preserving_slots(
     metadata: &ReplacementMetadata,
     new_base_nonce: [u8; 7],
 ) -> Result<EncryptedFile> {
-    let opened = crate::file::open(data, unlock)?;
+    replace_plaintext_preserving_slots_with_keys(data, unlock, &[], plaintext, metadata, new_base_nonce)
+}
+
+/// 私钥解锁的外部编辑回写。沿用原 FEK 与授权，只替换载荷与内容相关元数据。
+pub fn replace_plaintext_preserving_slots_with_keys(
+    data: &[u8], unlock: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], plaintext: &[u8],
+    metadata: &ReplacementMetadata, new_base_nonce: [u8; 7],
+) -> Result<EncryptedFile> {
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
     if opened.is_container() {
         return Err(Error::MalformedHeader {
             reason: "container payload cannot be replaced as a single file",
@@ -110,12 +118,8 @@ pub fn replace_plaintext_preserving_slots(
     opts.media_meta = metadata.media_meta.clone();
     opts.moov_cache = metadata.moov_cache.clone();
 
-    // encrypt_with_fek 需要一个 KEK 来造临时槽区；该槽区马上会被原槽区覆盖。
-    // 使用实际命中的 KEK，避免传入一个不相关候选使中间产物不可自检。
-    let keeper = unlock
-        .get(opened.kek_index)
-        .ok_or(Error::NoMatchingSlot)?
-        .duplicate();
+    // 临时槽区马上会被原字节覆盖；私钥访问不伪造 KEK 或对称槽下标。
+    let keepers: Vec<Kek> = opened.kek_index.and_then(|index| unlock.get(index)).map(|k| vec![k.duplicate()]).unwrap_or_default();
     let rnd = RandomMaterial {
         file_uuid: old.file_uuid,
         base_nonce: new_base_nonce,
@@ -123,7 +127,7 @@ pub fn replace_plaintext_preserving_slots(
     };
     let mut out = crate::file::encrypt_with_fek(
         plaintext,
-        &[keeper],
+        &keepers,
         &old.vault_salt,
         &opts,
         &rnd,
@@ -215,14 +219,19 @@ pub fn rotate_fek_with_progress(
     decrypting: Option<ProgressFn<'_>>,
     encrypting: Option<ProgressFn<'_>>,
 ) -> Result<RotateOutcome> {
-    if keep.is_empty() {
-        return Err(Error::MalformedHeader {
-            reason: "refusing to leave a file with zero key slots; it could never be opened again",
-        });
-    }
+    rotate_fek_with_keys_and_progress(data, unlock, &[], keep, None, rnd, decrypting, encrypting)
+}
 
+/// 私钥也可打开待轮换文件；公钥集合为 None 时保留原授权，Some 时显式替换。
+/// 绝不能搬旧封装：轮换生成新的 FEK，所有公钥入口必须重新封装它。
+#[allow(clippy::too_many_arguments)]
+pub fn rotate_fek_with_keys_and_progress(
+    data: &[u8], unlock: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keep: &[Kek],
+    public_keys: Option<&[crate::asymmetric::PublicKey]>, rnd: &RandomMaterial,
+    decrypting: Option<ProgressFn<'_>>, encrypting: Option<ProgressFn<'_>>,
+) -> Result<RotateOutcome> {
     // 完整 open：验头部 MAC。跳过的话会把篡改后的字段连同新 MAC 一起签进去。
-    let opened = crate::file::open(data, unlock)?;
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
     let header = FixedHeader::parse(data)?;
 
     // decrypt_all 会在文件写有内容哈希时自动校验。这一步必须在换 FEK 之前
@@ -230,7 +239,10 @@ pub fn rotate_fek_with_progress(
     // 而且旧密文被覆盖后再也无从追查。
     let plain = opened.decrypt_all_with_progress(data, decrypting)?;
 
-    let opts = rebuild_options(&opened, &header, keep.len())?;
+    let mut opts = rebuild_options(&opened, &header, keep.len())?;
+    if let Some(keys) = public_keys { opts.public_keys = keys.to_vec(); }
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
+    if keep.is_empty() && opts.public_keys.is_empty() { return Err(Error::MalformedHeader { reason: "refusing to leave a file without key access" }); }
 
     // 新 FEK。file_uuid 与 base_nonce 由调用方通过 rnd 传入新值——
     // 载荷密钥是 HKDF(FEK, file_uuid)，两者都换才能保证新旧密文之间
@@ -346,6 +358,8 @@ fn rebuild_options(
         media_meta,
         moov_cache,
         folder_index,
+        public_keys: opened.public_keys()?,
+        reserve_key_access: opened.has_key_access(),
     })
 }
 

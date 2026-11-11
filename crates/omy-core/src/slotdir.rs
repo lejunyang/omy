@@ -122,6 +122,8 @@ impl From<CredentialKind> for SlotKind {
             CredentialKind::Device => Self::Device,
             CredentialKind::Portable => Self::Portable,
             CredentialKind::Recovery => Self::Recovery,
+            // 私钥不属于对称槽，不能把它记录成 Empty 或已有密码类型。
+            CredentialKind::PrivateKey => Self::Unknown(u8::MAX),
         }
     }
 }

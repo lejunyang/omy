@@ -44,6 +44,8 @@
 | 17 | [第三方密码管理器集成](17-password-manager-integration.md) | 通用 provider 抽象、KeePassXC-Browser 桌面协议、Android Credential Manager、KDBX 跨端元数据、Passkey PRF 演进路线 | 实现者、安全审计、设计 |
 | 19 | [Telegram 对话高级搜索](19-telegram-advanced-search.md) | 组合条件（媒体/扩展名/大小/文字/日期，可取反，可嵌套且/或子组）、分页扫描契约、「全选全部命中」的批量动作；界面已完成、后端待实现 | 实现者、设计 |
 
+| 20 | [公钥／私钥文件加密](20-public-key-encryption.md) | 固定 1 KiB 密钥访问区、8 公钥入口、树形边车 v2、私钥会话、随机读取与改写保留策略；核心已实现，用户入口接线中 | 实现者、安全审计 |
+
 **附录**
 - [appendix/ui-prototype.html](appendix/ui-prototype.html) — **可交互界面原型**（浏览器直接打开，可切换深/浅主题、网格/列表、锁定/解锁态）
 - [appendix/remote-locations-prototype.html](appendix/remote-locations-prototype.html) — **远程位置界面原型**（PC + 移动端，可切换可写/只读位置，看能力位图如何投影到界面）

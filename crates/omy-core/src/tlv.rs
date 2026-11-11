@@ -61,6 +61,8 @@ pub mod types {
     /// ENCRYPTED 同样必须：明文目录等于把「谁能打开这个文件」白送给任何
     /// 拿到文件的人。
     pub const SLOT_DIRECTORY: u16 = 0x0010;
+    /// 公钥访问区，固定 1 KiB；CRITICAL，但不能再用 FEK 加密它自身。
+    pub const KEY_ACCESS: u16 = 0x0011;
 
     /// 私有类型区间下界。官方实现必须忽略此区间的未知类型。
     pub const PRIVATE_RANGE_START: u16 = 0x8000;
@@ -86,6 +88,7 @@ pub mod types {
                 | FOLDER_INDEX
                 | DISGUISE_INFO
                 | SLOT_DIRECTORY
+                | KEY_ACCESS
         )
     }
 }

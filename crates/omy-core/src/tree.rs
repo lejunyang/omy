@@ -146,9 +146,11 @@ pub fn encrypt_tree_with_media(
             "encrypt_tree expects a directory",
         )));
     }
-    if keks.is_empty() {
+    if keks.is_empty() && opts.public_keys.is_empty() {
         return Err(Error::TooManySlots { got: 0, max: 8 });
     }
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
+    if keks.len() > crate::header::SLOT_COUNT { return Err(Error::TooManySlots { got: keks.len(), max: crate::header::SLOT_COUNT }); }
 
     // 整棵树共用一个随机目录密钥，它被每把 KEK 各包一份写进边车。
     //
@@ -176,7 +178,7 @@ pub fn encrypt_tree_with_media(
         Some(raw) => Some(crate::slotdir::SlotDirectory::decode(raw)?),
         None => None,
     };
-    write_keys_sidecar(&out_root, keks, &dk, vault_salt, opts.cipher, tree_slot_dir.as_ref())?;
+    write_keys_sidecar(&out_root, keks, &dk, vault_salt, opts, tree_slot_dir.as_ref())?;
     rep.root = out_root.clone();
 
     // 明文相对路径 → 密文磁盘路径。目录必须先建好，子项才知道该往哪写；
@@ -232,7 +234,7 @@ pub fn encrypt_tree_with_media(
                 keks,
                 &dk,
                 vault_salt,
-                opts.cipher,
+                opts,
                 tree_slot_dir.as_ref(),
             )?;
             mapping.insert(item.comps.clone(), dir_out);
@@ -291,23 +293,12 @@ fn write_keys_sidecar(
     keks: &[Kek],
     dk: &crate::dirsidecar::DirKey,
     vault_salt: &[u8; 16],
-    cipher: CipherId,
+    opts: &EncryptOptions,
     slot_dir: Option<&crate::slotdir::SlotDirectory>,
 ) -> Result<()> {
-    // 可管理模式：边车里多带一份加密的槽位目录。与单文件同一个判据——
-    // 「用了哪种模式」是产品事实，写在明文 flags 里；目录内容是用户
-    // 秘密，用 DK 加密
-    let blob = match slot_dir {
-        Some(sd) => crate::dirsidecar::build_sidecar_managed(
-            keks,
-            sd,
-            dk,
-            vault_salt,
-            &random_nonce(),
-            cipher,
-        )?,
-        None => crate::dirsidecar::build_sidecar(keks, dk, vault_salt, &random_nonce(), cipher)?,
-    };
+    let blob = crate::dirsidecar::build_sidecar_with_public_keys(
+        keks, dk, vault_salt, &random_nonce(), opts.cipher, opts.argon2, slot_dir, &opts.public_keys,
+    )?;
     crate::fsatomic::write_atomic(&dir.join(crate::dirsidecar::KEYS_SIDECAR), &blob)?;
     Ok(())
 }
@@ -333,7 +324,7 @@ fn rewrite_keys_sidecar(
     let was_managed = raw.as_deref().is_some_and(crate::dirsidecar::is_managed);
     // Discard 时不搬旧包裹：remove 的语义就是不要旧的那些
     let old = match others {
-        crate::keyslot::OtherSlots::Carry => raw,
+        crate::keyslot::OtherSlots::Carry => raw.clone(),
         crate::keyslot::OtherSlots::Discard => None,
     };
     // 原边车是可管理模式的话，新的也必须是——否则换一次密码整棵树就
@@ -363,6 +354,11 @@ fn rewrite_keys_sidecar(
             &random_nonce(),
             cipher,
         )?
+    };
+    // 密码操作不改变公钥授权，两种入口分别管理；不能在 Discard 时丢公钥。
+    let blob = match raw.as_deref() {
+        Some(previous) => crate::dirsidecar::preserve_public_access(previous, blob, dk)?,
+        None => blob,
     };
     crate::fsatomic::write_atomic(&path, &blob)?;
     Ok(())
@@ -523,7 +519,16 @@ pub fn decrypt_tree(
     keks: &[Kek],
     vault_salt: &[u8; 16],
     cipher: CipherId,
-    mut progress: Option<ProgressFn<'_>>,
+    progress: Option<ProgressFn<'_>>,
+) -> Result<TreeReport> {
+    decrypt_tree_with_keys(enc_root, out_parent, keks, &[], vault_salt, cipher, progress)
+}
+
+/// 用密码或私钥还原树形目录，目录名与文件正文使用同一组实际凭据。
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_tree_with_keys(
+    enc_root: &Path, out_parent: &Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16], cipher: CipherId, mut progress: Option<ProgressFn<'_>>,
 ) -> Result<TreeReport> {
     if !enc_root.is_dir() {
         return Err(Error::Io(std::io::Error::new(
@@ -533,7 +538,12 @@ pub fn decrypt_tree(
     }
     // DK 从边车里取。任一把钥匙都能解开它——这正是改造的目的：
     // 不再只认 keks[0]
-    let dk = read_keys_sidecar(enc_root, keks, vault_salt, cipher)?;
+    let blob = std::fs::read(enc_root.join(crate::dirsidecar::KEYS_SIDECAR))?;
+    let (dk, _) = crate::dirsidecar::open_sidecar_with_keys(&blob, keks, private_keys, vault_salt, cipher)?;
+    // v2 边车自描述参数，纯公钥的空目录不依赖样本文件。
+    let cipher = if blob.get(8) == Some(&crate::dirsidecar::SIDECAR_VERSION_PUBLIC) {
+        crate::dirsidecar::public_sidecar_params(&blob)?.cipher
+    } else { cipher };
 
     let enc_name = enc_root
         .file_name()
@@ -545,7 +555,7 @@ pub fn decrypt_tree(
     std::fs::create_dir_all(&out_root)?;
 
     let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
-    decrypt_into(enc_root, &out_root, keks, &dk, cipher, &mut rep, &mut progress)?;
+    decrypt_into(enc_root, &out_root, keks, private_keys, &dk, cipher, &mut rep, &mut progress)?;
     Ok(rep)
 }
 
@@ -554,10 +564,12 @@ pub fn decrypt_tree(
 /// 用递归而不是显式栈：还原时的深度受**密文目录树**限制，而那棵树是我们
 /// 自己按 `MAX_DEPTH` 建出来的，不会超。打包侧面对的是用户给的任意目录，
 /// 才需要显式栈防爆栈。
+#[allow(clippy::too_many_arguments)]
 fn decrypt_into(
     enc_dir: &Path,
     out_dir: &Path,
     keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
     dk: &crate::dirsidecar::DirKey,
     cipher: CipherId,
     rep: &mut TreeReport,
@@ -588,7 +600,7 @@ fn decrypt_into(
             let sub_out = out_dir.join(&plain);
             std::fs::create_dir_all(&sub_out)?;
             rep.dirs = rep.dirs.saturating_add(1);
-            decrypt_into(&path, &sub_out, keks, dk, cipher, rep, progress)?;
+            decrypt_into(&path, &sub_out, keks, private_keys, dk, cipher, rep, progress)?;
         } else if md.is_file() {
             let Ok(bytes) = std::fs::read(&path) else {
                 rep.skipped.push(SkippedEntry {
@@ -606,7 +618,7 @@ fn decrypt_into(
                 });
                 continue;
             }
-            let opened = crate::file::open(&bytes, keks)?;
+            let opened = crate::file::open_with_keys(&bytes, keks, private_keys)?;
             let plain_name = opened.filename()?;
             let data = opened.decrypt_all(&bytes)?;
             let size = data.len() as u64;
@@ -935,6 +947,50 @@ pub fn rekey_tree_with_progress(
     // 目录名不变，所以 root 原样返回。调用方手里的路径依然有效
     rep.root = root.to_path_buf();
     Ok(rep)
+}
+
+/// 为树中每个文件和每个目录设置相同的公钥访问，部分失败明确列在报告中。
+/// 不跟随符号链接、不碰普通文件；任一子目录单独复制出去也必须保留授权。
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_tree_public_keys(
+    root: &Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
+    vault_salt: &[u8; 16], cipher: CipherId, argon2: crate::crypto::Argon2Params,
+) -> Result<RekeyReport> {
+    crate::asymmetric::validate_public_keys(keys)?;
+    let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR))?;
+    // 写之前先验证根访问，错误私钥不能产生部分改写。
+    crate::dirsidecar::open_sidecar_with_keys(&blob, keks, private_keys, vault_salt, cipher)?;
+    if keys.is_empty() { crate::dirsidecar::open_sidecar_at(&blob, keks, vault_salt, cipher)?; }
+    let mut report = RekeyReport { root: root.to_path_buf(), ..RekeyReport::default() };
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let sidecar = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+        let result = (|| -> Result<()> {
+            let old = std::fs::read(&sidecar)?;
+            let new = crate::dirsidecar::rewrite_sidecar_public_keys(&old, keks, private_keys, keys, vault_salt, cipher, argon2)?;
+            crate::fsatomic::write_atomic(&sidecar, &new)
+        })();
+        if let Err(error) = result { report.failed.push((sidecar, error.to_string())); }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(error) => { report.failed.push((dir, error.to_string())); continue; }
+        };
+        for entry in rd {
+            let entry = match entry { Ok(e) => e, Err(error) => { report.failed.push((dir.clone(), error.to_string())); continue; } };
+            let path = entry.path();
+            let ty = match entry.file_type() { Ok(ty) => ty, Err(error) => { report.failed.push((path, error.to_string())); continue; } };
+            if ty.is_symlink() { continue; }
+            if ty.is_dir() {
+                if path.join(crate::dirsidecar::KEYS_SIDECAR).is_file() { stack.push(path); }
+            } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "omy") {
+                match crate::file::rewrite_key_access_file(&path, keks, private_keys, keys) {
+                    Ok(()) => report.changed = report.changed.saturating_add(1),
+                    Err(error) => report.failed.push((path, error.to_string())),
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// 只对给定的这些文件改密码，不碰目录名，也不遍历整棵树。
