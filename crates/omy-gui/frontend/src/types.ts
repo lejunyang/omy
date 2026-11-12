@@ -19,6 +19,25 @@ export interface FeishuLoginRequest {
   name: string;
   rootFolder: string;
   writable: boolean;
+  placeId?: string;
+}
+export interface QrMatrix { size: number; modules: boolean[] }
+export interface FeishuPermissionIssue {
+  kind: 'application_scope' | 'authorization_scope' | 'resource';
+  app_id: string;
+  required_any: string[];
+  permission_url: string | null;
+  qr: QrMatrix | null;
+}
+export interface FeishuPermissionReport {
+  app_id: string;
+  root_folder: string;
+  configured_writable: boolean;
+  granted_scopes: string[];
+  checks: { operation: string; granted: boolean; required_any: string[] }[];
+  refresh_granted: boolean;
+  directory_access: 'not_checked' | 'readable' | 'denied';
+  issue: FeishuPermissionIssue | null;
 }
 
 /** 文件公钥清单；私钥和私钥信封不跨 IPC 返回。 */

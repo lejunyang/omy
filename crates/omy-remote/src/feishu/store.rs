@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use super::auth::{OAuthClient, api_data, network, protocol};
 use super::session::{Identity, Session};
+use super::permissions::{self, PermissionIssue, PermissionKind, PermissionReport};
 use crate::{Capabilities, Entry, Error, RemoteStore, Result};
 
 const BLOCK_SIZE: u64 = 4 * 1024 * 1024;
@@ -54,12 +55,12 @@ impl FeishuStore {
     }
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value> {
         let _gate = self.rate_guard().await;
-        api_data(self.request(Method::GET, path).await?.query(query).send().await.map_err(network)?).await
+        api_data(self.request(Method::GET, path).await?.query(query).send().await.map_err(network)?, &self.cfg.identity.app_id).await
     }
     async fn mutation(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         let _gate = self.rate_guard().await;
         let response = self.request(Method::POST, path).await?.json(body).send().await.map_err(|_| Error::Uncertain("feishu_write"))?;
-        mutation_data(response).await
+        mutation_data(response, &self.cfg.identity.app_id).await
     }
     fn known_entry(&self, token: &str) -> Option<Entry> { self.known.lock().ok()?.get(token).map(|k| k.entry.clone()) }
     fn remember(&self, token: String, entry: Entry, etag: Option<String>) -> Result<()> {
@@ -67,6 +68,27 @@ impl FeishuStore {
     }
     fn new_generation(&self) -> Result<()> { *self.generation.lock().map_err(|_| protocol())? = crate::virtuals::random_id(); Ok(()) }
 
+    /// 只读检查，不通过创建文件来猜测目录写权限，也不遍历/下载整个目录。
+    pub async fn permission_report(&self) -> Result<PermissionReport> {
+        let tokens = self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?;
+        let mut report = permissions::report(&tokens, &self.cfg.identity.app_id, &self.cfg.identity.root_folder, self.cfg.writable);
+        if !permissions::has_any(&tokens, permissions::LIST) {
+            report.issue = Some(PermissionIssue::new(PermissionKind::AuthorizationScope, &self.cfg.identity.app_id, permissions::LIST));
+            return Ok(report);
+        }
+        // 只请求一页且不污染浏览世代/缓存；列表成功仅证明此目录可列出。
+        match self.get("/open-apis/drive/v1/files", &[("folder_token", &self.cfg.identity.root_folder), ("page_size", "1")]).await {
+            Ok(data) if data.get("files").is_some_and(|v| v.is_array()) => report.directory_access = "readable",
+            Ok(_) => return Err(protocol()),
+            Err(Error::FeishuPermission(issue)) => { report.directory_access = "denied"; report.issue = Some(*issue); }
+            Err(e) => return Err(e),
+        }
+        if report.issue.is_none() {
+            report.issue = permissions::require_login(&tokens, &self.cfg.identity.app_id, self.cfg.writable).err()
+                .and_then(|e| if let Error::FeishuPermission(issue) = e { Some(*issue) } else { None });
+        }
+        Ok(report)
+    }
     /// 兼容 CLI 的 /名称路径；同名多个对象必须拒绝，不按第一个猜测。
     pub async fn resolve(&self, raw: &str) -> Result<Entry> {
         let raw = raw.trim_start_matches('/');
@@ -116,6 +138,7 @@ impl FeishuStore {
     }
     async fn list_folder(&self, folder: &str) -> Result<Vec<Entry>> {
         check_token(folder, true)?;
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::LIST)?;
         let mut out = Vec::new();
         let mut page = String::new();
         let mut seen_pages = HashSet::new();
@@ -145,6 +168,7 @@ impl FeishuStore {
         check_token(token, false)?;
         if len == 0 { return Ok((Vec::new(), expected.unwrap_or(0), None)); }
         if len > MAX_RANGE { return Err(Error::Unsupported("feishu_range_too_large")); }
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::DOWNLOAD)?;
         let end = offset.checked_add(len - 1).ok_or_else(protocol)?;
         let _gate = self.rate_guard().await;
         let known_etag = self.known.lock().map_err(|_| protocol())?.get(token).and_then(|k| k.etag.clone());
@@ -154,10 +178,15 @@ impl FeishuStore {
         let mut resp = req.send().await.map_err(network)?;
         let status = resp.status();
         if status == StatusCode::UNAUTHORIZED { return Err(Error::Unauthorized); }
-        if status == StatusCode::FORBIDDEN { return Err(Error::Forbidden); }
+        if status == StatusCode::FORBIDDEN {
+            return match api_data(resp, &self.cfg.identity.app_id).await { Err(e) => Err(e), Ok(_) => Err(PermissionIssue::new(PermissionKind::Resource, &self.cfg.identity.app_id, &[]).error()) };
+        }
         if status == StatusCode::NOT_FOUND { return Err(Error::NotFound("飞书文件".into())); }
         if status == StatusCode::TOO_MANY_REQUESTS { return Err(Error::RateLimited); }
         if status == StatusCode::PRECONDITION_FAILED { return Err(Error::Conflict); }
+        if !status.is_success() && status != StatusCode::RANGE_NOT_SATISFIABLE {
+            return match api_data(resp, &self.cfg.identity.app_id).await { Err(e) => Err(e), Ok(_) => Err(protocol()) };
+        }
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             let total = resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes */")).and_then(decimal).ok_or_else(protocol)?;
             if offset < total || expected.is_some_and(|e| e != total) { return Err(protocol()); }
@@ -199,11 +228,13 @@ impl RemoteStore for FeishuStore {
     }
     async fn effective_capabilities(&self, dir: &str) -> Result<Capabilities> {
         let tokens = self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?;
+        if self.cfg.writable { permissions::require_login(&tokens, &self.cfg.identity.app_id, true)?; }
         self.directory(dir).await?;
         let write = self.cfg.writable && tokens.has_scope("drive:drive");
         // 公共权限 introspection 的 type 枚举不含 folder，不伪造“目录编辑权限已验证”。
         // 这里按配置和实际 scope 收窄；资源权限仍由每次服务端操作检查，403 不重试。
-        Ok(self.capabilities().narrowed_to(Capabilities { write, delete:write, create_dir:write, ..Capabilities::read_only() }))
+        let read = permissions::has_any(&tokens, permissions::DOWNLOAD);
+        Ok(self.capabilities().narrowed_to(Capabilities { read, range_read:read, write, delete:write, create_dir:write, ..Capabilities::read_only() }))
     }
     fn describe(&self) -> String { "飞书普通云盘".into() }
     fn cache_namespace(&self) -> String { self.cache_generation() }
@@ -227,7 +258,8 @@ impl RemoteStore for FeishuStore {
         self.write_stream(dir, name, data.len() as u64, Box::new(std::io::Cursor::new(data.to_vec()))).await
     }
     async fn write_stream(&self, dir: &str, name: &str, size: u64, mut reader: Box<dyn AsyncRead + Unpin + Send>) -> Result<Entry> {
-        if !self.effective_capabilities(dir).await?.write { return Err(Error::Forbidden); }
+        if !self.cfg.writable { return Err(Error::Forbidden); }
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
         check_name(name, false)?;
         let mut folder = self.directory(dir).await?;
         if folder.is_empty() {
@@ -249,7 +281,7 @@ impl RemoteStore for FeishuStore {
                 .part("file", reqwest::multipart::Part::bytes(block).file_name("block").mime_str("application/octet-stream").map_err(network)?);
             let _gate = self.rate_guard().await;
             let resp = self.request(Method::POST, "/open-apis/drive/v1/files/upload_part").await?.multipart(form).send().await.map_err(|_| Error::Uncertain("feishu_upload_part"))?;
-            mutation_data(resp).await?;
+            mutation_data(resp, &self.cfg.identity.app_id).await?;
         }
         let mut extra = [0];
         if reader.read(&mut extra).await? != 0 { return Err(Error::Protocol("上传流超过声明长度".into())); }
@@ -261,7 +293,8 @@ impl RemoteStore for FeishuStore {
         Ok(e)
     }
     async fn create_dir(&self, parent: &str, name: &str) -> Result<Entry> {
-        if !self.effective_capabilities(parent).await?.create_dir { return Err(Error::Forbidden); }
+        if !self.cfg.writable { return Err(Error::Forbidden); }
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
         check_name(name, true)?;
         let folder = self.directory(parent).await?;
         if self.list_folder(&folder).await?.iter().any(|e| e.name == name) { return Err(Error::Conflict); }
@@ -271,7 +304,8 @@ impl RemoteStore for FeishuStore {
         let e = entry(folder_id(token), name.into(), true); self.remember(token.into(), e.clone(), None)?; self.new_generation()?; Ok(e)
     }
     async fn delete(&self, id: &str) -> Result<()> {
-        if !self.cfg.writable || !self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?.has_scope("drive:drive") { return Err(Error::Forbidden); }
+        if !self.cfg.writable { return Err(Error::Forbidden); }
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
         let e = self.resolve(id).await?;
         let token = if e.is_dir { folder_token(&e.id)? } else { file_token(&e.id)? };
         if token.is_empty() || token == self.cfg.identity.root_folder { return Err(Error::Unsupported("delete_root")); }
@@ -279,7 +313,7 @@ impl RemoteStore for FeishuStore {
             let _gate = self.rate_guard().await;
             let resp = self.request(Method::DELETE, &format!("/open-apis/drive/v1/files/{token}")).await?
                 .query(&[("type", if e.is_dir { "folder" } else { "file" })]).send().await.map_err(|_| Error::Uncertain("feishu_delete"))?;
-            mutation_data(resp).await?
+            mutation_data(resp, &self.cfg.identity.app_id).await?
         };
         if e.is_dir {
             let task = data.get("task_id").and_then(|v| v.as_str()).ok_or(Error::Uncertain("feishu_delete_folder"))?;
@@ -320,6 +354,6 @@ fn content_range(s: &str) -> Result<(u64,u64,u64)> {
     let (start,end,total) = (decimal(start).ok_or_else(protocol)?,decimal(end).ok_or_else(protocol)?,decimal(total).ok_or_else(protocol)?);
     if start>end || end>=total { return Err(protocol()); } Ok((start,end,total))
 }
-async fn mutation_data(resp: Response) -> Result<serde_json::Value> {
-    api_data(resp).await.map_err(|e| match e { Error::Network(_) => Error::Uncertain("feishu_write"), Error::Protocol(_) => Error::Uncertain("feishu_write_response"), other => other })
+async fn mutation_data(resp: Response, app_id: &str) -> Result<serde_json::Value> {
+    api_data(resp, app_id).await.map_err(|e| match e { Error::Network(_) => Error::Uncertain("feishu_write"), Error::Protocol(_) => Error::Uncertain("feishu_write_response"), other => other })
 }

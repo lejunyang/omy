@@ -741,6 +741,7 @@ fn now_secs() -> u64 {
 }
 
 fn remote_error(e: &omy_remote::Error) -> CmdError {
+    if let Some(e) = crate::feishu_cmds::permission_error(e) { return e; }
     let code = match e {
         omy_remote::Error::Unauthorized => "remote_unauthorized",
         omy_remote::Error::Forbidden => "remote_forbidden",

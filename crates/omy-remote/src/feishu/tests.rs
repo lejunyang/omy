@@ -50,6 +50,18 @@ fn device() -> String {
     serde_json::json!({"device_code":"PRIVATE-DEVICE-CODE","user_code":"TEST-CODE","verification_uri":"https://accounts.feishu.cn/device","expires_in":40,"interval":1}).to_string()
 }
 
+/// 不这样会怎样：设备首步缺权限只报笼统授权失败，HTTP错误自由正文泄露秘密。
+#[tokio::test]
+async fn invalid_scope_has_application_recovery_and_read_request_is_minimal() {
+    let body = serde_json::json!({"error":"invalid_scope","error_description":"APP-SECRET-CANARY"}).to_string();
+    let server = Server::raw(vec![format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())]).await;
+    let Error::FeishuPermission(issue) = OAuthClient::testing(&server.base).begin(&app(),false).await.err().expect("缺scope") else { panic!("需要恢复信息"); };
+    assert_eq!(issue.kind, super::permissions::PermissionKind::ApplicationScope, "明确invalid_scope需要开通入口");
+    assert!(!issue.to_string().contains("CANARY"), "不得回显自由正文");
+    let request = &server.requests.lock().expect("请求")[0].1;
+    assert!(!request.contains("metadata") && request.contains("drive%3Adrive%3Areadonly"), "当前接口不需元数据权限不能额外申请");
+}
+
 /// 不这样会怎样：设备秘密经 IPC 输出，或者错误地加回调/租户 token，授权就不是用户应用流程。
 #[tokio::test]
 async fn device_authorization_emits_only_public_prompt_and_polls_form() {
@@ -137,6 +149,9 @@ async fn session_refresh_is_serialized_and_encrypted() {
     assert!(!disk.contains("CANARY") && !disk.contains("测试") && !disk.contains("account-test"), "磁盘必须只存加密信封");
     let different = Session::new(path.clone(), Identity { root_folder:"other".into(), ..identity() }, protector.clone(), OAuthClient::testing(&server.base));
     assert!(matches!(different.tokens().await, Err(Error::Conflict)), "根目录/应用/账号不同不能串用登录态");
+    let reauth = b.app_credentials().await.expect("重新授权凭据");
+    assert_eq!(reauth.app_id,"cli_test", "重授权凭据必须来自当前加密存档");
+    assert_eq!(reauth.app_secret,"APP-SECRET-CANARY", "不能要求用户把秘密回传到前端");
     protector.0.lock().expect("后端").clear();
     assert!(matches!(b.tokens().await, Err(Error::Unauthorized)), "保护密钥丢失必须重新授权不能静默建新密钥");
     assert_eq!(std::fs::read_to_string(path).expect("存档"), disk, "读取失败不得改旧存档");

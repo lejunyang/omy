@@ -2,6 +2,7 @@
 //! 只接用户自己的应用，不借用宿主工具的登录态或私有协议。
 
 pub mod auth;
+pub mod permissions;
 pub mod session;
 pub mod store;
 pub mod register;

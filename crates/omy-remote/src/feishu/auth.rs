@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{Error, Result};
 
-pub const READ_SCOPE: &str = "drive:drive:readonly drive:drive.metadata:readonly offline_access";
+pub const READ_SCOPE: &str = "drive:drive:readonly offline_access";
 pub const WRITE_SCOPE: &str = "drive:drive offline_access";
 const MAX_JSON: usize = 256 * 1024;
 
@@ -90,7 +90,12 @@ impl OAuthClient {
             .send().await.map_err(network)?;
         let (status, bytes) = response_bytes(resp, MAX_JSON).await?;
         let mut data: DeviceResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
-        if !status.is_success() || data.code != 0 || data.error.is_some() { return Err(oauth_error(data.code, data.error.as_deref())); }
+        if !status.is_success() || data.code != 0 || data.error.is_some() {
+            if matches!(data.error.as_deref(), Some("invalid_scope")) || data.code == 20027 {
+                return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[]).error());
+            }
+            return Err(oauth_error(data.code, data.error.as_deref()));
+        }
         let uri = data.verification_uri_complete.take().filter(|s| !s.is_empty()).unwrap_or_else(|| std::mem::take(&mut data.verification_uri));
         let url = url::Url::parse(&uri).map_err(|_| protocol())?;
         if url.scheme() != "https" || url.host_str() != Some("accounts.feishu.cn") || !url.username().is_empty() || url.password().is_some() {
@@ -128,6 +133,7 @@ impl OAuthClient {
             match data.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => { interval = interval.saturating_add(5); }
+                Some("invalid_scope") => return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[]).error()),
                 Some(error) => return Err(oauth_error(data.code, Some(error))),
                 None => return data.into_tokens(),
             }
@@ -150,10 +156,10 @@ impl OAuthClient {
         Ok(data)
     }
 
-    pub async fn account(&self, tokens: &Tokens) -> Result<Account> {
+    pub async fn account(&self, tokens: &Tokens, app_id: &str) -> Result<Account> {
         let resp = self.http.get(format!("{}/open-apis/authen/v1/user_info", self.api))
             .bearer_auth(&tokens.access_token).send().await.map_err(network)?;
-        let data = api_data(resp).await?;
+        let data = api_data(resp, app_id).await?;
         let account_id = data.get("open_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).ok_or_else(protocol)?.to_owned();
         let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("飞书").to_owned();
         Ok(Account { account_id, name })
@@ -223,17 +229,22 @@ pub(crate) async fn response_bytes(mut resp: Response, limit: usize) -> Result<(
     Ok((status, bytes))
 }
 
-pub(crate) async fn api_data(resp: Response) -> Result<serde_json::Value> {
+pub(crate) async fn api_data(resp: Response, app_id: &str) -> Result<serde_json::Value> {
     let (status, bytes) = response_bytes(resp, 8 * 1024 * 1024).await?;
+    // 403 也可能携带明确缺 scope 与恢复字段，不能先丢正文；自由文本和 helps 不回显。
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    if let Some(issue) = parsed.as_ref().and_then(|v| super::permissions::from_api(v, app_id)) { return Err(issue.error()); }
     if status == reqwest::StatusCode::UNAUTHORIZED { return Err(Error::Unauthorized); }
-    if status == reqwest::StatusCode::FORBIDDEN { return Err(Error::Forbidden); }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::Resource, app_id, &[]).error());
+    }
     if status == reqwest::StatusCode::NOT_FOUND { return Err(Error::NotFound("飞书对象".into())); }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS { return Err(Error::RateLimited); }
-    let data: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
+    let data = parsed.ok_or_else(protocol)?;
     match data.get("code").and_then(|v| v.as_i64()) {
         Some(0) if status.is_success() => Ok(data.get("data").cloned().unwrap_or(serde_json::Value::Null)),
         Some(1061005 | 99991663 | 99991664 | 99991668 | 20005) => Err(Error::Unauthorized),
-        Some(1061004 | 1061073 | 1063002 | 91204) => Err(Error::Forbidden),
+        Some(1061004 | 1063002 | 91204) => Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::Resource, app_id, &[]).error()),
         Some(1061003 | 1061007 | 91203) => Err(Error::NotFound("飞书对象".into())),
         Some(1061045 | 1063006) => Err(Error::RateLimited),
         Some(1061022) => Err(Error::Conflict),

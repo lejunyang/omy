@@ -141,7 +141,7 @@ Set the number of simultaneous child downloads under **Settings → Remote locat
 
 Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads.
 
-- Enable and publish `drive:drive:readonly` plus `drive:drive.metadata:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
+- Enable and publish `drive:drive:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
 - Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Closing the dialog cancels the wait.
 - App Secret and tokens are encrypted on this device and never returned in frontend lists. Authorize again on another device. Single-use refresh tokens are protected by shared serialization and atomic storage; uncertain results require reauthorization, not blind replay.
 - Only ordinary `file` / `folder` objects are listed. Online documents and shortcuts are skipped. Listings are fully paginated; unknown file sizes are probed on demand instead of downloading every file before showing a folder.
@@ -161,6 +161,28 @@ omy remote download <place-ID> fs:file:<file-token> ./archive.omy
 ```
 
 `--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. Live Feishu authorization and Drive operations have not been tested.
+
+### Permission checks and recovery
+
+Click **Check permissions** on a Feishu row in the remote location list (under **More** on mobile). The check reads scopes actually granted to the current login and requests one directory page to verify root listing. It creates no test files and requires no additional app-management scopes.
+
+- **App scope missing**: structured Feishu errors show required scopes (alternatives for one API mean any one), with **Open permission page**, **Copy link**, and **Show QR code**. Both link and QR code are bound to the current app, with no App Secret or token.
+- **Current login scope missing**: after enabling scopes and completing required publishing/admin review, choose **Authorize again**, then **Check again**. An existing location reuses protected app credentials and keeps the original account, root and read-only/write configuration. A different account is rejected without updating the location.
+- **Resource access denied**: check this user's file download/folder edit access or enterprise security policy. A plain 403 is not treated as a confirmed app-scope failure and does not suggest broader API permissions.
+- **API scope granted** does not prove access to an individual file or upload destination. Feishu checks resource permissions on every operation. A read-only location remains read-only even when the login has write scopes.
+- The permission page requires app developer access. QR codes only open that same page, never apply for or approve scopes. Without `offline_access`, the login remains usable until expiry and then needs authorization again.
+
+The CLI uses the same diagnostics and recovery:
+
+```sh
+omy remote feishu check <place-ID>
+omy remote feishu check <place-ID> --json
+omy remote feishu reauthorize <place-ID>
+```
+
+Some byte reads crossing the synchronous core boundary may still report a generic read failure if access is revoked mid-transfer. Open this location's permission check instead; permissions and uploads are not restarted automatically. The new permission dialog has not been native-GUI smoke-tested, and live permission pages, phone scanning and account operations remain untested.
+
+`check` exits 0 when diagnosis completes; inspect `checks`, `directory_access` and `issue` for missing permissions. Connection/login failures exit non-zero. Ordinary permission failures return `FEISHU_PERMISSION_REQUIRED` and `permission_issue` in JSON, or a link and terminal QR code in human output. Authorization/uploads are not retried automatically. Full app-console scope inventories and review status are outside this check.
 
 ## Telegram
 
@@ -329,6 +351,7 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 
 | Capability | GUI | CLI |
 |---|---|---|
+| Feishu: granted-scope checks, permission link/QR, existing-location reauthorization | Wired, live account not tested | check / reauthorize, shared backend |
 | Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
 | Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |
 | Feishu: ordinary mkdir/delete; same-name overwrite and in-place rename | No general mkdir/delete UI; overwrite/rename unsupported | mkdir/delete available; overwrite/rename unsupported |

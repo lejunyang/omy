@@ -409,6 +409,8 @@ pub fn run() {
             feishu_cmds::feishu_login_finish,
             feishu_cmds::feishu_login_cancel,
             feishu_cmds::feishu_authorization_open,
+            feishu_cmds::feishu_permission_check,
+            feishu_cmds::feishu_permission_open,
             telegram_cmds::telegram_submit_password,
             telegram_cmds::telegram_login_cancel,
             telegram_cmds::telegram_phone_start,

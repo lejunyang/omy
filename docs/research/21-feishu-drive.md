@@ -37,7 +37,25 @@ GUI 新增飞书入口、自己的应用字段、公开授权链接／验证码�
 
 CLI `remote feishu login` 只接受环境变量名、文件、stdin 或隐藏输入的 Secret 通道，默认只读；普通 ls/upload/download/copy/mkdir/delete 与现有业务共用。空文件可上传、下载与复制。GUI 普通目录 mkdir/delete 尚无通用按钮；预览和长期传输页不适合 CLI。机器保护登录态与配置共享，GUI 整体保存保留其它进程最新飞书记录，只删除本进程明确移除的 id；移除注册不会删除云端或机器加密存档。
 
-## 4. 验证记录
+## 4. 权限诊断与恢复入口（本次补充）
+
+共享 `feishu::permissions` 使用当前令牌实际 scope，按列目录、下载、上传、建目录、删除区分 API 授权。登录仅接受请求工作模式的实际权限；缺刷新权限仍允许有效期内使用。读取请求已删去未使用的 `drive:drive.metadata:readonly`，当前读取只请求 `drive:drive:readonly offline_access`，写入请求不变。
+
+API 响应有界解析先于 HTTP 403 归类；识别官方 `99991672` 的结构化 `action_scope_required` 与 Drive `1061073`，不解析自由文本、不直接打开 `helps` 中的任意 URL。仅从本产品 scope 白名单提取缺项，安全重建 `https://open.feishu.cn/app/<当前AppID>/auth`，附带编码后的权限与本地 QR 矩阵。无明确缺项只给应用权限页，不虚构缺失权限；普通资源拒绝不生成扩权链接。缺权限不自动重试，明确拒绝也不误标为上传结果不确定。
+
+已有位置的 `permission_report` 读取实际授权并只请求一页根目录，不触发写入、不逐文件下载，不声称确认目录编辑权限；完整应用后台清单与审核状态不在本次范围，不额外申请 `application:application:self_manage`。
+
+GUI 在飞书位置行及移动端“更多”提供权限检查；一般 IPC 操作的结构化缺权限统一显示恢复弹窗，授权失败在授权框内显示，不双弹。可打开/复制同一开通链接、查看二维码、重新检查、重新授权。二维码只是链接载体，权限开通/审核仍由开发者和管理员完成。已有位置重授权复用机器加密凭据，不回填 App Secret 到 WebView；保留原账号、根与配置，不同账号拒绝更新。
+
+CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完成诊断返回0（不等于全部权限齐全，脚本查issue/checks），连接或认证失败非零。普通缺权限错误为 `FEISHU_PERMISSION_REQUIRED`、退出1，JSON携带公开issue，终端输出链接和四模块安静区二维码；常规文件错误链保留底层类型，不被字符串化吞掉恢复信息。
+
+普通字节读取跨同步 CoreError 的部分路径仍可能只报通用读失败（例如复制过程中源权限被撤回）；未全面重构核心错误协议，此时用该位置“权限检查”获取诊断。检查不会在持续传输中反复申请或重新登录。
+
+本次虚拟桌面恢复后只有桌面，没有历史 Explorer 或 omy 窗口，应用目录也没有可启动的 omy 项；未重复要求用户打开，未绕过启动约束。新增权限弹窗的原生 GUI 烟测未执行，已完成组件和 IPC mock 验证；真实应用后台开通页、手机扫描二维码、管理员审核和生产云盘读写仍未实测。
+
+本次新增权限诊断回归：23项飞书授权/驱动/权限测试，完整workspace test及all-target Clippy通过；新增IPC恢复字段、四模块终端QR和缺权限不可重试断言通过。前端47文件258项测试及typecheck通过，1191 UI/187错误中英键一致，文档站构建通过。一次与原生构建并行的前端回归中，既有ctx-trash动态import超出5秒；不修改断言/超时阈值，单独复跑与完整复跑均通过，保留该时间敏感记录。真实生产验证仍未完成：尚未使用真实自建飞书应用测授权、管理员审核/权限页、手机扫码或云盘读写。组件mock/本地TCP测试不等于生产验证。
+
+## 5. 验证记录
 
 本地真实 TCP 假服务的授权六项测试已通过，覆盖设备表单、公开提示无秘密、pending／slow_down／取消／拒绝／过期、拒绝 DPoP、无刷新令牌、跨 Session 竞争只刷新一次、加密存档、身份串用拒绝、保护密钥丢失不修改旧存档、响应截断后 pending 防重放、错误正文不回显秘密。
 
@@ -49,10 +67,13 @@ CLI `remote feishu login` 只接受环境变量名、文件、stdin 或隐藏输
 
 原生飞书新增入口、自己的 App ID／App Secret 表单、默认只读、未填凭据不能开始、取消返回已在 Windows 虚拟桌面真实窗口检查。先发现旧构建时间早于导航源码，拒绝验证，重新构建并核对进程路径、启动时间及二进制晚于全部源码后才进行烟测。未输入真实 App Secret、未创建远端测试数据。公私钥 GUI 生成／加解密端到端、真实飞书设备授权和云盘读写仍待验证；本地 TCP 假服务不是生产飞书账号。
 
-## 5. 公共协议依据
+## 6. 公共协议依据
 
 - 设备授权实际实现：https://raw.githubusercontent.com/larksuite/cli/main/internal/auth/device_flow.go
 - OAuth v3：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3.md
 - 刷新：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3.md
 - 用户身份：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/authen-v1/user_info/get.md
+- 缺权限恢复：https://open.feishu.cn/document/faq/trouble-shooting/how-to-fix-the-99991672-error?lang=zh-CN
+- 应用权限与发布：https://open.feishu.cn/document/server-docs/application-scope/introduction?lang=zh-CN
+- 应用后台清单（需额外管理权限，不作为强制诊断依赖）：https://open.feishu.cn/document/server-docs/application-v6/application/get.md
 - 普通云盘索引：https://open.feishu.cn/llms-docs/en-US/llms-docs.txt

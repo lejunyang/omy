@@ -195,6 +195,32 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
     };
     let exit_i32 = exit as i32;
 
+    if let Some(partial) = err.chain().find_map(|e| e.downcast_ref::<crate::cmd::remote::files::PartialUploadError>()) {
+        if out.is_json() {
+            out.result("", &json!({"error":{"code":"REMOTE_UPLOAD_PARTIAL","exit_code":1,"message":partial.to_string(),"report":partial.report}}));
+        } else {
+            eprintln!("错误: {partial}");
+            if let Some(items) = partial.report.get("items").and_then(|v| v.as_array()) {
+                for item in items.iter().filter(|v| v.get("ok").and_then(|v| v.as_bool()) == Some(false)) {
+                    eprintln!("{}: {}", item.get("name").and_then(|v|v.as_str()).unwrap_or("文件"),item.get("error").and_then(|v|v.as_str()).unwrap_or("上传失败"));
+                    if let Some(url) = item.pointer("/permission_issue/permission_url").and_then(|v|v.as_str()) { eprintln!("开通入口：{url}"); }
+                }
+            }
+        }
+        return 1;
+    }
+    // 两端共用的飞书恢复信息：JSON 保留结构，人类输出链接/二维码，绝不回显原始错误正文。
+    if let Some(omy_remote::Error::FeishuPermission(issue)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
+        if out.is_json() {
+            out.result("", &json!({"error":{"code":"FEISHU_PERMISSION_REQUIRED","exit_code":1,"message":issue.to_string(),"permission_issue":issue}}));
+        } else {
+            eprintln!("错误: {issue}");
+            if let Some(qr) = &issue.qr {
+                eprintln!("{}", crate::cmd::remote::qrterm::render_with_quiet(qr, crate::cmd::remote::qrterm::choose_mode(std::io::stderr().is_terminal()), 4));
+            }
+        }
+        return 1;
+    }
     // 虚拟收藏命令的结构化错误：与 omy_core::Error 平行的另一组稳定码，
     // 脚本按 error.code 匹配。
     if let Some(v) = err.chain().find_map(|e| e.downcast_ref::<crate::cmd::remote::virt::VErr>()) {

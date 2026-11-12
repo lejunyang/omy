@@ -81,16 +81,14 @@ pub async fn remote_upload(
 
         // 本地文件也走有界流和共享提交：整文件 read 会耗尽内存，直接 PUT
         // 在失败时还会留下顶着最终名的半成品。错误仍逐文件返回，源文件保留。
-        let result = async {
+        let result: std::result::Result<omy_remote::Entry, omy_remote::CommitError> = async {
             let file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            let size = file.metadata().await.map_err(|e| e.to_string())?.len();
+                .await.map_err(|e| omy_remote::CommitError { inner: e.into(), residue: false })?;
+            let size = file.metadata().await.map_err(|e| omy_remote::CommitError { inner: e.into(), residue: false })?.len();
             omy_remote::commit_upload(
                 store.as_ref(), caps, &dir, &name, size, Box::new(file), None,
             )
             .await
-            .map_err(|e| e.to_string())
         }
         .await;
 
@@ -110,6 +108,7 @@ pub async fn remote_upload(
                     ok: true,
                     id: Some(entry.id),
                     error: None,
+                    permission_issue: None,
                 });
             }
             Err(e) => {
@@ -126,6 +125,7 @@ pub async fn remote_upload(
                     name,
                     ok: false,
                     id: None,
+                    permission_issue: if let RemoteError::FeishuPermission(issue) = &e.inner { Some((**issue).clone()) } else { None },
                     error: Some(e.to_string()),
                 });
             }
@@ -151,4 +151,7 @@ pub struct UploadOutcome {
     pub id: Option<String>,
     /// 失败原因。
     pub error: Option<String>,
+    /// 逐项上传失败也必须保留恢复信息，不能只剩自由字符串。
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub permission_issue: Option<omy_remote::feishu::permissions::PermissionIssue>,
 }

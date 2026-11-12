@@ -53,9 +53,14 @@ const QUIET: usize = 2;
 /// 把矩阵渲染成多行字符串（行间以 `\n` 连接，不含结尾换行）。
 #[must_use]
 pub fn render(matrix: &QrMatrix, mode: RenderMode) -> String {
+    render_with_quiet(matrix, mode, QUIET)
+}
+
+/// 链接二维码需要规范的四模块安静区；旧 Telegram 输出保持原尺寸。
+pub fn render_with_quiet(matrix: &QrMatrix, mode: RenderMode, quiet: usize) -> String {
     match mode {
-        RenderMode::HalfBlocks => render_half_blocks(matrix),
-        RenderMode::Ascii => render_ascii(matrix),
+        RenderMode::HalfBlocks => render_half_blocks(matrix, quiet),
+        RenderMode::Ascii => render_ascii(matrix, quiet),
     }
 }
 
@@ -71,19 +76,19 @@ fn dark(m: &QrMatrix, r: usize, c: usize) -> bool {
 }
 
 /// 半角块模式：两行模块压一行。
-fn render_half_blocks(m: &QrMatrix) -> String {
+fn render_half_blocks(m: &QrMatrix, quiet: usize) -> String {
     let size = m.size;
     let mut lines: Vec<String> = Vec::new();
 
     // 顶部安静区：两整行空白
-    for _ in 0..QUIET {
-        lines.push(" ".repeat(size + 2 * QUIET));
+    for _ in 0..quiet {
+        lines.push(" ".repeat(size + 2 * quiet));
     }
 
     let mut r = 0;
     while r < size {
-        let mut line = String::with_capacity(size + 2 * QUIET);
-        for _ in 0..QUIET {
+        let mut line = String::with_capacity(size + 2 * quiet);
+        for _ in 0..quiet {
             line.push(' ');
         }
         for c in 0..size {
@@ -99,7 +104,7 @@ fn render_half_blocks(m: &QrMatrix) -> String {
             };
             line.push(ch);
         }
-        for _ in 0..QUIET {
+        for _ in 0..quiet {
             line.push(' ');
         }
         lines.push(line);
@@ -107,25 +112,25 @@ fn render_half_blocks(m: &QrMatrix) -> String {
     }
 
     // 底部安静区
-    for _ in 0..QUIET {
-        lines.push(" ".repeat(size + 2 * QUIET));
+    for _ in 0..quiet {
+        lines.push(" ".repeat(size + 2 * quiet));
     }
     lines.join("\n")
 }
 
 /// ASCII 模式：一个模块两列宽。
-fn render_ascii(m: &QrMatrix) -> String {
+fn render_ascii(m: &QrMatrix, quiet: usize) -> String {
     let size = m.size;
     let mut lines: Vec<String> = Vec::new();
 
-    let row_width = 2 * size + 2 * 2 * QUIET;
-    for _ in 0..QUIET {
+    let row_width = 2 * size + 2 * 2 * quiet;
+    for _ in 0..quiet {
         lines.push(" ".repeat(row_width));
     }
 
     for r in 0..size {
         let mut line = String::with_capacity(row_width);
-        for _ in 0..(2 * QUIET) {
+        for _ in 0..(2 * quiet) {
             line.push(' ');
         }
         for c in 0..size {
@@ -137,13 +142,13 @@ fn render_ascii(m: &QrMatrix) -> String {
                 line.push_str("  ");
             }
         }
-        for _ in 0..(2 * QUIET) {
+        for _ in 0..(2 * quiet) {
             line.push(' ');
         }
         lines.push(line);
     }
 
-    for _ in 0..QUIET {
+    for _ in 0..quiet {
         lines.push(" ".repeat(row_width));
     }
     lines.join("\n")
@@ -174,6 +179,16 @@ mod tests {
         }
     }
 
+    /// 不这样会怎样：权限链接二维码沿用两模块安静区，屏幕靠近文字时难扫描。
+    #[test]
+    fn permission_qr_has_four_module_border() {
+        let m = mat_2x2();
+        let text = render_with_quiet(&m, RenderMode::Ascii, 4);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 10, "上下各四模块留白");
+        assert!(lines.iter().take(4).all(|line| line.trim().is_empty()), "顶部不能夹杂暗模块");
+        assert!(lines.iter().all(|line| line.len() == 20), "左右必须有四模块边框，输出不可错位");
+    }
     /// TTY 状态直接决定模式，且这条规则是注入的入口。
     ///
     /// 不这样会怎样：渲染函数自己去 `is_terminal()`，测试就没法在非 TTY 的

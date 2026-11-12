@@ -16,6 +16,7 @@ struct Pending {
     writable: bool,
     cancel: CancellationToken,
     finishing: AtomicBool,
+    expected_account: Option<String>,
 }
 /// 一次只能存在一条飞书授权，防重复点击创建多条待授权凭据。
 #[derive(Default)]
@@ -50,11 +51,25 @@ pub struct LoginRequest {
     name: String,
     root_folder: String,
     writable: bool,
+    #[serde(default)]
+    place_id: Option<String>,
 }
 /// 授权开始返回的公开信息。
 #[derive(serde::Serialize)]
 pub struct LoginStarted { handle: String, prompt: DevicePrompt }
+pub(crate) fn emit_permission(app: &tauri::AppHandle, error: &CmdError, place_id: &str) {
+    use tauri::Emitter;
+    if error.code == "feishu_permission_required" {
+        let _ = app.emit("feishu://permission", serde_json::json!({"issue":error.params.get("permission_issue"),"placeId":place_id}));
+    }
+}
+pub(crate) fn permission_error(e: &omy_remote::Error) -> Option<CmdError> {
+    if let omy_remote::Error::FeishuPermission(issue) = e {
+        Some(CmdError::with("feishu_permission_required", serde_json::json!({"permission_issue":issue})))
+    } else { None }
+}
 fn error(e: &omy_remote::Error) -> CmdError {
+    if let Some(e) = permission_error(e) { return e; }
     let code = match e {
         omy_remote::Error::Unauthorized => "remote_unauthorized",
         omy_remote::Error::Forbidden => "remote_forbidden",
@@ -68,14 +83,24 @@ fn error(e: &omy_remote::Error) -> CmdError {
 
 /// 用户应用设备授权，不监听回调端口。
 #[tauri::command]
-pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, mut request: LoginRequest) -> CmdResult<LoginStarted> {
+pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, reg: tauri::State<'_,Arc<PlaceRegistry>>, mut request: LoginRequest) -> CmdResult<LoginStarted> {
     let _start = login.start_gate.lock().await;
     {
         let _commit = login.commit_gate.lock().await;
         login.cancel_all();
     }
-    let root=register::root_folder(&request.root_folder).map_err(|e| error(&e))?;
-    let app=AppCredentials::new(std::mem::take(&mut request.app_id),std::mem::take(&mut request.app_secret)).map_err(|e| error(&e))?;
+    let (app, root, expected_account) = if let Some(id) = &request.place_id {
+        let place = reg.get(id).ok_or_else(|| CmdError::code("remote_not_found"))?;
+        let omy_remote::PlaceStore::Feishu(store) = place.store.as_ref() else { return Err(CmdError::code("feishu_failed")); };
+        request.name = place.name.clone();
+        request.writable = store.config().writable;
+        (store.session().ok_or_else(|| CmdError::code("remote_unauthorized"))?.app_credentials().await.map_err(|e| error(&e))?,
+            store.config().identity.root_folder.clone(), Some(store.config().identity.account_id.clone()))
+    } else {
+        let root=register::root_folder(&request.root_folder).map_err(|e| error(&e))?;
+        let app=AppCredentials::new(std::mem::take(&mut request.app_id),std::mem::take(&mut request.app_secret)).map_err(|e| error(&e))?;
+        (app, root, None)
+    };
     let oauth=OAuthClient::new().map_err(|e| error(&e))?;
     let device=oauth.begin(&app,request.writable).await.map_err(|e| error(&e))?;
     let handle=omy_remote::virtuals::random_id();
@@ -83,7 +108,7 @@ pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, mut request
     let mut pending=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?;
     for old in pending.values() { old.cancel.cancel(); }
     pending.clear();
-    pending.insert(handle.clone(),Arc::new(Pending { app,device,label:std::mem::take(&mut request.name),root,writable:request.writable,cancel:CancellationToken::new(),finishing:AtomicBool::new(false) }));
+    pending.insert(handle.clone(),Arc::new(Pending { app,device,label:std::mem::take(&mut request.name),root,writable:request.writable,cancel:CancellationToken::new(),finishing:AtomicBool::new(false),expected_account }));
     Ok(LoginStarted {handle,prompt})
 }
 
@@ -95,8 +120,9 @@ pub async fn feishu_login_finish(login: tauri::State<'_,SharedLogin>, reg: tauri
     let result=async {
         let oauth=OAuthClient::new().map_err(|e| error(&e))?;
         let tokens=oauth.poll(&pending.app,&pending.device,&pending.cancel).await.map_err(|e| error(&e))?;
-        if pending.writable && !tokens.has_scope("drive:drive") { return Err(CmdError::code("feishu_write_scope")); }
-        let account=oauth.account(&tokens).await.map_err(|e| error(&e))?;
+        omy_remote::feishu::permissions::require_login(&tokens, &pending.app.app_id, pending.writable).map_err(|e| error(&e))?;
+        let account=oauth.account(&tokens, &pending.app.app_id).await.map_err(|e| error(&e))?;
+        if pending.expected_account.as_ref().is_some_and(|id| id != &account.account_id) { return Err(CmdError::code("feishu_account_mismatch")); }
         let _commit = login.commit_gate.lock().await;
         if pending.cancel.is_cancelled() { return Err(CmdError::code("feishu_failed")); }
         let config=register::config_path(None).map_err(|e| error(&e))?;
@@ -118,6 +144,19 @@ pub async fn feishu_login_cancel(login: tauri::State<'_,SharedLogin>, handle: St
     Ok(())
 }
 
+/// 已有位置只检查实际 token 和一页目录，不自动申请权限或创建测试文件。
+#[tauri::command]
+pub async fn feishu_permission_check(reg: tauri::State<'_,Arc<PlaceRegistry>>, place_id: String) -> CmdResult<omy_remote::feishu::permissions::PermissionReport> {
+    let place = reg.get(&place_id).ok_or_else(|| CmdError::code("remote_not_found"))?;
+    let omy_remote::PlaceStore::Feishu(store) = place.store.as_ref() else { return Err(CmdError::code("feishu_failed")); };
+    store.permission_report().await.map_err(|e| error(&e))
+}
+/// 只按公开应用标识和受限 scope 重建官方地址，不能被用来启动任意 URL。
+#[tauri::command]
+pub fn feishu_permission_open(app_id: String, scopes: Vec<String>) -> CmdResult<()> {
+    let url = omy_remote::feishu::permissions::permission_url(&app_id, &scopes).map_err(|e| error(&e))?;
+    open_authorization(&url).map_err(|_| CmdError::code("feishu_open_failed"))
+}
 /// 只打开当前授权已校验的官方地址，不接受前端传入任意 URL。
 #[tauri::command]
 pub fn feishu_authorization_open(login: tauri::State<'_,SharedLogin>, handle: String) -> CmdResult<()> {
@@ -135,3 +174,18 @@ fn open_authorization(url: &str) -> std::io::Result<()> { std::process::Command:
 fn open_authorization(url: &str) -> std::io::Result<()> { std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ()) }
 #[cfg(not(any(windows,target_os="macos",all(unix,not(target_os="android")))))]
 fn open_authorization(_url: &str) -> std::io::Result<()> { Err(std::io::Error::other("请复制授权链接到浏览器")) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 不这样会怎样：IPC吞掉共享恢复字段或把密码/令牌误串到错误参数。
+    #[test]
+    fn permission_recovery_is_preserved_in_ipc() {
+        let issue = omy_remote::feishu::permissions::PermissionIssue::new(omy_remote::feishu::permissions::PermissionKind::ApplicationScope,"cli_test", &["drive:drive"]);
+        let error = permission_error(&issue.clone().error()).expect("结构化映射");
+        assert_eq!(error.code,"feishu_permission_required","错误码必须可被两端识别");
+        assert_eq!(error.params.pointer("/permission_issue/permission_url").and_then(|v|v.as_str()),issue.permission_url.as_deref(),"链接不能在外壳丢失");
+        assert!(error.params.pointer("/permission_issue/qr/modules").is_some(),"二维码必须到界面");
+        assert!(permission_error(&omy_remote::Error::Forbidden).is_none(),"其它提供方拒绝不得伪造飞书提示");
+    }
+}

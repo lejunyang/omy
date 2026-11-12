@@ -58,6 +58,9 @@ pub enum Error {
     /// 服务端拒绝（权限不足）。
     #[error("没有权限")]
     Forbidden,
+    /// 飞书权限的可恢复诊断，不携带令牌或错误正文。
+    #[error("{0}")]
+    FeishuPermission(Box<feishu::permissions::PermissionIssue>),
     /// 目标不存在。
     #[error("找不到: {0}")]
     NotFound(String),

@@ -429,6 +429,10 @@ The cache directory and limit use the same keys as the GUI (`remote.cache_dir` /
 
 ### Feishu Drive
 
+`omy remote feishu check <location>` checks actual API scopes and reads one root-directory page without creating test files. Completed diagnosis exits 0; scripts inspect `checks` / `directory_access` / `issue`. Connection/login failures exit non-zero. JSON preserves structured results; human output includes a permission link and terminal QR code. No extra app-management scopes are required.
+
+`omy remote feishu reauthorize <location>` reuses protected app credentials for device authorization, keeping the original account, root and read-only/write configuration. A different account is rejected. Ordinary permission failures use `FEISHU_PERMISSION_REQUIRED` with `permission_issue` in JSON. Authorize and check again after scopes take effect. Resource denials are not disguised as missing app scopes, and checks do not verify upload resource permissions.
+
 ```sh
 omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
 ```

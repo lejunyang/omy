@@ -14,11 +14,34 @@
  * `i18n.te(e.code)` 完成。
  */
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { permissionDialog, permissionIssueFrom } from './feishu-permissions';
+/** 普通操作的权限错误统一弹恢复入口；授权弹窗和诊断命令由自身显示，避免双弹窗。 */
+async function invoke<T = unknown>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    const result = await tauriInvoke<T>(command, args);
+    // 批量上传返回逐项结果而非 Err；缺权限同样要有恢复入口，保留已成功项。
+    if (command === 'remote_upload' && Array.isArray(result)) {
+      const issue = result.find((item: { permission_issue?: FeishuPermissionIssue }) => item.permission_issue)?.permission_issue;
+      if (issue) permissionDialog.value = { issue, placeId: typeof args?.placeId === 'string' ? args.placeId : undefined };
+    }
+    return result;
+  }
+  catch (e) {
+    const issue = permissionIssueFrom(e);
+    if (issue && !command.startsWith('feishu_')) {
+      const placeId = typeof args?.placeId === 'string' ? args.placeId : undefined;
+      permissionDialog.value = { issue, placeId };
+    }
+    throw e;
+  }
+}
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   FeishuLoginRequest,
+  FeishuPermissionReport,
+  FeishuPermissionIssue,
   FeishuLoginStarted,
   FileKeyInfo,
   FileKeyRequest,
@@ -850,6 +873,9 @@ export const telegramTdataImport = (path: any, passcode: any): Promise<any> => i
 export const feishuLoginStart = (request: FeishuLoginRequest): Promise<FeishuLoginStarted> => invoke('feishu_login_start', { request });
 export const feishuLoginFinish = (handle: string): Promise<string> => invoke('feishu_login_finish', { handle });
 export const feishuLoginCancel = (handle: string): Promise<void> => invoke('feishu_login_cancel', { handle });
+export const onFeishuPermission = (handler: (payload: { issue: FeishuPermissionIssue; placeId?: string }) => void): Promise<() => void> => listen('feishu://permission', e => handler(e.payload as { issue: FeishuPermissionIssue; placeId?: string }));
+export const feishuPermissionCheck = (placeId: string): Promise<FeishuPermissionReport> => invoke('feishu_permission_check', { placeId });
+export const feishuPermissionOpen = (appId: string, scopes: string[]): Promise<void> => invoke('feishu_permission_open', { appId, scopes });
 export const feishuAuthorizationOpen = (handle: string): Promise<void> => invoke('feishu_authorization_open', { handle });
 
 /** 开始扫码登录。代理由后端统一按全局设置解析。 */

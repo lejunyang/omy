@@ -77,6 +77,7 @@ pub struct RemoteEntry {
 /// 「该位置不支持此操作」——既不说是哪个操作，也不说能怎么办，是个死胡同。
 /// 而这件事对用户其实有明确的下一步（改用官方客户端下载），值得一句自己的话。
 fn to_cmd_err(e: &RemoteError) -> CmdError {
+    if let Some(e) = crate::feishu_cmds::permission_error(e) { return e; }
     let code = match e {
         RemoteError::Uncertain(_) => "feishu_uncertain",
         RemoteError::Unauthorized => "remote_unauthorized",

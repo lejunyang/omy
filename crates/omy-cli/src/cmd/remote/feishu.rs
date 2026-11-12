@@ -1,6 +1,7 @@
 //! 飞书登录的终端外壳；协议、加密存档和位置注册全部复用 omy-remote。
 use std::path::PathBuf;
-use anyhow::{Result, bail};
+use std::io::IsTerminal;
+use anyhow::Result;
 use clap::{Args, Subcommand};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -11,6 +12,10 @@ use omy_remote::feishu::{auth::{AppCredentials, OAuthClient}, register};
 pub enum Cmd {
     /// 用自己的 App ID／App Secret 设备授权；只输出官方链接，不开回调端口
     Login(LoginArgs),
+    /// 检查实际授权与根目录读取权限；不创建测试文件，不自动开通权限
+    Check(super::NameArgs),
+    /// 使用本机保存的应用凭据重新授权已有位置，保持原根目录与只读/可写配置
+    Reauthorize(super::NameArgs),
 }
 #[derive(Debug, Args)]
 pub struct LoginArgs {
@@ -37,7 +42,7 @@ pub struct LoginArgs {
     pub app_secret_stdin: bool,
 }
 pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
-    match cmd { Cmd::Login(args) => login(ctx,args) }
+    match cmd { Cmd::Login(args) => login(ctx,args), Cmd::Check(args) => check(ctx,args), Cmd::Reauthorize(args) => reauthorize(ctx,args) }
 }
 fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     let config = register::config_path(ctx.config_path)?;
@@ -47,23 +52,51 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     let text=std::str::from_utf8(&secret)?;
     let app=AppCredentials::new(args.app_id.clone(),text.to_owned())?;
     let rt=super::rt()?;
-    rt.block_on(async {
-        let oauth=OAuthClient::new()?;
-        let device=oauth.begin(&app,args.writable).await?;
-        eprintln!("请在浏览器完成飞书授权（{}秒有效）\n{}\n验证码 {}\n正在等待授权，Ctrl+C 可取消。",device.prompt.expires_in,device.prompt.verification_uri,device.prompt.user_code);
-        let cancel=CancellationToken::new();
-        let signal=cancel.clone();
-        let job=tokio::spawn(async move { if tokio::signal::ctrl_c().await.is_ok() { signal.cancel(); } });
-        let result=oauth.poll(&app,&device,&cancel).await;
-        job.abort();
-        let tokens=result?;
-        if args.writable && !tokens.has_scope("drive:drive") { bail!("飞书未授予请求的云盘写权限，请在自建应用开通 drive:drive 后重新授权"); }
-        let account=oauth.account(&tokens).await?;
-        let saved=register::save(&config,app,account,tokens,&args.name,&root,args.writable).await?;
-        ctx.out.result(&format!("已授权飞书位置 {}（{}）",saved.name,if args.writable {"可写，文件夹权限由服务端检查"}else{"只读"}),
-            &serde_json::json!({"id":saved.id,"name":saved.name,"kind":saved.kind,"writable":saved.writable,"session_saved":true}));
-        Ok(())
+    rt.block_on(authorize(ctx, &config, app, &args.name, &root, args.writable, None))
+}
+
+fn check(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
+    let config = register::config_path(ctx.config_path)?;
+    let saved = super::find_place(&omy_config::Config::load_from(&config)?, &args.place)?;
+    let store = register::store(&saved, &config)?;
+    let report = super::rt()?.block_on(store.permission_report())?;
+    let human = format!("目录读取：{}；配置：{}；自动刷新：{}\n{}\n上传/下载资源权限仍由飞书逐次检查，未创建测试文件。",
+        report.directory_access, if report.configured_writable {"可写"} else {"只读"}, report.refresh_granted,
+        report.checks.iter().map(|c| format!("{}: {}", c.operation, if c.granted {"已授权"} else {"缺少授权"})).collect::<Vec<_>>().join("\n"));
+    if let Some(issue) = &report.issue { ctx.out.info(&issue.to_string()); }
+    ctx.out.result(&human, &serde_json::to_value(&report)?);
+    if !ctx.out.is_json() && let Some(qr) = report.issue.as_ref().and_then(|i| i.qr.as_ref()) {
+        eprintln!("{}", super::qrterm::render_with_quiet(qr, super::qrterm::choose_mode(std::io::stderr().is_terminal()), 4));
+    }
+    // 0 表示诊断已完成，不表示全部权限已具备；脚本检查 checks/issue。
+    Ok(())
+}
+fn reauthorize(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
+    let config = register::config_path(ctx.config_path)?;
+    let saved = super::find_place(&omy_config::Config::load_from(&config)?, &args.place)?;
+    let store = register::store(&saved, &config)?;
+    super::rt()?.block_on(async {
+        let app = store.session().ok_or_else(|| anyhow::anyhow!("请重新添加飞书位置"))?.app_credentials().await?;
+        authorize(ctx, &config, app, &saved.name, &store.config().identity.root_folder, saved.writable, Some(&store.config().identity.account_id)).await
     })
+}
+async fn authorize(ctx: &Ctx<'_>, config: &std::path::Path, app: AppCredentials, name: &str, root: &str, writable: bool, expected_account: Option<&str>) -> Result<()> {
+    let oauth=OAuthClient::new()?;
+    let device=oauth.begin(&app,writable).await?;
+    eprintln!("请在浏览器完成飞书授权（{}秒有效）\n{}\n验证码 {}\n正在等待授权，Ctrl+C 可取消。",device.prompt.expires_in,device.prompt.verification_uri,device.prompt.user_code);
+    let cancel=CancellationToken::new();
+    let signal=cancel.clone();
+    let job=tokio::spawn(async move { if tokio::signal::ctrl_c().await.is_ok() { signal.cancel(); } });
+    let result=oauth.poll(&app,&device,&cancel).await;
+    job.abort();
+    let tokens=result?;
+    omy_remote::feishu::permissions::require_login(&tokens, &app.app_id, writable)?;
+    let account=oauth.account(&tokens, &app.app_id).await?;
+    if expected_account.is_some_and(|id| id != account.account_id) { anyhow::bail!("重新授权的账号与原位置不同，原位置未改动；请使用原账号或另行添加位置"); }
+    let saved=register::save(config,app,account,tokens,name,root,writable).await?;
+    ctx.out.result(&format!("已授权飞书位置 {}（{}）",saved.name,if writable {"可写，文件夹权限由服务端检查"}else{"只读"}),
+        &serde_json::json!({"id":saved.id,"name":saved.name,"kind":saved.kind,"writable":saved.writable,"session_saved":true}));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -73,6 +106,8 @@ mod tests {
     /// 不这样会怎样：新命令不可达或允许 App Secret 明文参数进入进程列表。
     #[test]
     fn login_is_reachable_and_secret_channels_are_exclusive() {
+        assert!(Cli::try_parse_from(["omy","remote","feishu","check","fs-test"]).is_ok(), "诊断必须可脚本化");
+        assert!(Cli::try_parse_from(["omy","remote","feishu","reauthorize","fs-test"]).is_ok(), "已有位置需要无秘密参数的重授权入口");
         assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--writable"]).is_ok(),"CLI 必须可达");
         assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret","secret"]).is_err(),"秘密不能放参数");
         assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--app-secret-stdin"]).is_err(),"通道互斥不能静默择一");

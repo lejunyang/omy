@@ -26,6 +26,37 @@ fn listed(token: &str, name: &str, kind: &str) -> serde_json::Value { serde_json
 fn empty_list() -> String { ok(serde_json::json!({"files":[],"has_more":false})) }
 fn range(range: &str, body: &str) -> String { http(206,&format!("Content-Range: {range}\r\nContent-Length: {}\r\n",body.len()),body) }
 
+/// 不这样会怎样：HTTP 403 的缺 scope 字段先被丢掉；明确拒绝被当不确定上传而无法恢复。
+#[tokio::test]
+async fn permission_errors_keep_recovery_without_replaying_writes() {
+    let missing = serde_json::json!({"code":99991672,"msg":"SECRET-CANARY","error":{"permission_violations":[{"type":"action_scope_required","subject":"drive:drive"}],"helps":[{"url":"https://evil.invalid"}]}});
+    let f = fixture(vec![http(403, &format!("Content-Length: {}\r\nContent-Type: application/json\r\n",missing.to_string().len()), &missing.to_string())],false).await;
+    let error = f.store.list("").await.expect_err("缺 API 权限");
+    let Error::FeishuPermission(issue) = &error else { panic!("应保留恢复信息：{error}"); };
+    assert_eq!(issue.kind,super::permissions::PermissionKind::ApplicationScope,"明确 scope 错误不能变资源权限");
+    assert!(!issue.to_string().contains("CANARY") && issue.permission_url.as_ref().is_some_and(|u| u.contains("/app/cli_drive_test/auth")),"恢复地址必须绑定用户应用且不回显正文");
+    let f = fixture(vec![http(403,"Content-Length: 0\r\n","")],false).await;
+    let Error::FeishuPermission(issue) = f.store.read_range("fs:file:f",0,1).await.expect_err("下载拒绝") else { panic!("需资源提示"); };
+    assert_eq!(issue.kind,super::permissions::PermissionKind::Resource,"普通下载403不能伪造缺 scope");
+    assert!(issue.permission_url.is_none(),"不能建议为资源拒绝扩大 API 权限");
+    let f = fixture(vec![empty_list(),http(403, &format!("Content-Length: {}\r\nContent-Type: application/json\r\n",missing.to_string().len()), &missing.to_string())],true).await;
+    assert!(matches!(f.store.write("fs:folder:rootfolder","a",b"x").await,Err(Error::FeishuPermission(_))),"明确拒绝不能归不确定结果");
+    assert_eq!(f.server.requests.lock().expect("捕获").len(),2,"缺权限不能重试或发分片/完成");
+}
+/// 不这样会怎样：权限检查悄悄创建测试文件、下载所有文件或误报目录可上传。
+#[tokio::test]
+async fn permission_check_reads_one_page_and_keeps_resource_boundaries() {
+    let f = fixture(vec![empty_list()],true).await;
+    let PlaceStore::Feishu(store) = &f.store else { panic!("飞书驱动"); };
+    let report = store.permission_report().await.expect("诊断");
+    assert_eq!(report.directory_access,"readable","只证明当前目录可列出");
+    assert!(report.configured_writable && report.issue.is_none(),"正常scope不得误报缺权限");
+    assert!(!report.refresh_granted,"无刷新授权不能伪造");
+    let requests = f.server.requests.lock().expect("请求");
+    assert_eq!(requests.len(),1,"诊断只请求一页");
+    assert!(requests[0].1.starts_with("GET /open-apis/drive/v1/files?") && requests[0].1.contains("page_size=1"),"不能写入或逐文件下载探测");
+}
+
 /// 不这样会怎样：只拿第一页、把 shortcut 当文件、或被服务端重复分页拖成无限循环。
 #[tokio::test]
 async fn listing_handles_paging_and_filters_online_documents() {

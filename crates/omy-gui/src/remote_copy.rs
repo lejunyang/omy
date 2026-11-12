@@ -218,7 +218,7 @@ pub(crate) async fn execute_copy(
         .store
         .effective_capabilities(&req.target_dir)
         .await
-        .map_err(|e| remote_code(&e).to_owned())?;
+        .map_err(|e| task_error(app, &e, &req.target_place_id))?;
     if !caps.write {
         return Err(String::from("remote_readonly"));
     }
@@ -231,7 +231,7 @@ pub(crate) async fn execute_copy(
     };
     let source = build_remote_source_with_cache(reg, cache_snapshot, &req.source)
         .await
-        .map_err(|e| e.code)?;
+        .map_err(|e| { crate::feishu_cmds::emit_permission(app, &e, &req.source.place_id); e.code })?;
     if req.mode == CopyMode::PermanentCache {
         // 首次永久缓存也会读网络，必须离开 async worker，且与后续上传一样响应暂停/取消。
         tokio::task::block_in_place(|| source.pin_with_progress(&mut |done| {
@@ -239,7 +239,7 @@ pub(crate) async fn execute_copy(
             xfer.tick(app, handle);
             while handle.is_paused() && !handle.is_canceled() { std::thread::sleep(Duration::from_millis(100)); }
             !handle.is_canceled()
-        })).map_err(|e| remote_code(&e).to_owned())?;
+        })).map_err(|e| task_error(app, &e, &req.source.place_id))?;
     }
 
     let (mut writer, reader) = tokio::io::duplex(PIPE_CAPACITY);
@@ -302,6 +302,7 @@ pub(crate) async fn execute_copy(
     let entry = match commit {
         Ok(entry) => entry,
         Err(ce) => {
+            if let Some(error) = crate::feishu_cmds::permission_error(&ce.inner) { crate::feishu_cmds::emit_permission(app, &error, &req.target_place_id); }
             // 写入/改名失败的临时对象已在 commit_upload 内尽力清理。
             return Err(if ce.residue {
                 String::from("remote_copy_residue")
@@ -321,12 +322,17 @@ pub(crate) async fn execute_copy(
     Ok(())
 }
 
+fn task_error(app: &tauri::AppHandle, e: &RemoteError, place_id: &str) -> String {
+    if let Some(error) = crate::feishu_cmds::permission_error(e) { crate::feishu_cmds::emit_permission(app, &error, place_id); }
+    remote_code(e).to_owned()
+}
 fn remote_cmd_error(e: RemoteError) -> CmdError {
-    CmdError::code(remote_code(&e))
+    crate::feishu_cmds::permission_error(&e).unwrap_or_else(|| CmdError::code(remote_code(&e)))
 }
 
 fn remote_code(e: &RemoteError) -> &'static str {
     match e {
+        RemoteError::FeishuPermission(_) => "feishu_permission_required",
         RemoteError::Unauthorized => "remote_unauthorized",
         RemoteError::Forbidden => "remote_forbidden",
         RemoteError::NotFound(_) => "remote_not_found",

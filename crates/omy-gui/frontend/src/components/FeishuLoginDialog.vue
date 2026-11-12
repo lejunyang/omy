@@ -1,9 +1,12 @@
 <script setup lang="ts">
 /** 自建应用设备授权；链接由已校验的后端返回，不在前端保留秘密。 */
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { permissionIssueFrom } from '../feishu-permissions';
+import FeishuPermissionHelp from './FeishuPermissionHelp.vue';
 import * as api from '../api';
 import * as i18n from '../i18n';
-import type { FeishuLoginStarted } from '../types';
+import type { FeishuLoginStarted, FeishuPermissionIssue } from '../types';
+const props = defineProps<{ placeId?: string }>();
 const emit = defineEmits<{ (e: 'done', id: string): void; (e: 'cancel'): void }>();
 const appId = ref('');
 const appSecret = ref('');
@@ -12,16 +15,18 @@ const rootFolder = ref('');
 const writable = ref(false);
 const busy = ref(false);
 const error = ref('');
+const permissionIssue = ref<FeishuPermissionIssue | null>(null);
 const started = ref<FeishuLoginStarted | null>(null);
 let disposed = false;
 let sequence = 0;
-const canStart = computed(() => !busy.value && !!appId.value.trim() && !!appSecret.value);
+const canStart = computed(() => !busy.value && (!!props.placeId || (!!appId.value.trim() && !!appSecret.value)));
 async function start() {
   if (!canStart.value) return;
   const seq = ++sequence;
   busy.value = true;
   error.value = '';
-  const request = { appId: appId.value.trim(), appSecret: appSecret.value, name: name.value.trim(), rootFolder: rootFolder.value.trim(), writable: writable.value };
+  permissionIssue.value = null;
+  const request = { placeId: props.placeId, appId: appId.value.trim(), appSecret: appSecret.value, name: name.value.trim(), rootFolder: rootFolder.value.trim(), writable: writable.value };
   appSecret.value = '';
   try {
     const result = await api.feishuLoginStart(request);
@@ -32,7 +37,7 @@ async function start() {
     const id = await api.feishuLoginFinish(result.handle);
     if (!disposed && seq === sequence) { started.value = null; emit('done', id); }
   } catch (e) {
-    if (!disposed && seq === sequence) { started.value = null; error.value = i18n.te(api.errCode(e), 'feishu_failed'); }
+    if (!disposed && seq === sequence) { started.value = null; permissionIssue.value = permissionIssueFrom(e); error.value = permissionIssue.value ? '' : i18n.te(api.errCode(e), 'feishu_failed'); }
   } finally {
     request.appSecret = '';
     if (seq === sequence) busy.value = false;
@@ -55,6 +60,7 @@ function cancel() {
   started.value = null;
   emit('cancel');
 }
+onMounted(() => { if (props.placeId) void start(); });
 onBeforeUnmount(() => {
   disposed = true;
   appSecret.value = '';
@@ -66,7 +72,7 @@ onBeforeUnmount(() => {
     <form class="dlg feishu-dlg" data-feishu="dialog" @submit.prevent="start">
       <h3>{{ i18n.t('feishu.title') }}</h3>
       <p class="hint">{{ i18n.t('feishu.desc') }}</p>
-      <template v-if="!started">
+      <template v-if="!started && !placeId">
         <label class="field">{{ i18n.t('feishu.app_id') }}<input v-model="appId" data-feishu="app-id" :disabled="busy" autocomplete="off" /></label>
         <label class="field">{{ i18n.t('feishu.app_secret') }}<input v-model="appSecret" data-feishu="app-secret" type="password" :disabled="busy" autocomplete="off" /></label>
         <label class="field">{{ i18n.t('rplace.name') }}<input v-model="name" data-feishu="name" :disabled="busy" /></label>
@@ -74,7 +80,7 @@ onBeforeUnmount(() => {
         <label class="choice"><input v-model="writable" data-feishu="writable" type="checkbox" :disabled="busy" />{{ i18n.t('feishu.writable') }}</label>
         <p class="hint">{{ i18n.t('feishu.permissions') }}</p>
       </template>
-      <div v-else class="authorize" data-feishu="waiting">
+      <div v-if="started" class="authorize" data-feishu="waiting">
         <p>{{ i18n.t('feishu.waiting') }}</p>
         <strong>{{ started.prompt.user_code }}</strong>
         <input class="link" data-feishu="link" :value="started.prompt.verification_uri" readonly aria-label="Authorization URL" />
@@ -84,6 +90,7 @@ onBeforeUnmount(() => {
           <button type="button" class="btn" data-feishu="copy" @click="copyLink">{{ i18n.t('feishu.copy') }}</button>
         </div>
       </div>
+      <FeishuPermissionHelp v-if="permissionIssue" :issue="permissionIssue" />
       <p v-if="error" class="error" data-feishu="error">{{ error }}</p>
       <div class="acts">
         <button type="button" class="btn" data-feishu="cancel" @click="cancel">{{ i18n.t('common.cancel') }}</button>

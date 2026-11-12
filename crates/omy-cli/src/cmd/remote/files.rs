@@ -17,7 +17,7 @@ use crate::output::human_bytes;
 
 /// 远程路径安全校验：拒绝 `..` 段。实现收在 `omy_remote::ops`，GUI/CLI 同一份。
 fn ensure_safe_remote(path: &str) -> Result<()> {
-    omy_remote::ensure_safe_remote(path).map_err(|e| anyhow!(e.to_string()))
+    omy_remote::ensure_safe_remote(path).map_err(anyhow::Error::from)
 }
 
 /// 一次读取的分块大小。下载/跨位置复制按这个粒度边读边写，
@@ -200,7 +200,7 @@ pub fn ls(ctx: &Ctx, a: &LsArgs) -> Result<()> {
         .with_context(|| format!("连接位置 {} 失败", sp.id))?;
     let entries = rt
         .block_on(store.list(&dir))
-        .map_err(|e| anyhow!("列目录失败: {e}"))?;
+        .context("列目录失败")?;
 
     let rows: Vec<_> = entries
         .iter()
@@ -267,7 +267,7 @@ async fn upload_one(
     let reader = Box::new(f) as Box<dyn AsyncRead + Unpin + Send>;
     omy_remote::commit_upload(store, caps, remote_dir, name, size, reader, None)
         .await
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -290,7 +290,7 @@ async fn upload_recursive(
     let remote_root = remote_join(remote_parent, &name);
     omy_remote::ensure_remote_dir(store, &remote_root)
         .await
-        .map_err(|e| anyhow!("创建远程目录 {remote_root} 失败: {e}"))?;
+        .with_context(|| format!("创建远程目录 {remote_root} 失败"))?;
 
     let mut items = Vec::new();
     let mut n_ok = 0u64;
@@ -316,7 +316,10 @@ async fn upload_recursive(
                 }
                 Err(e) => {
                     n_fail += 1;
-                    items.push(json!({ "name": fname, "ok": false, "error": e.to_string() }));
+                    let issue = e.chain().find_map(|cause| match cause.downcast_ref::<omy_remote::Error>() {
+                        Some(omy_remote::Error::FeishuPermission(issue)) => Some(issue.as_ref()), _ => None,
+                    });
+                    items.push(json!({ "name": fname, "ok": false, "error": e.to_string(), "permission_issue": issue }));
                 }
             }
         }
@@ -331,6 +334,14 @@ async fn upload_recursive(
         "items": items,
     }))
 }
+
+/// 部分成功必须作为单个结构化错误返回，否则 --json 会输出报告和错误两份JSON。
+#[derive(Debug)]
+pub struct PartialUploadError { pub report: serde_json::Value, pub failed: u64 }
+impl std::fmt::Display for PartialUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f,"有 {} 个文件上传失败，已上传文件不回滚",self.failed) }
+}
+impl std::error::Error for PartialUploadError {}
 
 /// `omy remote upload`：上传本地文件（或整个目录）到远程目录。
 pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
@@ -349,7 +360,7 @@ pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
         .with_context(|| format!("连接位置 {} 失败", sp.id))?;
     let caps = rt.block_on(store.effective_capabilities(&dir))?;
     omy_remote::require_capability("write", caps.write)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(anyhow::Error::from)?;
 
     if meta.is_dir() {
         let report = rt.block_on(upload_recursive(&store, &dir, &a.local, a.force))?;
@@ -369,7 +380,7 @@ pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
             );
         }
         if failed > 0 {
-            bail!("有 {failed} 个文件上传失败，详见上方逐项结果");
+            return Err(PartialUploadError { report, failed }.into());
         }
         return Ok(());
     }
@@ -400,7 +411,7 @@ async fn entry_by_path(store: &AnyStore, path: &str) -> Result<omy_remote::Entry
     let entries = store
         .list(&parent)
         .await
-        .map_err(|e| anyhow!("列目录 {parent:?} 失败: {e}"))?;
+        .with_context(|| format!("列目录 {parent:?} 失败"))?;
     entries
         .into_iter()
         .find(|e| e.id == path || (!e.is_dir && e.name == name))
@@ -435,7 +446,7 @@ pub fn download(ctx: &Ctx, a: &DownloadArgs) -> Result<()> {
         let want = CHUNK.min(total - written);
         let buf = rt
             .block_on(store.read_range(&id, written, want))
-            .map_err(|e| anyhow!("读取远程文件失败: {e}"))?;
+            .context("读取远程文件失败")?;
         if buf.is_empty() {
             break;
         }
@@ -539,7 +550,7 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
     // 目标目录级有效能力：决定走临时名+rename 还是直写。
     let dst_caps = rt
         .block_on(dst.effective_capabilities(&dst_dir))
-        .map_err(|e| anyhow!("查询目标位置能力失败: {e}"))?;
+        .context("查询目标位置能力失败")?;
 
     let entry = rt.block_on(copy_stream(
         &src, &dst, &src_id, &dst_dir, &dst_name, total, dst_caps,
@@ -587,7 +598,7 @@ async fn copy_stream<S: RemoteStore, T: RemoteStore>(
     };
     // produce 的所有退出路径都会 drop 写端，upload 看到 EOF 后完成清理再返回。
     let (committed, produced) = tokio::join!(upload, produce);
-    let entry = committed.map_err(|e| anyhow!(e.to_string()))?;
+    let entry = committed.map_err(anyhow::Error::from)?;
     if let Err(error) = produced {
         let cleaned = omy_remote::cleanup_remote(dst, dst_caps, Some(&entry.id)).await;
         if !cleaned {
@@ -615,7 +626,7 @@ fn connect_with_caps(
         .with_context(|| format!("连接位置 {} 失败", sp.id))?;
     let caps = rt
         .block_on(store.effective_capabilities(dir))
-        .map_err(|e| anyhow!("查询位置能力失败: {e}"))?;
+        .context("查询位置能力失败")?;
     Ok((rt, store, caps))
 }
 
@@ -628,7 +639,7 @@ pub fn mkdir(ctx: &Ctx, a: &MkdirArgs) -> Result<()> {
     // 待创建目录尚不存在，不能先解析它查询权限；各级创建仍由驱动按真实父目录校验。
     let (rt, store, caps) = connect_with_caps(ctx, &a.place, "", pw.as_deref())?;
     omy_remote::require_capability("create_dir", caps.create_dir)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(anyhow::Error::from)?;
 
     rt.block_on(omy_remote::ensure_remote_dir(&store, &path))
         .map_err(|e| anyhow!("建远程目录失败: {e}"))?;
@@ -650,7 +661,7 @@ pub fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<()> {
     let pw = resolve_place_password(&sp, &a.pw)?;
     let (rt, store, caps) = connect_with_caps(ctx, &a.place, &parent, pw.as_deref())?;
     omy_remote::require_capability("delete", caps.delete)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(anyhow::Error::from)?;
 
     // 先解析出条目 id（delete 按 id 操作），不存在直接报错而不是默默「成功」。
     let entry = rt.block_on(entry_by_path(&store, &path))?;
@@ -697,7 +708,7 @@ pub fn r#move(ctx: &Ctx, a: &MoveArgs) -> Result<()> {
     let (rt, store, caps) =
         connect_with_caps(ctx, &a.place, &src_parent, pw.as_deref())?;
     omy_remote::require_capability("rename", caps.rename)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(anyhow::Error::from)?;
 
     let entry = rt.block_on(entry_by_path(&store, &src))?;
     rt.block_on(store.rename(&entry.id, &dst_name))

@@ -117,6 +117,8 @@ import TransferScreen from './components/TransferScreen.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import NewRemoteDialog from './components/NewRemoteDialog.vue';
 import FeishuLoginDialog from './components/FeishuLoginDialog.vue';
+import FeishuPermissionDialog from './components/FeishuPermissionDialog.vue';
+import { permissionDialog } from './feishu-permissions';
 import RemotePlaceDialog from './components/RemotePlaceDialog.vue';
 import TgEncryptDialog from './components/TgEncryptDialog.vue';
 import TgUnlockDialog from './components/TgUnlockDialog.vue';
@@ -143,6 +145,8 @@ const showAddPlace = ref(false);
 /** Telegram 登录对话框是否打开。 */
 const showTelegramLogin = ref(false);
 const showFeishuLogin = ref(false);
+const reauthorizeFeishu = ref<string | undefined>();
+function onFeishuReauthorize(placeId: string) { permissionDialog.value = null; reauthorizeFeishu.value = placeId; showFeishuLogin.value = true; }
 async function onFeishuDone(id: string) {
   showFeishuLogin.value = false;
   await afterPlaceAdded(id);
@@ -217,7 +221,7 @@ async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'feishu' | 'virtual
     showAddPlace.value = true;
     return;
   }
-  if (kind === 'feishu') { showFeishuLogin.value = true; return; }
+  if (kind === 'feishu') { reauthorizeFeishu.value = undefined; showFeishuLogin.value = true; return; }
   if (kind === 'telegram') {
     showTelegramLogin.value = true;
     return;
@@ -1079,6 +1083,7 @@ async function onPick() {
 }
 
 async function doLock() {
+  permissionDialog.value = null;
   closeDecryptedViews();
   // 断开远端由**后端**的 lock 负责，这里不再重复调用。
   // 早先版本在这里调 disconnectRemote()，实测发现绕过这段前端代码
@@ -1094,6 +1099,7 @@ async function onSessionLocked() {
 
 /** 关掉所有显示解密内容的浮层。锁定的两条路径（主动 / 后端事件）都要走这里。 */
 function closeDecryptedViews() {
+  permissionDialog.value = null;
   previewEntry.value = null;
   remotePreview.value = null;
   // 明文预览也要关：后端 lock 会清空 token 表，
@@ -1402,6 +1408,8 @@ onMounted(async () => {
     }
   }).then((un) => { unlistenDrop = un; });
 
+  api.onFeishuPermission(payload => { if (payload.issue) permissionDialog.value = payload; })
+    .then(un => { unlistenFeishuPermission = un; }).catch(() => {});
   // 后端锁定（任何入口）都要清掉界面上的解密内容
   api.onSessionLocked(() => { void onSessionLocked(); })
     .then((un) => { unlistenLocked = un; })
@@ -1436,6 +1444,7 @@ async function applySettings() {
 }
 /** session://locked 的取消订阅函数。 */
 let unlistenLocked: (() => void) | null = null;
+let unlistenFeishuPermission: (() => void) | null = null;
 
 /* ---------------- 拖放加密（桌面） ----------------
  *
@@ -1461,6 +1470,7 @@ async function onDropPaths(paths: string[]) {
 }
 
 onBeforeUnmount(() => {
+  unlistenFeishuPermission?.();
   unlistenLocked?.();
   unlistenDrop?.();
   document.removeEventListener('keydown', onKey);
@@ -1713,7 +1723,8 @@ onBeforeUnmount(() => {
     @added="onPlaceAdded"
   />
 
-  <FeishuLoginDialog v-if="showFeishuLogin" @cancel="showFeishuLogin = false" @done="onFeishuDone" />
+  <FeishuLoginDialog v-if="showFeishuLogin" :place-id="reauthorizeFeishu" @cancel="showFeishuLogin = false" @done="onFeishuDone" />
+  <FeishuPermissionDialog v-if="permissionDialog" v-bind="permissionDialog" @close="permissionDialog = null" @reauthorize="onFeishuReauthorize" />
 
   <TelegramLoginDialog
     v-if="showTelegramLogin"

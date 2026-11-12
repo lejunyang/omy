@@ -321,6 +321,7 @@ pub(super) fn run_pin(
             xfer.finish(app, h.id(), TaskState::Done);
         }
         Err(e) => {
+            crate::feishu_cmds::emit_permission(app, e, &req.place_id);
             crate::applog::error(
                 "pin",
                 &format!(

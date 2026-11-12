@@ -94,6 +94,12 @@ impl Session {
         Ok(record.tokens.clone())
     }
 
+    /// 重新授权复用机器保护的应用凭据；只返回 Rust 层，绝不经 IPC 返回秘密。
+    pub async fn app_credentials(&self) -> Result<AppCredentials> {
+        let _serial = self.serial.lock().await;
+        let _guard = self.acquire().await?;
+        Ok(self.read()?.app)
+    }
     pub fn identity(&self) -> &Identity { &self.identity }
     pub fn account(&self) -> Result<Account> { Ok(self.read()?.account) }
 
