@@ -5,7 +5,7 @@ import { permissionIssueFrom } from '../feishu-permissions';
 import FeishuPermissionHelp from './FeishuPermissionHelp.vue';
 import * as api from '../api';
 import * as i18n from '../i18n';
-import type { FeishuLoginStarted, FeishuPermissionIssue } from '../types';
+import type { FeishuLoginStarted, FeishuPermissionIssue, FeishuOAuthDiagnostic } from '../types';
 const props = defineProps<{ placeId?: string }>();
 const emit = defineEmits<{ (e: 'done', id: string): void; (e: 'cancel'): void }>();
 const appId = ref('');
@@ -16,6 +16,7 @@ const writable = ref(false);
 const busy = ref(false);
 const error = ref('');
 const permissionIssue = ref<FeishuPermissionIssue | null>(null);
+const oauthDiagnostic = ref<FeishuOAuthDiagnostic | null>(null);
 const started = ref<FeishuLoginStarted | null>(null);
 let disposed = false;
 let sequence = 0;
@@ -26,6 +27,7 @@ async function start() {
   busy.value = true;
   error.value = '';
   permissionIssue.value = null;
+  oauthDiagnostic.value = null;
   const request = { placeId: props.placeId, appId: appId.value.trim(), appSecret: appSecret.value, name: name.value.trim(), rootFolder: rootFolder.value.trim(), writable: writable.value };
   appSecret.value = '';
   try {
@@ -37,7 +39,12 @@ async function start() {
     const id = await api.feishuLoginFinish(result.handle);
     if (!disposed && seq === sequence) { started.value = null; emit('done', id); }
   } catch (e) {
-    if (!disposed && seq === sequence) { started.value = null; permissionIssue.value = permissionIssueFrom(e); error.value = permissionIssue.value ? '' : i18n.te(api.errCode(e), 'feishu_failed'); }
+    if (!disposed && seq === sequence) {
+      started.value = null;
+      permissionIssue.value = permissionIssueFrom(e);
+      oauthDiagnostic.value = (e as { params?: { oauth_diagnostic?: FeishuOAuthDiagnostic } })?.params?.oauth_diagnostic || null;
+      error.value = permissionIssue.value ? '' : i18n.te(api.errCode(e), 'feishu_failed');
+    }
   } finally {
     request.appSecret = '';
     if (seq === sequence) busy.value = false;
@@ -92,6 +99,12 @@ onBeforeUnmount(() => {
       </div>
       <FeishuPermissionHelp v-if="permissionIssue" :issue="permissionIssue" />
       <p v-if="error" class="error" data-feishu="error">{{ error }}</p>
+      <section v-if="oauthDiagnostic" class="hint" data-feishu="oauth-diagnostic" role="status">
+        <p>{{ i18n.t('feishu.oauth_stage') }} {{ i18n.t(`feishu.stage_${oauthDiagnostic.stage}`) }}</p>
+        <p>{{ i18n.t(`feishu.reason_${oauthDiagnostic.reason}`) }}</p>
+        <p>{{ i18n.t('feishu.oauth_codes') }} <code>{{ oauthDiagnostic.reason }} / HTTP {{ oauthDiagnostic.http_status }} / {{ oauthDiagnostic.code }}</code></p>
+        <p>{{ i18n.t('feishu.oauth_boundary') }}</p>
+      </section>
       <div class="acts">
         <button type="button" class="btn" data-feishu="cancel" @click="cancel">{{ i18n.t('common.cancel') }}</button>
         <button v-if="!started" type="submit" class="btn pri" data-feishu="start" :disabled="!canStart">{{ busy ? i18n.t('feishu.starting') : i18n.t('feishu.authorize') }}</button>

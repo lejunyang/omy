@@ -429,6 +429,8 @@ The cache directory and limit use the same keys as the GUI (`remote.cache_dir` /
 
 ### Feishu Drive
 
+Authorization-stage failures are no longer collapsed into a generic permission denial. With `--json`, `FEISHU_OAUTH_FAILED` exits 1 and includes `oauth_diagnostic` (`stage`, fixed `reason`, `http_status`, and Feishu numeric `code`). For example, `token_poll / access_denied` means authorization was not approved, not a confirmed Drive-resource permission failure. Zero means no diagnostic code was received, not success. Free-text server errors are not echoed.
+
 `omy remote feishu check <location>` checks actual API scopes and reads one root-directory page without creating test files. Completed diagnosis exits 0; scripts inspect `checks` / `directory_access` / `issue`. Connection/login failures exit non-zero. JSON preserves structured results; human output includes a permission link and terminal QR code. No extra app-management scopes are required.
 
 `omy remote feishu reauthorize <location>` reuses protected app credentials for device authorization, keeping the original account, root and read-only/write configuration. A different account is rejected. Ordinary permission failures use `FEISHU_PERMISSION_REQUIRED` with `permission_issue` in JSON. Authorize and check again after scopes take effect. Resource denials are not disguised as missing app scopes, and checks do not verify upload resource permissions.

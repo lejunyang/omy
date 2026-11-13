@@ -61,6 +61,9 @@ pub enum Error {
     /// 飞书权限的可恢复诊断，不携带令牌或错误正文。
     #[error("{0}")]
     FeishuPermission(Box<feishu::permissions::PermissionIssue>),
+    /// 飞书 OAuth 阶段诊断，拒绝授权与云盘资源权限不是同一回事。
+    #[error("{0}")]
+    FeishuOAuth(Box<feishu::auth::OAuthFailure>),
     /// 目标不存在。
     #[error("找不到: {0}")]
     NotFound(String),

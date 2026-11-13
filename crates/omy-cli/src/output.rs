@@ -221,6 +221,12 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
         }
         return 1;
     }
+    // OAuth 终态要保留发生阶段与数值码，不把 access_denied 说成云盘资源权限不足。
+    if let Some(omy_remote::Error::FeishuOAuth(diagnostic)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
+        let value = feishu_oauth_json(diagnostic);
+        if out.is_json() { out.result("", &value); } else { eprintln!("错误: {diagnostic}"); }
+        return 1;
+    }
     // 虚拟收藏命令的结构化错误：与 omy_core::Error 平行的另一组稳定码，
     // 脚本按 error.code 匹配。
     if let Some(v) = err.chain().find_map(|e| e.downcast_ref::<crate::cmd::remote::virt::VErr>()) {
@@ -298,6 +304,10 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
         }
     }
     exit_i32
+}
+
+fn feishu_oauth_json(diagnostic: &omy_remote::feishu::auth::OAuthFailure) -> Value {
+    json!({"error":{"code":"FEISHU_OAUTH_FAILED","exit_code":1,"message":diagnostic.to_string(),"oauth_diagnostic":diagnostic}})
 }
 
 /// 常见错误的补充提示。
@@ -397,6 +407,18 @@ pub fn parse_size(s: &str) -> anyhow::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不这样会怎样：CLI 包装后只给 GENERAL_ERROR，脚本丢失授权阶段和数值码。
+    #[test]
+    fn feishu_oauth_json_keeps_safe_diagnostic_and_general_exit() {
+        let diagnostic = omy_remote::feishu::auth::OAuthFailure {stage:"token_poll",reason:"access_denied",code:24680,http_status:400};
+        let value = feishu_oauth_json(&diagnostic);
+        assert_eq!(value.pointer("/error/code").and_then(Value::as_str),Some("FEISHU_OAUTH_FAILED"),"脚本必须区分OAuth与权限失败");
+        assert_eq!(value.pointer("/error/oauth_diagnostic/code").and_then(Value::as_i64),Some(24680),"共享数值码不能丢");
+        assert!(value.pointer("/error/permission_issue").is_none(),"拒绝授权不能伪造缺scope");
+        let error = anyhow::Error::new(omy_remote::Error::FeishuOAuth(Box::new(diagnostic))).context("授权外壳");
+        assert_eq!(report_error(&Out::new(Format::Human,true,0,true), &error),1,"终态失败经context必须非零");
+    }
 
     #[test]
     fn bytes_formatting() {

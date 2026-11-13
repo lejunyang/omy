@@ -160,7 +160,13 @@ omy remote upload <place-ID> ./archive.omy /
 omy remote download <place-ID> fs:file:<file-token> ./archive.omy
 ```
 
-`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. Live Feishu authorization and Drive operations have not been tested.
+`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. The user's live authorization attempt failed; production authorization and Drive acceptance remain incomplete, and the page message's cause awaits safe diagnostic evidence.
+
+### Authorization failure diagnostics
+
+Failures preserve the stage (**request device authorization / wait for tokens / read account identity / save the local location**), a fixed reason, and HTTP/Feishu numeric codes. `access_denied` only establishes that this authorization was not approved; it does not prove missing app scopes or manual user denial. Identity failures are not folder-access failures. A zero diagnostic code means none was received, not success.
+
+If the browser says no permissions need enabling or authorization, use the actual token, granted scopes and failed stage as evidence. That page message proves neither success nor the cause. Do not repeatedly reopen an old authorization URL or add scopes/callbacks based on that message alone. The GUI shows safe diagnostics; the local `feishu-auth` log records fixed classifications without authorization URLs, App Secret, tokens, accounts or free-text responses. CLI failure exits 1; `FEISHU_OAUTH_FAILED` JSON includes `oauth_diagnostic`.
 
 ### Permission checks and recovery
 

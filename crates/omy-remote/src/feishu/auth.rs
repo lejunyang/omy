@@ -12,6 +12,46 @@ pub const READ_SCOPE: &str = "drive:drive:readonly offline_access";
 pub const WRITE_SCOPE: &str = "drive:drive offline_access";
 const MAX_JSON: usize = 256 * 1024;
 
+/// 仅包含固定阶段、白名单原因与数值码，服务端 error_description 不进入日志或 IPC。
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthFailure {
+    pub stage: &'static str,
+    pub reason: &'static str,
+    pub code: i64,
+    pub http_status: u16,
+}
+impl std::fmt::Display for OAuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f,"飞书授权流程失败（阶段 {}，原因 {}，HTTP {}，代码 {}）；这不是已确认的云盘资源权限不足",self.stage,self.reason,self.http_status,self.code)
+    }
+}
+
+impl OAuthFailure {
+    /// 固定错误分类，不复制协议错误的自由正文、路径、账号或凭据。
+    pub fn from_error(error: &Error, stage: &'static str) -> Self {
+        if let Error::FeishuOAuth(diagnostic) = error { return (**diagnostic).clone(); }
+        if let Error::FeishuPermission(issue) = error && let Some(diagnostic) = &issue.oauth_diagnostic { return diagnostic.clone(); }
+        let reason = match error {
+            Error::Network(_) => "network_error",
+            Error::Unauthorized => "authentication_failed",
+            Error::Forbidden | Error::FeishuPermission(_) => "request_denied",
+            Error::Io(_) | Error::Conflict => "storage_error",
+            Error::Unsupported("feishu_token_type") => "unsupported_token_type",
+            Error::Protocol(_) => "response_invalid",
+            _ => "other",
+        };
+        Self { stage, reason, code: 0, http_status: 0 }
+    }
+}
+
+/// 对授权阶段补安全上下文；已确认的权限恢复与结果不确定契约保持原样。
+pub fn at_stage(error: Error, stage: &'static str) -> Error {
+    match error {
+        Error::FeishuOAuth(_) | Error::FeishuPermission(_) | Error::Uncertain(_) | Error::Unsupported(_) => error,
+        _ => Error::FeishuOAuth(Box::new(OAuthFailure::from_error(&error, stage))),
+    }
+}
+
 /// 应用秘密只有 Rust 侧持有，不允许派生 Debug。
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct AppCredentials {
@@ -92,9 +132,10 @@ impl OAuthClient {
         let mut data: DeviceResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
         if !status.is_success() || data.code != 0 || data.error.is_some() {
             if matches!(data.error.as_deref(), Some("invalid_scope")) || data.code == 20027 {
-                return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[]).error());
+                return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[])
+                    .with_oauth(OAuthFailure {stage:"device_request",reason:"invalid_scope",code:data.code,http_status:status.as_u16()}).error());
             }
-            return Err(oauth_error(data.code, data.error.as_deref()));
+            return Err(oauth_error("device_request", status.as_u16(), data.code, data.error.as_deref()));
         }
         let uri = data.verification_uri_complete.take().filter(|s| !s.is_empty()).unwrap_or_else(|| std::mem::take(&mut data.verification_uri));
         let url = url::Url::parse(&uri).map_err(|_| protocol())?;
@@ -115,8 +156,8 @@ impl OAuthClient {
         let mut interval = device.prompt.interval;
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(Error::Protocol("飞书授权已取消".into())),
-                _ = tokio::time::sleep_until(device.deadline) => return Err(Error::Protocol("飞书授权已过期".into())),
+                _ = cancel.cancelled() => return Err(oauth_error("token_poll", 0, 0, Some("cancelled"))),
+                _ = tokio::time::sleep_until(device.deadline) => return Err(oauth_error("token_poll", 0, 0, Some("expired_token"))),
                 _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
             }
             let form = [
@@ -124,18 +165,19 @@ impl OAuthClient {
                 ("device_code", device.device_code.as_str()),
                 ("client_id", app.app_id.as_str()), ("client_secret", app.app_secret.as_str()),
             ];
-            let request = self.token(&form);
+            let request = self.token(&form, "token_poll");
             let data = tokio::select! {
-                _ = cancel.cancelled() => return Err(Error::Protocol("飞书授权已取消".into())),
-                _ = tokio::time::sleep_until(device.deadline) => return Err(Error::Protocol("飞书授权已过期".into())),
+                _ = cancel.cancelled() => return Err(oauth_error("token_poll", 0, 0, Some("cancelled"))),
+                _ = tokio::time::sleep_until(device.deadline) => return Err(oauth_error("token_poll", 0, 0, Some("expired_token"))),
                 result = request => result?,
             };
             match data.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => { interval = interval.saturating_add(5); }
-                Some("invalid_scope") => return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[]).error()),
-                Some(error) => return Err(oauth_error(data.code, Some(error))),
-                None => return data.into_tokens(),
+                Some("invalid_scope") => return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[])
+                    .with_oauth(OAuthFailure {stage:"token_poll",reason:"invalid_scope",code:data.code,http_status:data.http_status}).error()),
+                Some(error) => return Err(oauth_error("token_poll", data.http_status, data.code, Some(error))),
+                None => return data.into_tokens("token_poll"),
             }
         }
     }
@@ -145,22 +187,34 @@ impl OAuthClient {
         if !tokens.refresh_expires_at.is_some_and(|n| n > now()) { return Err(Error::Unauthorized); }
         let refresh = tokens.refresh_token.as_deref().filter(|s| !s.is_empty()).ok_or(Error::Unauthorized)?;
         self.token(&[("grant_type", "refresh_token"), ("refresh_token", refresh),
-            ("client_id", &app.app_id), ("client_secret", &app.app_secret)]).await?.into_tokens()
+            ("client_id", &app.app_id), ("client_secret", &app.app_secret)], "refresh").await?.into_tokens("refresh")
     }
 
-    async fn token(&self, form: &[(&str, &str)]) -> Result<TokenResponse> {
+    async fn token(&self, form: &[(&str, &str)], stage: &'static str) -> Result<TokenResponse> {
         let resp = self.http.post(format!("{}/oauth/v3/token", self.accounts)).form(form).send().await.map_err(network)?;
         let (status, bytes) = response_bytes(resp, MAX_JSON).await?;
-        let data: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
-        if !status.is_success() && data.error.is_none() { return Err(oauth_error(data.code, None)); }
+        let mut data: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
+        data.http_status = status.as_u16();
+        if !status.is_success() && data.error.is_none() { return Err(oauth_error(stage, status.as_u16(), data.code, None)); }
         Ok(data)
     }
 
     pub async fn account(&self, tokens: &Tokens, app_id: &str) -> Result<Account> {
         let resp = self.http.get(format!("{}/open-apis/authen/v1/user_info", self.api))
-            .bearer_auth(&tokens.access_token).send().await.map_err(network)?;
-        let data = api_data(resp, app_id).await?;
-        let account_id = data.get("open_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).ok_or_else(protocol)?.to_owned();
+            .bearer_auth(&tokens.access_token).send().await.map_err(|e| at_stage(network(e), "account"))?;
+        let (status, bytes) = response_bytes(resp, MAX_JSON).await.map_err(|e| at_stage(e, "account"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| at_stage(protocol(), "account"))?;
+        if let Some(issue) = super::permissions::from_api(&value, app_id) {
+            return Err(issue.with_oauth(OAuthFailure {stage:"account",reason:"request_denied",code:value.get("code").and_then(|v|v.as_i64()).unwrap_or(0),http_status:status.as_u16()}).error());
+        }
+        let code = value.get("code").and_then(|v| v.as_i64());
+        if !status.is_success() || code != Some(0) {
+            // 身份接口还没有读云盘；其 403 不能被 api_data 的资源拒绝分支误分类。
+            let reason = match status.as_u16() { 401 => "authentication_failed", 403 => "request_denied", _ => "other" };
+            return Err(Error::FeishuOAuth(Box::new(OAuthFailure { stage: "account", reason, code: code.unwrap_or(0), http_status: status.as_u16() })));
+        }
+        let data = value.get("data").ok_or_else(|| at_stage(protocol(), "account"))?;
+        let account_id = data.get("open_id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).ok_or_else(|| at_stage(protocol(), "account"))?.to_owned();
         let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("飞书").to_owned();
         Ok(Account { account_id, name })
     }
@@ -179,6 +233,7 @@ struct DeviceResponse {
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct TokenResponse {
+    #[serde(skip)] http_status: u16,
     #[serde(default)] code: i64,
     error: Option<String>,
     #[serde(default)] access_token: String,
@@ -188,8 +243,8 @@ struct TokenResponse {
     #[serde(default)] scope: String,
 }
 impl TokenResponse {
-    fn into_tokens(mut self) -> Result<Tokens> {
-        if self.code != 0 || self.error.is_some() { return Err(oauth_error(self.code, self.error.as_deref())); }
+    fn into_tokens(mut self, stage: &'static str) -> Result<Tokens> {
+        if self.code != 0 || self.error.is_some() { return Err(oauth_error(stage, self.http_status, self.code, self.error.as_deref())); }
         if !self.token_type.eq_ignore_ascii_case("bearer") { return Err(Error::Unsupported("feishu_token_type")); }
         if self.access_token.is_empty() || self.access_token.len() > 65536 { return Err(protocol()); }
         let ttl = self.expires_in.filter(|n| *n > 0).ok_or_else(protocol)?;
@@ -210,12 +265,20 @@ pub(crate) fn network(e: reqwest::Error) -> Error {
     Error::Network(if e.is_timeout() { "飞书请求超时" } else { "飞书连接失败" }.into())
 }
 pub(crate) fn protocol() -> Error { Error::Protocol("飞书响应结构无效".into()) }
-fn oauth_error(code: i64, error: Option<&str>) -> Error {
-    match error {
-        Some("access_denied") => Error::Forbidden,
-        Some("expired_token" | "invalid_grant" | "invalid_client") => Error::Unauthorized,
-        _ => Error::Protocol(format!("飞书 OAuth 失败（代码 {code}），请检查应用权限并重新授权")),
-    }
+fn oauth_error(stage: &'static str, http_status: u16, code: i64, error: Option<&str>) -> Error {
+    // access_denied 只能证明这次授权没有获准，不能断言用户点了拒绝，更不能说云盘没权限。
+    let reason = match error {
+        Some("access_denied") => "access_denied",
+        Some("expired_token") => "expired_token",
+        Some("cancelled") => "cancelled",
+        Some("invalid_grant") => "invalid_grant",
+        Some("invalid_client") => "invalid_client",
+        Some("invalid_scope") => "invalid_scope",
+        Some("server_error") => "server_error",
+        Some("unsupported_grant_type") => "unsupported_grant_type",
+        _ => match code { 20002 => "invalid_client", 20009 | 20010 | 20048 | 20069 => "app_unavailable", 20027 | 20068 => "invalid_scope", 20036 => "unsupported_grant_type", 20050 | 20072 => "server_error", _ => "other" },
+    };
+    Error::FeishuOAuth(Box::new(OAuthFailure { stage, reason, code, http_status }))
 }
 
 pub(crate) async fn response_bytes(mut resp: Response, limit: usize) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {

@@ -1,6 +1,6 @@
 # 21 · 飞书普通云盘接入
 
-> 状态：共享设备授权、机器保护登录态、普通文件／目录驱动与 GUI／CLI 接线已实现，本地回归通过。原生飞书类型选择、自己的应用表单、默认只读和取消返回已在核验构建时间后检查；尚未使用真实飞书账号授权或读写云盘，不借用宿主工具登录态。
+> 状态：共享设备授权、机器保护登录态、普通文件／目录驱动与 GUI／CLI 接线已实现，本地回归通过。用户真实设备授权验收失败（浏览器提示无需授权，omy 原来只报没有权限）；新版GUI与安全日志已捕获 `token_poll / access_denied / HTTP400 / 20096`，尚未完成账号身份读取或访问云盘。网页提示根因仍未确认；本次修复安全诊断，不把验收失败写成生产成功。普通类型选择、自己的应用表单、默认只读和取消返回曾在核验构建时间后检查，不借用宿主工具登录态。
 
 ## 1. 确认的范围
 
@@ -55,7 +55,19 @@ CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完�
 
 本次新增权限诊断回归：23项飞书授权/驱动/权限测试，完整workspace test及all-target Clippy通过；新增IPC恢复字段、四模块终端QR和缺权限不可重试断言通过。前端47文件258项测试及typecheck通过，1191 UI/187错误中英键一致，文档站构建通过。一次与原生构建并行的前端回归中，既有ctx-trash动态import超出5秒；不修改断言/超时阈值，单独复跑与完整复跑均通过，保留该时间敏感记录。真实生产验证仍未完成：尚未使用真实自建飞书应用测授权、管理员审核/权限页、手机扫码或云盘读写。组件mock/本地TCP测试不等于生产验证。
 
-## 5. 验证记录
+## 5. 真实授权失败后的修复
+
+用户实际验收发现“打开授权链接”启动文件管理器；复制到浏览器后页面显示“当前无需开通或授权任何权限”，omy 显示“没有权限”。用户确认页面路径为 `open.feishu.cn/page/scope-authorization`；不保存或重放含 flow_id 的那条授权链接。旧日志未留下本次 OAuth 响应，因此网页提示的真实根因未确认，不能归咎应用没开权限，也不能断言用户手动拒绝。
+
+已确认源码缺陷：Windows 曾直接启动 `explorer.exe <URL>`，spawn 成功不代表浏览器打开；OAuth `access_denied` 曾折叠为通用 Forbidden。Windows 改用仅该平台引入的 `webbrowser 1.2.7` hardened，通过系统浏览器关联直接传完整 HTTP(S) 参数；不开放通用启动 IPC，不改其它文件打开逻辑、系统默认浏览器或 SDK 设置。其它平台行为保持不变，Android 仍提示复制。
+
+共享 `OAuthFailure` 仅存固定 stage/reason、HTTP 状态与飞书数值码。GUI 在授权框显示并在 `feishu-auth` 日志记录安全分类；CLI JSON 返回 `FEISHU_OAUTH_FAILED`、`oauth_diagnostic`、退出1。网络/结构/存储错误只给安全分类，不回显响应自由正文、AppSecret、令牌、账号或授权 URL。申请设备、轮询令牌、读取身份、保存本机位置分阶段；身份接口拒绝不再被云盘 API 的普通403分支误标为文件夹权限。未知原因裁剪为 other，0表示无数值码，不代表成功。取消/过期/拒绝仍终止，不自动重试或扩权。
+
+额外补上官方 `99991679` / `action_privilege_required`：它是用户令牌授权不足，不是应用没开 scope；只接受白名单结构化缺项，保留重新授权入口。原 `99991672` 与普通资源拒绝分流不变。设备授权继续依官方 CLI 的首步 scope 表单、后台轮询，不擅自加网页授权码协议的 prompt、redirect_uri 或回调。
+
+本次诊断验证：26项飞书协议/驱动/权限回归、完整workspace test及all-target Clippy通过；前端47文件260项、typecheck、中英1215UI/188错误键与站点构建通过。默认高并发前端测试既有ctx-trash再次5秒超时，独立938ms与限制2worker完整复跑通过，未改断言或超时。Rust首轮既有8GiB WebDAV尾部测试因C盘临时空间不足失败，换E项目盘独立TEMP后完整复跑通过；只设置子进程TEMP/TMP，没有清理用户文件。新版二进制晚于源码已核验；用户在虚拟桌面亲自授权，真实GUI/日志取得 `token_poll / access_denied / 400 / 20096`。链接点击仍被用户反馈无反应，不能称启动已验证；只读系统关联发现默认Edge及既有主桌面实例，主桌面切换授权超时，实际落点未确认。用户应用可能没申请任何权限，现授权后检查不能覆盖首接入；授权前检查另行补齐，不再盲目重试。
+
+## 6. 验证记录
 
 本地真实 TCP 假服务的授权六项测试已通过，覆盖设备表单、公开提示无秘密、pending／slow_down／取消／拒绝／过期、拒绝 DPoP、无刷新令牌、跨 Session 竞争只刷新一次、加密存档、身份串用拒绝、保护密钥丢失不修改旧存档、响应截断后 pending 防重放、错误正文不回显秘密。
 
@@ -67,7 +79,7 @@ CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完�
 
 原生飞书新增入口、自己的 App ID／App Secret 表单、默认只读、未填凭据不能开始、取消返回已在 Windows 虚拟桌面真实窗口检查。先发现旧构建时间早于导航源码，拒绝验证，重新构建并核对进程路径、启动时间及二进制晚于全部源码后才进行烟测。未输入真实 App Secret、未创建远端测试数据。公私钥 GUI 生成／加解密端到端、真实飞书设备授权和云盘读写仍待验证；本地 TCP 假服务不是生产飞书账号。
 
-## 6. 公共协议依据
+## 7. 公共协议依据
 
 - 设备授权实际实现：https://raw.githubusercontent.com/larksuite/cli/main/internal/auth/device_flow.go
 - OAuth v3：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3.md

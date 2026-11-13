@@ -17,6 +17,9 @@ pub struct PermissionIssue {
     pub required_any: Vec<String>,
     pub permission_url: Option<String>,
     pub qr: Option<QrMatrix>,
+    /// 仅 OAuth 授权过程中携带安全阶段/数值码，普通云盘恢复保持旧载荷。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_diagnostic: Option<super::auth::OAuthFailure>,
 }
 impl std::fmt::Display for PermissionIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -81,8 +84,10 @@ impl PermissionIssue {
         let required_any = clean_scopes(scopes.iter().copied());
         let permission_url = if kind == PermissionKind::Resource { None } else { permission_url(app_id, &required_any).ok() };
         let qr = permission_url.as_deref().and_then(|url| encode_matrix(url).ok());
-        Self { kind, app_id: app_id.to_owned(), required_any, permission_url, qr }
+        Self { kind, app_id: app_id.to_owned(), required_any, permission_url, qr, oauth_diagnostic: None }
     }
+    /// OAuth 缺 scope 仍保留权限恢复，同时不能丢掉原始失败阶段和数值码。
+    pub fn with_oauth(mut self, diagnostic: super::auth::OAuthFailure) -> Self { self.oauth_diagnostic = Some(diagnostic); self }
     pub fn error(self) -> Error { Error::FeishuPermission(Box::new(self)) }
 }
 pub fn has_any(tokens: &Tokens, scopes: &[&str]) -> bool { scopes.iter().any(|s| tokens.has_scope(s)) }
@@ -104,12 +109,16 @@ pub fn report(tokens: &Tokens, app_id: &str, root: &str, writable: bool) -> Perm
 /// 只接纳官方结构化缺 scope 信号及本产品的权限白名单，不解析 msg 中的自由文本。
 pub(crate) fn from_api(value: &serde_json::Value, app_id: &str) -> Option<PermissionIssue> {
     let code = value.get("code").and_then(|v| v.as_i64());
-    if !matches!(code, Some(99991672 | 1061073)) { return None; }
+    let (kind, violation_type) = match code {
+        Some(99991672 | 1061073) => (PermissionKind::ApplicationScope, "action_scope_required"),
+        Some(99991679) => (PermissionKind::AuthorizationScope, "action_privilege_required"),
+        _ => return None,
+    };
     let scopes = value.pointer("/error/permission_violations").and_then(|v| v.as_array())
-        .into_iter().flatten().take(64).filter(|v| v.get("type").and_then(|v| v.as_str()) == Some("action_scope_required"))
+        .into_iter().flatten().take(64).filter(|v| v.get("type").and_then(|v| v.as_str()) == Some(violation_type))
         .filter_map(|v| v.get("subject").and_then(|v| v.as_str())).filter(|s| allowed(s)).collect::<Vec<_>>();
     // 无明确缺项也能给当前应用的权限管理页，但不能凭名字猜一个权限。
-    Some(PermissionIssue::new(PermissionKind::ApplicationScope, app_id, &scopes))
+    Some(PermissionIssue::new(kind, app_id, &scopes))
 }
 
 #[cfg(test)]
@@ -127,6 +136,19 @@ mod tests {
         assert!(r.checks.iter().filter(|c| c.operation == "list" || c.operation == "download").all(|c| c.granted), "公开替代 scope 是或关系");
         assert!(!r.checks.iter().find(|c| c.operation == "upload").expect("上传项").granted && !r.refresh_granted, "下载权限不能自动扩大成上传");
     }
+    /// 不这样会怎样：99991679 被误认为资源或应用缺 scope，错指引到开通权限。
+    #[test]
+    fn user_privilege_shortage_is_not_application_scope_shortage() {
+        let value = serde_json::json!({"code":99991679,"msg":"SECRET-CANARY", "error":{"permission_violations":[
+            {"type":"action_privilege_required","subject":"drive:drive:readonly"},
+            {"type":"action_scope_required","subject":"drive:drive"},
+            {"type":"action_privilege_required","subject":"SECRET-CANARY"}]}});
+        let issue = from_api(&value,"cli_test").expect("用户授权不足");
+        assert_eq!(issue.kind, PermissionKind::AuthorizationScope, "用户授权不足不等于应用未开通");
+        assert_eq!(issue.required_any,vec!["drive:drive:readonly"], "只接纳正确类型的白名单缺项");
+        assert!(!serde_json::to_string(&issue).expect("诊断").contains("CANARY"), "自由正文和未知 subject 不能回显");
+    }
+
     /// 不这样会怎样：恶意 helps/自由正文被拿来打开浏览器、泄漏凭据或篡改应用标识。
     #[test]
     fn recovery_link_uses_only_current_app_and_known_structured_scopes() {

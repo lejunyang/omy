@@ -21,6 +21,13 @@ export interface FeishuLoginRequest {
   writable: boolean;
   placeId?: string;
 }
+export interface FeishuOAuthDiagnostic {
+  stage: 'device_request' | 'token_poll' | 'account' | 'save' | 'refresh';
+  reason: 'access_denied' | 'expired_token' | 'cancelled' | 'invalid_grant' | 'invalid_client' | 'invalid_scope' | 'app_unavailable' | 'server_error' | 'unsupported_grant_type' | 'network_error' | 'response_invalid' | 'authentication_failed' | 'request_denied' | 'storage_error' | 'unsupported_token_type' | 'other';
+  /** 0 表示没有收到 HTTP 响应或没有服务端数值码，不代表授权成功。 */
+  code: number;
+  http_status: number;
+}
 export interface QrMatrix { size: number; modules: boolean[] }
 export interface FeishuPermissionIssue {
   kind: 'application_scope' | 'authorization_scope' | 'resource';
@@ -28,6 +35,7 @@ export interface FeishuPermissionIssue {
   required_any: string[];
   permission_url: string | null;
   qr: QrMatrix | null;
+  oauth_diagnostic?: FeishuOAuthDiagnostic;
 }
 export interface FeishuPermissionReport {
   app_id: string;

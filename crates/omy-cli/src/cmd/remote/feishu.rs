@@ -82,18 +82,18 @@ fn reauthorize(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
 }
 async fn authorize(ctx: &Ctx<'_>, config: &std::path::Path, app: AppCredentials, name: &str, root: &str, writable: bool, expected_account: Option<&str>) -> Result<()> {
     let oauth=OAuthClient::new()?;
-    let device=oauth.begin(&app,writable).await?;
+    let device=oauth.begin(&app,writable).await.map_err(|e| omy_remote::feishu::auth::at_stage(e, "device_request"))?;
     eprintln!("请在浏览器完成飞书授权（{}秒有效）\n{}\n验证码 {}\n正在等待授权，Ctrl+C 可取消。",device.prompt.expires_in,device.prompt.verification_uri,device.prompt.user_code);
     let cancel=CancellationToken::new();
     let signal=cancel.clone();
     let job=tokio::spawn(async move { if tokio::signal::ctrl_c().await.is_ok() { signal.cancel(); } });
     let result=oauth.poll(&app,&device,&cancel).await;
     job.abort();
-    let tokens=result?;
+    let tokens=result.map_err(|e| omy_remote::feishu::auth::at_stage(e, "token_poll"))?;
     omy_remote::feishu::permissions::require_login(&tokens, &app.app_id, writable)?;
     let account=oauth.account(&tokens, &app.app_id).await?;
     if expected_account.is_some_and(|id| id != account.account_id) { anyhow::bail!("重新授权的账号与原位置不同，原位置未改动；请使用原账号或另行添加位置"); }
-    let saved=register::save(config,app,account,tokens,name,root,writable).await?;
+    let saved=register::save(config,app,account,tokens,name,root,writable).await.map_err(|e| omy_remote::feishu::auth::at_stage(e, "save"))?;
     ctx.out.result(&format!("已授权飞书位置 {}（{}）",saved.name,if writable {"可写，文件夹权限由服务端检查"}else{"只读"}),
         &serde_json::json!({"id":saved.id,"name":saved.name,"kind":saved.kind,"writable":saved.writable,"session_saved":true}));
     Ok(())

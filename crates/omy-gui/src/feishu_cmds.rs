@@ -64,9 +64,11 @@ pub(crate) fn emit_permission(app: &tauri::AppHandle, error: &CmdError, place_id
     }
 }
 pub(crate) fn permission_error(e: &omy_remote::Error) -> Option<CmdError> {
-    if let omy_remote::Error::FeishuPermission(issue) = e {
-        Some(CmdError::with("feishu_permission_required", serde_json::json!({"permission_issue":issue})))
-    } else { None }
+    match e {
+        omy_remote::Error::FeishuPermission(issue) => Some(CmdError::with("feishu_permission_required", serde_json::json!({"permission_issue":issue}))),
+        omy_remote::Error::FeishuOAuth(diagnostic) => Some(CmdError::with("feishu_oauth_failed", serde_json::json!({"oauth_diagnostic":diagnostic}))),
+        _ => None,
+    }
 }
 fn error(e: &omy_remote::Error) -> CmdError {
     if let Some(e) = permission_error(e) { return e; }
@@ -79,6 +81,18 @@ fn error(e: &omy_remote::Error) -> CmdError {
         _ => "feishu_failed",
     };
     CmdError::with(code,serde_json::json!({"detail":e.to_string()}))
+}
+
+fn login_error(e: &omy_remote::Error, stage: &'static str) -> CmdError {
+    let diagnostic = omy_remote::feishu::auth::OAuthFailure::from_error(e, stage);
+    // 只写固定分类与数值码，不记录 App ID、账号、授权 URL、scope 原文或任何响应正文。
+    crate::applog::warn("feishu-auth", &diagnostic.to_string());
+    let mut result = match e {
+        omy_remote::Error::FeishuPermission(_) | omy_remote::Error::Uncertain(_) | omy_remote::Error::Unsupported(_) => error(e),
+        _ => CmdError::with("feishu_oauth_failed", serde_json::json!({})),
+    };
+    if let Ok(value) = serde_json::to_value(diagnostic) && let Some(params) = result.params.as_object_mut() { params.insert("oauth_diagnostic".into(), value); }
+    result
 }
 
 /// 用户应用设备授权，不监听回调端口。
@@ -102,7 +116,7 @@ pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, reg: tauri:
         (app, root, None)
     };
     let oauth=OAuthClient::new().map_err(|e| error(&e))?;
-    let device=oauth.begin(&app,request.writable).await.map_err(|e| error(&e))?;
+    let device=oauth.begin(&app,request.writable).await.map_err(|e| login_error(&omy_remote::feishu::auth::at_stage(e, "device_request"), "device_request"))?;
     let handle=omy_remote::virtuals::random_id();
     let prompt=device.prompt.clone();
     let mut pending=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?;
@@ -119,16 +133,16 @@ pub async fn feishu_login_finish(login: tauri::State<'_,SharedLogin>, reg: tauri
     if pending.finishing.swap(true,Ordering::SeqCst) { return Err(CmdError::code("feishu_failed")); }
     let result=async {
         let oauth=OAuthClient::new().map_err(|e| error(&e))?;
-        let tokens=oauth.poll(&pending.app,&pending.device,&pending.cancel).await.map_err(|e| error(&e))?;
-        omy_remote::feishu::permissions::require_login(&tokens, &pending.app.app_id, pending.writable).map_err(|e| error(&e))?;
-        let account=oauth.account(&tokens, &pending.app.app_id).await.map_err(|e| error(&e))?;
+        let tokens=oauth.poll(&pending.app,&pending.device,&pending.cancel).await.map_err(|e| login_error(&omy_remote::feishu::auth::at_stage(e, "token_poll"), "token_poll"))?;
+        omy_remote::feishu::permissions::require_login(&tokens, &pending.app.app_id, pending.writable).map_err(|e| login_error(&e, "token_poll"))?;
+        let account=oauth.account(&tokens, &pending.app.app_id).await.map_err(|e| login_error(&e, "account"))?;
         if pending.expected_account.as_ref().is_some_and(|id| id != &account.account_id) { return Err(CmdError::code("feishu_account_mismatch")); }
         let _commit = login.commit_gate.lock().await;
         if pending.cancel.is_cancelled() { return Err(CmdError::code("feishu_failed")); }
-        let config=register::config_path(None).map_err(|e| error(&e))?;
-        let saved=register::save(&config,pending.app.clone(),account,tokens,&pending.label,&pending.root,pending.writable).await.map_err(|e| error(&e))?;
-        let store=register::store(&saved,&config).map_err(|e| error(&e))?;
-        reg.add_feishu_with_id(&saved,store).map_err(|e| error(&e))?;
+        let config=register::config_path(None).map_err(|e| login_error(&e, "save"))?;
+        let saved=register::save(&config,pending.app.clone(),account,tokens,&pending.label,&pending.root,pending.writable).await.map_err(|e| login_error(&e, "save"))?;
+        let store=register::store(&saved,&config).map_err(|e| login_error(&e, "save"))?;
+        reg.add_feishu_with_id(&saved,store).map_err(|e| login_error(&e, "save"))?;
         Ok(saved.id)
     }.await;
     if let Ok(mut entries)=login.pending.lock() { entries.remove(&handle); }
@@ -179,6 +193,17 @@ fn open_authorization(_url: &str) -> std::io::Result<()> { Err(std::io::Error::o
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 不这样会怎样：共享 OAuth 数值码经 IPC 又退化成「没有权限」。
+    #[test]
+    fn oauth_diagnostic_survives_ipc_without_permission_recovery() {
+        let source = omy_remote::Error::FeishuOAuth(Box::new(omy_remote::feishu::auth::OAuthFailure {stage:"token_poll",reason:"access_denied",code:24680,http_status:400}));
+        let mapped = login_error(&source, "token_poll");
+        assert_eq!(mapped.code,"feishu_oauth_failed","授权失败不应映射资源Forbidden");
+        assert_eq!(mapped.params.pointer("/oauth_diagnostic/code").and_then(|v|v.as_i64()),Some(24680),"数值码必须到界面");
+        assert_eq!(mapped.params.pointer("/oauth_diagnostic/stage").and_then(|v|v.as_str()),Some("token_poll"),"不能丢阶段");
+        assert!(mapped.params.get("permission_issue").is_none(),"access_denied不能伪造申请scope的恢复链接");
+    }
+
     /// 不这样会怎样：IPC吞掉共享恢复字段或把密码/令牌误串到错误参数。
     #[test]
     fn permission_recovery_is_preserved_in_ipc() {

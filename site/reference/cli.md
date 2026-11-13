@@ -414,6 +414,8 @@ omy remote <COMMAND>
 
 ### 飞书云盘
 
+授权阶段失败不会再折叠为“没有权限”。`--json` 返回 `FEISHU_OAUTH_FAILED`、退出码 1 和 `oauth_diagnostic`（`stage`、固定 `reason`、`http_status`、飞书数值 `code`）。例如 `token_poll / access_denied` 表示授权未批准，不是已确认的云盘资源权限不足；诊断码 0 表示未返回，不代表成功。服务端自由错误正文不回显。
+
 `omy remote feishu check <位置>` 检查实际 API 授权并读取一页根目录（不创建测试文件）。完成诊断返回 0，脚本检查 `checks` / `directory_access` / `issue`，连接或登录失败返回非零。`--json` 保留结构；人类输出提供开通链接及终端二维码，不额外要求应用管理权限。
 
 `omy remote feishu reauthorize <位置>` 使用本机保护的应用凭据重新设备授权，保留原账号、根目录与只读/可写配置；不同账号拒绝保存。普通操作遇缺权限，JSON 错误为 `FEISHU_PERMISSION_REQUIRED`，包含 `permission_issue`；开通生效后应重新授权再检查。资源拒绝不冒充应用缺 scope，检查不会确认上传资源权限。

@@ -53,10 +53,12 @@ fn device() -> String {
 /// 不这样会怎样：设备首步缺权限只报笼统授权失败，HTTP错误自由正文泄露秘密。
 #[tokio::test]
 async fn invalid_scope_has_application_recovery_and_read_request_is_minimal() {
-    let body = serde_json::json!({"error":"invalid_scope","error_description":"APP-SECRET-CANARY"}).to_string();
+    let body = serde_json::json!({"error":"invalid_scope","error_description":"APP-SECRET-CANARY","code":20027}).to_string();
     let server = Server::raw(vec![format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())]).await;
     let Error::FeishuPermission(issue) = OAuthClient::testing(&server.base).begin(&app(),false).await.err().expect("缺scope") else { panic!("需要恢复信息"); };
     assert_eq!(issue.kind, super::permissions::PermissionKind::ApplicationScope, "明确invalid_scope需要开通入口");
+    let diagnostic = issue.oauth_diagnostic.as_ref().expect("授权阶段");
+    assert_eq!((diagnostic.stage,diagnostic.code,diagnostic.http_status),("device_request",20027,400),"有恢复入口仍必须保留真实授权响应码");
     assert!(!issue.to_string().contains("CANARY"), "不得回显自由正文");
     let request = &server.requests.lock().expect("请求")[0].1;
     assert!(!request.contains("metadata") && request.contains("drive%3Adrive%3Areadonly"), "当前接口不需元数据权限不能额外申请");
@@ -111,6 +113,41 @@ async fn denial_expiry_and_dpop_are_terminal() {
     let oauth = OAuthClient::testing(&server.base);
     let device = oauth.begin(&app(), true).await.expect("授权");
     assert!(matches!(oauth.poll(&app(), &device, &CancellationToken::new()).await, Err(Error::Unsupported("feishu_token_type"))), "没有证明密钥不能接受 DPoP");
+}
+
+/// 不这样会怎样：拒绝被折叠成「没有权限」，未知正文泄密，HTTP 失败状态或数值码丢失。
+#[tokio::test]
+async fn oauth_failure_keeps_stage_code_and_redacts_unknown_reason() {
+    for (reason, expected) in [("access_denied", "access_denied"), ("APP-SECRET-CANARY", "other")] {
+        let body = serde_json::json!({"error":reason,"error_description":"REFRESH-CANARY","code":24680}).to_string();
+        let raw = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        let server = Server::raw(vec![format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", self::device().len(), self::device()), raw]).await;
+        let oauth = OAuthClient::testing(&server.base);
+        let device = oauth.begin(&app(),false).await.expect("授权");
+        let error = oauth.poll(&app(), &device, &CancellationToken::new()).await.err().expect("拒绝");
+        let Error::FeishuOAuth(diagnostic) = &error else { panic!("必须是授权失败，不是资源权限：{error}"); };
+        assert_eq!((diagnostic.stage, diagnostic.reason, diagnostic.code, diagnostic.http_status), ("token_poll", expected, 24680, 400), "失败阶段与数值码必须保留，未知原因必须裁剪");
+        assert!(!serde_json::to_string(diagnostic).expect("公开诊断").contains("CANARY") && !error.to_string().contains("CANARY"), "任何自由正文不能进入诊断");
+        assert!(!error.is_retryable(), "授权终态不能通用重试");
+        assert_eq!(server.requests.lock().expect("捕获").len(), 2, "拒绝后不能轮询或读取账号/云盘");
+    }
+    let server = Server::responses(vec![serde_json::json!({"code":20010,"error":"access_denied"}).to_string()]).await;
+    let Error::FeishuOAuth(diagnostic) = OAuthClient::testing(&server.base).begin(&app(),false).await.err().expect("设备首步失败") else { panic!("首步诊断"); };
+    assert_eq!((diagnostic.stage, diagnostic.code), ("device_request", 20010), "首步失败不能标成获取令牌失败");
+}
+
+/// 不这样会怎样：user_info 的 403 被误归成文件夹权限、用户被诱导加通讯录 scope。
+#[tokio::test]
+async fn identity_denial_is_not_drive_resource_denial() {
+    let body = serde_json::json!({"code":20010,"msg":"APP-SECRET-CANARY"}).to_string();
+    let server = Server::raw(vec![format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())]).await;
+    let tokens = Tokens {access_token:"ACCESS-CANARY".into(),refresh_token:None,expires_at:now()+300,refresh_expires_at:None,scope:"drive:drive:readonly".into()};
+    let Error::FeishuOAuth(diagnostic) = OAuthClient::testing(&server.base).account(&tokens,"cli_test").await.expect_err("身份拒绝") else { panic!("不能伪装为云盘权限"); };
+    assert_eq!((diagnostic.stage,diagnostic.http_status,diagnostic.code),("account",403,20010), "身份阶段与响应代码必须可辨");
+    assert!(!diagnostic.to_string().contains("CANARY"), "不能回传接口自由 msg");
+    let requests = server.requests.lock().expect("请求");
+    assert_eq!(requests.len(),1,"失败不能试探通讯录或云盘");
+    assert!(requests[0].1.starts_with("GET /open-apis/authen/v1/user_info"), "身份仅用官方无需敏感字段权限的接口");
 }
 
 #[derive(Default)]

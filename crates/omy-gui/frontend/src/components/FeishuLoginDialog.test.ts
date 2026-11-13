@@ -52,6 +52,26 @@ describe('FeishuLoginDialog',()=>{
     expect(again.find('[data-feishu="app-secret"]').exists()).toBe(false); // 不能再把秘密回填WebView。
     again.unmount();
   });
+  it('OAuth拒绝显示阶段数值码，不伪造权限开通入口或回显秘密',async()=>{
+    h.finish.mockRejectedValue({code:'feishu_oauth_failed',params:{oauth_diagnostic:{stage:'token_poll',reason:'access_denied',code:24680,http_status:400},detail:'SECRET-CANARY'}});
+    const w=await filled();await w.find('form').trigger('submit');await flushPromises();
+    expect(w.find('[data-feishu="oauth-diagnostic"]').text()).toContain('feishu.stage_token_poll'); // 否则仍只剩笼统失败。
+    expect(w.find('[data-feishu="oauth-diagnostic"]').text()).toContain('access_denied / HTTP 400 / 24680'); // 数值码不可丢。
+    expect(w.find('[data-feishu="permission-link"]').exists()).toBe(false); // 不能凭拒绝就引导扩权。
+    expect(w.text()).not.toContain('SECRET-CANARY'); // 原始detail不能进界面。
+    expect(w.emitted('done')).toBeUndefined(); // 没有令牌不能收编位置。
+    w.unmount();
+  });
+  it('申请设备授权失败也显示独立阶段，重新开始清旧诊断',async()=>{
+    h.start.mockRejectedValueOnce({code:'feishu_oauth_failed',params:{oauth_diagnostic:{stage:'device_request',reason:'invalid_client',code:20002,http_status:400}}});
+    const w=await filled();await w.find('form').trigger('submit');await flushPromises();
+    expect(w.find('[data-feishu="oauth-diagnostic"]').text()).toContain('feishu.stage_device_request'); // 不能把首步失败当轮询拒绝。
+    expect(h.finish).not.toHaveBeenCalled(); // begin失败不能轮询。
+    await w.find('[data-feishu="app-secret"]').setValue('NEW-SECRET');await w.find('form').trigger('submit');await flushPromises();
+    expect(w.find('[data-feishu="oauth-diagnostic"]').exists()).toBe(false); // 旧诊断不得串到新流程。
+    expect(w.find('[data-feishu="waiting"]').exists()).toBe(true);
+    w.unmount();
+  });
   it('真实成功才发 done，失败仍可重新授权',async()=>{
     h.finish.mockResolvedValue('place-test');
     const w=await filled();await w.find('form').trigger('submit');await flushPromises();
