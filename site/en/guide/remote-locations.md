@@ -142,7 +142,7 @@ Set the number of simultaneous child downloads under **Settings → Remote locat
 Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads.
 
 - Enable and publish `drive:drive:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
-- Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Closing the dialog cancels the wait.
+- Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Windows opens the complete link in the system default browser rather than passing it to File Explorer; copy it if browser startup fails. Closing the dialog cancels the wait.
 - App Secret and tokens are encrypted on this device and never returned in frontend lists. Authorize again on another device. Single-use refresh tokens are protected by shared serialization and atomic storage; uncertain results require reauthorization, not blind replay.
 - Only ordinary `file` / `folder` objects are listed. Online documents and shortcuts are skipped. Listings are fully paginated; unknown file sizes are probed on demand instead of downloading every file before showing a folder.
 - `.omy` authentication, public/private-key opening, preview, and random access reuse the core. Range offsets, total length, and body lengths are checked; seeking never scans a large file from the start.

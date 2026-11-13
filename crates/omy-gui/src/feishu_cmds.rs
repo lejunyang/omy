@@ -165,8 +165,9 @@ pub fn feishu_authorization_open(login: tauri::State<'_,SharedLogin>, handle: St
 }
 #[cfg(windows)]
 fn open_authorization(url: &str) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer.exe").arg(url).creation_flags(0x0800_0000).spawn().map(|_| ())
+    // Explorer 解析复杂授权 URL 会退回文件管理器；此处仅传入后端已验证的官方 HTTPS 链接。
+    // 查询默认浏览器关联后直接传完整 URL 参数，不经过 cmd / PowerShell 字符串拼接。
+    webbrowser::open(url).map_err(|_| std::io::Error::other("无法启动系统默认浏览器"))
 }
 #[cfg(target_os="macos")]
 fn open_authorization(url: &str) -> std::io::Result<()> { std::process::Command::new("open").arg(url).spawn().map(|_| ()) }

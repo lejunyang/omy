@@ -86,6 +86,11 @@ expect_used             = "warn"
 todo                    = "warn"
 unimplemented           = "warn"
 
+[target.'cfg(windows)'.dependencies]
+# HTTPS 链接查询系统默认浏览器并直接启动，不把长查询串交给 Explorer 解析。
+# 仅 Rust 可调用，不向 WebView 开放通用 URL/路径启动权限。
+webbrowser = { version = "=1.2.7", features = ["hardened"] }
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # 「移到回收站」：原生回收站 API 的跨平台封装。
 # 不能用 remove_file 冒充——用户选「回收站」是想要能后悔，
