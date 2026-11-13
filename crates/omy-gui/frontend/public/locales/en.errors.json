@@ -1,6 +1,8 @@
 {
   "feishu_permission_required": "Feishu permissions are insufficient. Open the permission check for details and recovery links.",
   "feishu_oauth_failed": "Feishu authorization is incomplete. Check the failed stage and diagnostic codes; this is not a confirmed Drive-permission failure.",
+  "feishu_app_check_required": "Check app permissions first. User authorization has not started.",
+  "feishu_app_check_expired": "The app check expired. Enter app credentials and check again.",
   "feishu_account_mismatch": "The authorized account differs from this location. The original location was kept; use the original account or add a new location.",
   "feishu_failed": "Feishu authorization failed or expired. Check your app settings and authorize again.",
   "feishu_uncertain": "The Feishu operation result is uncertain. Check the remote result or authorize again; do not retry blindly.",

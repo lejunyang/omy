@@ -416,6 +416,8 @@ omy remote <COMMAND>
 
 授权阶段失败不会再折叠为“没有权限”。`--json` 返回 `FEISHU_OAUTH_FAILED`、退出码 1 和 `oauth_diagnostic`（`stage`、固定 `reason`、`http_status`、飞书数值 `code`）。例如 `token_poll / access_denied` 表示授权未批准，不是已确认的云盘资源权限不足；诊断码 0 表示未返回，不代表成功。服务端自由错误正文不回显。
 
+`omy remote feishu app-check --app-id <AppID> --app-secret-env <变量名>` 在授权前查询自身应用的用户权限；不保存应用身份令牌、不读云盘、不发用户授权。返回0仅表示查询完成，看 `state=ready/missing/unavailable`。`login` 和 `reauthorize` 默认先检查；未知时停止并返回 `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`。在自己的后台核对后可显式传 `--app-permissions-checked`；已确认缺项不能绕过。查询接口缺管理权限不会被当作云盘权限为空，也不会自动申请管理权限。刷新权限确认后才请求，未知时仅申请工作模式scope。
+
 `omy remote feishu check <位置>` 检查实际 API 授权并读取一页根目录（不创建测试文件）。完成诊断返回 0，脚本检查 `checks` / `directory_access` / `issue`，连接或登录失败返回非零。`--json` 保留结构；人类输出提供开通链接及终端二维码，不额外要求应用管理权限。
 
 `omy remote feishu reauthorize <位置>` 使用本机保护的应用凭据重新设备授权，保留原账号、根目录与只读/可写配置；不同账号拒绝保存。普通操作遇缺权限，JSON 错误为 `FEISHU_PERMISSION_REQUIRED`，包含 `permission_issue`；开通生效后应重新授权再检查。资源拒绝不冒充应用缺 scope，检查不会确认上传资源权限。
@@ -424,7 +426,7 @@ omy remote <COMMAND>
 omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
 ```
 
-默认只读；`--writable` 请求写入，`--root-folder` 指定普通文件夹 token 或链接，`--name` 指定本机显示名。App Secret 也可通过 `--app-secret-file`、`--app-secret-stdin` 或终端隐藏输入提供，不能写入命令参数。设备授权不需要回调地址，关闭或 Ctrl+C 取消等待。应用需开通并发布对应云盘 scope 和 `offline_access`；配置与加密登录态由 GUI/CLI 共用，换机重新授权。
+默认只读；`--writable` 请求写入，`--root-folder` 指定普通文件夹 token 或链接，`--name` 指定本机显示名。App Secret 也可通过 `--app-secret-file`、`--app-secret-stdin` 或终端隐藏输入提供，不能写入命令参数。设备授权不需要回调地址，关闭或 Ctrl+C 取消等待。应用需开通并发布对应用户身份云盘 scope；`offline_access` 仅用于可选刷新，未开通也可短期使用；配置与加密登录态由 GUI/CLI 共用，换机重新授权。
 
 飞书文件与目录 ID 分别是 `fs:file:<token>`、`fs:folder:<token>`；也支持 `/名称/路径` 和 `fs:folder:<token>/子路径`，重名拒绝猜测。`ls` / `upload` / `download` / `copy` / `mkdir` / `delete` 可用，空文件可上传、下载和复制。飞书不支持原地改名和同名覆盖，即使 `--force` 也会报冲突，不先删除旧对象。`remove` 只移除注册，不删除远端文件，保留机器加密登录态。详情及当前验证边界见 [飞书云盘](../guide/remote-locations#飞书普通云盘)。
 

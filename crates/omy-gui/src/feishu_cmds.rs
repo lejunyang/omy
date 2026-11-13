@@ -8,6 +8,16 @@ use omy_remote::feishu::{auth::{AppCredentials, DeviceAuthorization, DevicePromp
 use crate::commands::{CmdError, CmdResult};
 use crate::places::PlaceRegistry;
 
+struct CheckedApp {
+    app: AppCredentials,
+    label: String,
+    root: String,
+    writable: bool,
+    expected_account: Option<String>,
+    report: omy_remote::feishu::preflight::AppPreflight,
+    expires: std::time::Instant,
+}
+
 struct Pending {
     app: AppCredentials,
     device: DeviceAuthorization,
@@ -22,11 +32,13 @@ struct Pending {
 #[derive(Default)]
 pub struct LoginState {
     pending: Mutex<HashMap<String,Arc<Pending>>>,
+    checked: Mutex<HashMap<String,Arc<CheckedApp>>>,
     start_gate: tokio::sync::Mutex<()>,
     commit_gate: tokio::sync::Mutex<()>,
 }
 impl LoginState {
     fn cancel_all(&self) {
+        if let Ok(mut checked) = self.checked.lock() {checked.clear();}
         if let Ok(mut entries) = self.pending.lock() {
             for pending in entries.values() { pending.cancel.cancel(); }
             entries.clear();
@@ -53,10 +65,17 @@ pub struct LoginRequest {
     writable: bool,
     #[serde(default)]
     place_id: Option<String>,
+    #[serde(default)]
+    app_permissions_checked: bool,
+    #[serde(default)]
+    check_handle: Option<String>,
 }
 /// 授权开始返回的公开信息。
 #[derive(serde::Serialize)]
 pub struct LoginStarted { handle: String, prompt: DevicePrompt }
+/// 应用检查的公开结果；应用秘密只留在有期限的 Rust 句柄中。
+#[derive(serde::Serialize)]
+pub struct AppChecked {handle:String, report:omy_remote::feishu::preflight::AppPreflight}
 pub(crate) fn emit_permission(app: &tauri::AppHandle, error: &CmdError, place_id: &str) {
     use tauri::Emitter;
     if error.code == "feishu_permission_required" {
@@ -66,6 +85,7 @@ pub(crate) fn emit_permission(app: &tauri::AppHandle, error: &CmdError, place_id
 pub(crate) fn permission_error(e: &omy_remote::Error) -> Option<CmdError> {
     match e {
         omy_remote::Error::FeishuPermission(issue) => Some(CmdError::with("feishu_permission_required", serde_json::json!({"permission_issue":issue}))),
+        omy_remote::Error::FeishuPreflight(report) => Some(CmdError::with("feishu_app_check_required", serde_json::json!({"app_preflight":report}))),
         omy_remote::Error::FeishuOAuth(diagnostic) => Some(CmdError::with("feishu_oauth_failed", serde_json::json!({"oauth_diagnostic":diagnostic}))),
         _ => None,
     }
@@ -95,15 +115,50 @@ fn login_error(e: &omy_remote::Error, stage: &'static str) -> CmdError {
     result
 }
 
+/// 只检查应用开通状态，不发设备授权。重复检查用短期句柄，不把 Secret 回填到 WebView。
+#[tauri::command]
+pub async fn feishu_app_check(login: tauri::State<'_,SharedLogin>, reg: tauri::State<'_,Arc<PlaceRegistry>>, mut request: LoginRequest) -> CmdResult<AppChecked> {
+    let _start=login.start_gate.lock().await;
+    let (app,root,label,writable,expected_account)=if let Some(handle)=&request.check_handle {
+        let saved=login.checked.lock().map_err(|_|CmdError::code("feishu_failed"))?.remove(handle).filter(|c|c.expires>std::time::Instant::now()).ok_or_else(||CmdError::code("feishu_app_check_expired"))?;
+        (saved.app.clone(),saved.root.clone(),saved.label.clone(),saved.writable,saved.expected_account.clone())
+    } else if let Some(id)=&request.place_id {
+        let place=reg.get(id).ok_or_else(||CmdError::code("remote_not_found"))?;
+        let omy_remote::PlaceStore::Feishu(store)=place.store.as_ref() else {return Err(CmdError::code("feishu_failed"));};
+        (store.session().ok_or_else(||CmdError::code("remote_unauthorized"))?.app_credentials().await.map_err(|e|error(&e))?,store.config().identity.root_folder.clone(),place.name.clone(),store.config().writable,Some(store.config().identity.account_id.clone()))
+    } else {
+        (AppCredentials::new(std::mem::take(&mut request.app_id),std::mem::take(&mut request.app_secret)).map_err(|e|error(&e))?,register::root_folder(&request.root_folder).map_err(|e|error(&e))?,std::mem::take(&mut request.name),request.writable,None)
+    };
+    // 在网络复查前作废旧通过结果；查询失败不能留下仍可授权的旧句柄。
+    {let _commit=login.commit_gate.lock().await; login.cancel_all();}
+    let oauth=OAuthClient::new().map_err(|e|error(&e))?;
+    let report=oauth.preflight(&app,writable).await.map_err(|e|login_error(&e,"app_check"))?;
+    let handle=omy_remote::virtuals::random_id();
+    login.checked.lock().map_err(|_|CmdError::code("feishu_failed"))?.insert(handle.clone(),Arc::new(CheckedApp {app,root,label,writable,expected_account,report:report.clone(),expires:std::time::Instant::now()+std::time::Duration::from_secs(600)}));
+    let expiry_handle=handle.clone();
+    let shared=login.inner().clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        if let Ok(mut entries)=shared.checked.lock() {entries.remove(&expiry_handle);}
+    });
+    Ok(AppChecked {handle,report})
+}
+
 /// 用户应用设备授权，不监听回调端口。
 #[tauri::command]
 pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, reg: tauri::State<'_,Arc<PlaceRegistry>>, mut request: LoginRequest) -> CmdResult<LoginStarted> {
     let _start = login.start_gate.lock().await;
+    let checked=if let Some(handle)=&request.check_handle {
+        Some(login.checked.lock().map_err(|_|CmdError::code("feishu_failed"))?.get(handle).cloned().filter(|c|c.expires>std::time::Instant::now()).ok_or_else(||CmdError::code("feishu_app_check_expired"))?)
+    } else {None};
     {
         let _commit = login.commit_gate.lock().await;
         login.cancel_all();
     }
-    let (app, root, expected_account) = if let Some(id) = &request.place_id {
+    let (app, root, expected_account) = if let Some(saved)=&checked {
+        request.name=saved.label.clone(); request.writable=saved.writable;
+        (saved.app.clone(),saved.root.clone(),saved.expected_account.clone())
+    } else if let Some(id) = &request.place_id {
         let place = reg.get(id).ok_or_else(|| CmdError::code("remote_not_found"))?;
         let omy_remote::PlaceStore::Feishu(store) = place.store.as_ref() else { return Err(CmdError::code("feishu_failed")); };
         request.name = place.name.clone();
@@ -116,7 +171,9 @@ pub async fn feishu_login_start(login: tauri::State<'_,SharedLogin>, reg: tauri:
         (app, root, None)
     };
     let oauth=OAuthClient::new().map_err(|e| error(&e))?;
-    let device=oauth.begin(&app,request.writable).await.map_err(|e| login_error(&omy_remote::feishu::auth::at_stage(e, "device_request"), "device_request"))?;
+    let preflight=if let Some(saved)=checked {saved.report.clone()} else {oauth.preflight(&app,request.writable).await.map_err(|e|login_error(&e,"app_check"))?};
+    preflight.require_confirmation(request.app_permissions_checked).map_err(|e|error(&e))?;
+    let device=oauth.begin_with_scope(&app,&preflight.oauth_scope()).await.map_err(|e| login_error(&omy_remote::feishu::auth::at_stage(e, "device_request"), "device_request"))?;
     let handle=omy_remote::virtuals::random_id();
     let prompt=device.prompt.clone();
     let mut pending=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?;
@@ -154,6 +211,7 @@ pub async fn feishu_login_finish(login: tauri::State<'_,SharedLogin>, reg: tauri
 pub async fn feishu_login_cancel(login: tauri::State<'_,SharedLogin>, handle: String) -> CmdResult<()> {
     // 若授权已经进入原子提交，先等提交完成；返回后不会再有迟到的注册写入。
     let _commit = login.commit_gate.lock().await;
+    if let Ok(mut checked)=login.checked.lock() {checked.remove(&handle);}
     if let Ok(mut pending)=login.pending.lock() && let Some(p)=pending.remove(&handle) { p.cancel.cancel(); }
     Ok(())
 }
@@ -175,7 +233,9 @@ pub fn feishu_permission_open(app_id: String, scopes: Vec<String>) -> CmdResult<
 #[tauri::command]
 pub fn feishu_authorization_open(login: tauri::State<'_,SharedLogin>, handle: String) -> CmdResult<()> {
     let pending=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?.get(&handle).cloned().ok_or_else(|| CmdError::code("feishu_failed"))?;
-    open_authorization(&pending.device.prompt.verification_uri).map_err(|_| CmdError::code("feishu_open_failed"))
+    let result=open_authorization(&pending.device.prompt.verification_uri);
+    crate::applog::info("feishu-browser",if result.is_ok(){"系统接受授权页启动请求；窗口显示未验证"}else{"系统拒绝授权页启动请求；请复制链接"});
+    result.map_err(|_| CmdError::code("feishu_open_failed"))
 }
 #[cfg(windows)]
 fn open_authorization(url: &str) -> std::io::Result<()> {

@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod permissions;
+pub mod preflight;
 pub mod session;
 pub mod store;
 pub mod register;

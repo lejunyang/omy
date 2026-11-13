@@ -1,6 +1,8 @@
 {
   "feishu_permission_required": "飞书权限不足，请打开权限检查查看缺项及开通入口",
   "feishu_oauth_failed": "飞书授权流程未完成，请查看失败阶段和诊断码；这不是已确认的云盘权限不足",
+  "feishu_app_check_required": "请先检查应用权限；尚未发起用户授权",
+  "feishu_app_check_expired": "本次应用检查已过期，请重新填写应用凭据并检查",
   "feishu_account_mismatch": "重新授权的账号与原位置不同，原位置未改动；请使用原账号或另行添加位置",
   "feishu_failed": "飞书授权失败或已过期，请检查应用设置后重新授权",
   "feishu_uncertain": "飞书操作结果不确定，请核对远端或重新授权，不要直接重试",

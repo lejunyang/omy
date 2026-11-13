@@ -405,6 +405,7 @@ pub fn run() {
             telegram_cmds::telegram_tdata_check,
             telegram_cmds::telegram_tdata_import,
             telegram_cmds::telegram_login_start,
+            feishu_cmds::feishu_app_check,
             feishu_cmds::feishu_login_start,
             feishu_cmds::feishu_login_finish,
             feishu_cmds::feishu_login_cancel,

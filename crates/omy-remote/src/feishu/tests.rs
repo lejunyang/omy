@@ -50,6 +50,68 @@ fn device() -> String {
     serde_json::json!({"device_code":"PRIVATE-DEVICE-CODE","user_code":"TEST-CODE","verification_uri":"https://accounts.feishu.cn/device","expires_in":40,"interval":1}).to_string()
 }
 
+/// 不这样会怎样：把租户身份scope误当用户scope、空应用放行，或查询失败继续设备授权。
+#[tokio::test]
+async fn app_preflight_distinguishes_missing_unavailable_and_user_identity() {
+    use super::preflight::CheckState;
+    let application_token=||serde_json::json!({"code":0,"access_token":"APP-TOKEN-CANARY","expires_in":3600,"token_type":"Bearer"}).to_string();
+    for (scopes,state,reason) in [
+        (serde_json::json!([]),CheckState::Missing,"work_scope_missing"),
+        (serde_json::json!([{"scope":"drive:drive:readonly","token_types":["tenant"]}]),CheckState::Missing,"work_scope_missing"),
+        (serde_json::json!([{"scope":"drive:drive:readonly"}]),CheckState::Unavailable,"identity_unclassified"),
+        (serde_json::json!([{"scope":"drive:drive:readonly","token_types":["user"]}]),CheckState::Ready,"checked"),
+    ] {
+        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":scopes,"owner":{"name":"SECRET-CANARY"}}}}).to_string();
+        let server=Server::responses(vec![application_token(),info]).await;
+        let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("预检查");
+        assert_eq!((report.state,report.reason),(state,reason),"查询失败或tenant scope不能当用户已授权");
+        assert_eq!(report.require_confirmation(false).is_ok(),state==CheckState::Ready,"默认不得未经检查就授权");
+        assert_eq!(report.require_confirmation(true).is_ok(),state!=CheckState::Missing,"已确认缺项即使声明核对也不能绕过");
+        assert!(!serde_json::to_string(&report).expect("公开结果").contains("CANARY"),"应用token或owner不得进IPC");
+        if state==CheckState::Ready {assert_eq!(report.oauth_scope(),"drive:drive:readonly","未开刷新权限不能偷偷带offline_access");}
+        let requests=server.requests.lock().expect("捕获");
+        assert_eq!(requests.len(),2,"预检查不能发设备授权或列云盘");
+        assert!(requests[0].1.contains("grant_type=client_credentials") && !requests[0].1.contains("scope="),"应用凭据读取默认开通范围，不自动扩权");
+        assert!(requests[1].1.starts_with("GET /open-apis/application/v6/applications/me?") && requests[1].1.contains("lang=zh_cn"),"只能读自身应用信息");
+    }
+    let server=Server::responses(vec![application_token(),serde_json::json!({"code":99991672,"msg":"SECRET-CANARY"}).to_string()]).await;
+    let report=OAuthClient::testing(&server.base).preflight(&app(),true).await.expect("管理权限不足");
+    assert_eq!((report.state,report.reason,report.code),(CheckState::Unavailable,"management_scope_required",99991672),"管理查询缺权限不等于云盘权限为空");
+    assert!(report.issue.is_none(),"未知状态不能凭空伪造云盘缺项");
+    assert!(report.require_confirmation(false).is_err(),"自动检测不可用不能当通过");
+}
+
+/// 不这样会怎样：未知启用状态请求错误scope，离线权限丢失后仍扩权，异常响应泄露秘密。
+#[tokio::test]
+async fn app_preflight_checks_status_refresh_and_invalid_responses() {
+    use super::preflight::CheckState;
+    let token=||serde_json::json!({"code":0,"access_token":"APP-TOKEN-CANARY","expires_in":3600,"token_type":"Bearer"}).to_string();
+    for (status,state,scope) in [(0,CheckState::Missing,"drive:drive"),(2,CheckState::Missing,"drive:drive"),(3,CheckState::Unavailable,"drive:drive"),(1,CheckState::Ready,"drive:drive offline_access")] {
+        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":status,"scopes":[{"scope":"drive:drive","token_types":["user","tenant"]},{"scope":"offline_access","token_types":["user"]}]}}}).to_string();
+        let server=Server::responses(vec![token(),info]).await;
+        let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("应用状态");
+        assert_eq!(report.state,state,"未知或未启用应用不能假装检查通过");
+        assert_eq!(report.oauth_scope(),scope,"只读已开全读写时可复用，但状态未知不得附加刷新权限");
+    }
+    for types in [serde_json::json!([]),serde_json::json!(["unknown"]),serde_json::json!([1])] {
+        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":[{"scope":"drive:drive:readonly","token_types":types}]}}}).to_string();
+        let server=Server::responses(vec![token(),info]).await;
+        let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("身份分类");
+        assert_eq!(report.reason,"identity_unclassified","未知身份字段不能误判为明确缺项");
+    }
+    let missing=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1}}}).to_string();
+    let server=Server::responses(vec![token(),missing]).await;
+    assert_eq!(OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("无清单").state,CheckState::Unavailable,"无清单不能当空清单");
+    let wrong=serde_json::json!({"code":0,"data":{"app":{"app_id":"OTHER-CANARY","status":1,"scopes":[]}}}).to_string();
+    let server=Server::responses(vec![token(),wrong]).await;
+    let error=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("身份不匹配");
+    assert!(!error.to_string().contains("CANARY"),"跨应用响应不应回显任何数据");
+    let server=Server::responses(vec![serde_json::json!({"error":"invalid_client","code":20002,"error_description":"SECRET-CANARY"}).to_string()]).await;
+    let Error::FeishuOAuth(error)=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("凭据错误") else {panic!("安全诊断");};
+    assert_eq!((error.stage,error.reason,error.code),("app_check","invalid_client",20002),"应用凭据失败必须发生在预检查，不伪装设备拒绝");
+    assert!(!error.to_string().contains("CANARY"),"原始响应不能泄露");
+}
+
 /// 不这样会怎样：设备首步缺权限只报笼统授权失败，HTTP错误自由正文泄露秘密。
 #[tokio::test]
 async fn invalid_scope_has_application_recovery_and_read_request_is_minimal() {

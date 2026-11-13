@@ -221,6 +221,11 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
         }
         return 1;
     }
+    if let Some(omy_remote::Error::FeishuPreflight(report)) = err.chain().find_map(|e|e.downcast_ref::<omy_remote::Error>()) {
+        if out.is_json() {out.result("",&json!({"error":{"code":"FEISHU_APP_CHECK_REQUIRED","exit_code":1,"app_preflight":report}}));}
+        else { eprintln!("应用授权前检查：{:?}（{}，HTTP{}，代码{}）\n需要核对：{}\n权限页：{}\n尚未发起用户授权。查询不可用不等于权限为空；在后台核对后可显式传 --app-permissions-checked。",report.state,report.reason,report.http_status,report.code,report.requested_scopes.join(" / "),report.permission_url); }
+        return 1;
+    }
     // OAuth 终态要保留发生阶段与数值码，不把 access_denied 说成云盘资源权限不足。
     if let Some(omy_remote::Error::FeishuOAuth(diagnostic)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
         let value = feishu_oauth_json(diagnostic);

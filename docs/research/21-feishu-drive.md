@@ -39,11 +39,11 @@ CLI `remote feishu login` 只接受环境变量名、文件、stdin 或隐藏输
 
 ## 4. 权限诊断与恢复入口（本次补充）
 
-共享 `feishu::permissions` 使用当前令牌实际 scope，按列目录、下载、上传、建目录、删除区分 API 授权。登录仅接受请求工作模式的实际权限；缺刷新权限仍允许有效期内使用。读取请求已删去未使用的 `drive:drive.metadata:readonly`，当前读取只请求 `drive:drive:readonly offline_access`，写入请求不变。
+共享 `feishu::permissions` 使用当前令牌实际 scope，按列目录、下载、上传、建目录、删除区分 API 授权。登录仅接受请求工作模式的实际权限；缺刷新权限仍允许有效期内使用。读取工作模式允许 `drive:drive:readonly` 或已经开通的 `drive:drive`，写入要求 `drive:drive`；当前首次连接按授权前检查结果选择，只有确认开通 `offline_access` 时才附加刷新权限，未使用的 `drive:drive.metadata:readonly` 不请求。
 
 API 响应有界解析先于 HTTP 403 归类；识别官方 `99991672` 的结构化 `action_scope_required` 与 Drive `1061073`，不解析自由文本、不直接打开 `helps` 中的任意 URL。仅从本产品 scope 白名单提取缺项，安全重建 `https://open.feishu.cn/app/<当前AppID>/auth`，附带编码后的权限与本地 QR 矩阵。无明确缺项只给应用权限页，不虚构缺失权限；普通资源拒绝不生成扩权链接。缺权限不自动重试，明确拒绝也不误标为上传结果不确定。
 
-已有位置的 `permission_report` 读取实际授权并只请求一页根目录，不触发写入、不逐文件下载，不声称确认目录编辑权限；完整应用后台清单与审核状态不在本次范围，不额外申请 `application:application:self_manage`。
+已有位置的 `permission_report` 读取实际授权并只请求一页根目录，不触发写入、不逐文件下载，不声称确认目录编辑权限；已有位置检查不额外申请 `application:application:self_manage`；首次连接另走第6节的授权前检查，查询不到完整后台清单时明确返回unavailable。应用版本审批状态仍未逐项核验，启用状态与具体资源访问不能互相替代。
 
 GUI 在飞书位置行及移动端“更多”提供权限检查；一般 IPC 操作的结构化缺权限统一显示恢复弹窗，授权失败在授权框内显示，不双弹。可打开/复制同一开通链接、查看二维码、重新检查、重新授权。二维码只是链接载体，权限开通/审核仍由开发者和管理员完成。已有位置重授权复用机器加密凭据，不回填 App Secret 到 WebView；保留原账号、根与配置，不同账号拒绝更新。
 
@@ -67,7 +67,21 @@ CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完�
 
 本次诊断验证：26项飞书协议/驱动/权限回归、完整workspace test及all-target Clippy通过；前端47文件260项、typecheck、中英1215UI/188错误键与站点构建通过。默认高并发前端测试既有ctx-trash再次5秒超时，独立938ms与限制2worker完整复跑通过，未改断言或超时。Rust首轮既有8GiB WebDAV尾部测试因C盘临时空间不足失败，换E项目盘独立TEMP后完整复跑通过；只设置子进程TEMP/TMP，没有清理用户文件。新版二进制晚于源码已核验；用户在虚拟桌面亲自授权，真实GUI/日志取得 `token_poll / access_denied / 400 / 20096`。链接点击仍被用户反馈无反应，不能称启动已验证；只读系统关联发现默认Edge及既有主桌面实例，主桌面切换授权超时，实际落点未确认。用户应用可能没申请任何权限，现授权后检查不能覆盖首接入；授权前检查另行补齐，不再盲目重试。
 
-## 6. 验证记录
+## 6. 首次连接先检查应用（后续纠偏）
+
+用户再次明确应用可能根本没有申请权限；原权限检查依赖成功授权后的用户token，不能覆盖首次接入，此前要求直接重新授权不妥。本次新增共享 `preflight`：按公开 v3 `client_credentials` 获取本应用身份令牌，再GET自身 `application/v6/applications/me`；应用令牌不落盘、不经IPC、不用于用户云盘。完整列表且 `token_types=user` 时按工作模式检查，明确缺项或应用停用阻断用户授权；仅tenant不作为user。缺管理权限、权限列表缺失、身份或状态未分类明确返回unavailable而非空列表或通过。没有主动申请管理权限。
+
+GUI 初次表单只检查，不自动授权；应用Secret进Rust后前端清除，结果由短期10分钟、绑定app/root/name/writable的句柄关联，复查不回填Secret。关闭/全锁/超时清句柄。用户明确后台核对后仅可继续unavailable，不能跳过missing。CLI新增 `app-check` 共用Secret通道，login/reauthorize默认预检查，未知必须显式 `--app-permissions-checked`；app-check退出0不证明ready。自动确认offline_access才申请；未知或未开则仅工作scope，到期重授权。开始前也有仅AppID的受控权限页入口。
+
+链接按钮新增请求中/系统接受但未确认窗口/失败反馈，后端仅记录固定启动结果，不记URL。默认Edge既有实例与PIP跨桌面窗口问题仍未确认，未终止用户浏览器、未更改默认配置，主桌面控制授权超时后不重复接管。浏览器实际打开仍未验收通过，20096具体平台含义与网页提示根因不作猜测。
+
+预检查专项已扩展至28项，授权框11项，前端47文件264项与typecheck、中英1237 UI/190错误键、站点构建通过。复查前已作废旧的通过结果，网络复查失败不能沿旧句柄继续授权。最新构建曾在全部源码mtime之后完成；继续加边界测试后必须重新构建。
+
+首次完整workspace回归复现既有 WebDAV 长度不符临时上传清理失败：真实记录为PUT、DELETE、PROPFIND，响应清理标记false但列表仍有半文件。未改其产品逻辑、测试断言或阈值；独立复跑和随后完整workspace test、all-target Clippy均通过，不把复跑通过当成根因已修复。回收站可还原测试本次较慢但没有跳过，后续通过。新增测试两处 `err().expect()` 被Clippy拒绝，已改 `expect_err()`，最新Clippy/build通过。所有开通页与授权页按钮现都有启动中/接受未验证/失败反馈，并在请求中禁重复点击；最新前端47文件264项整体回归与typecheck、IPC2项、严格Clippy以及GUI/CLI原生构建全部通过。
+
+虚拟桌面旧omy进程路径及新版二进制时间已核对，仅停止旧59632进程；受控启动目录此后没有omy项，无法启动最新原生界面，未用Explorer双击或shell绕过。最新原生授权前查询、真实用户scope和浏览器窗口仍未实测，不能仅凭mock宣布用户应用权限已查明。
+
+## 7. 验证记录
 
 本地真实 TCP 假服务的授权六项测试已通过，覆盖设备表单、公开提示无秘密、pending／slow_down／取消／拒绝／过期、拒绝 DPoP、无刷新令牌、跨 Session 竞争只刷新一次、加密存档、身份串用拒绝、保护密钥丢失不修改旧存档、响应截断后 pending 防重放、错误正文不回显秘密。
 
@@ -79,7 +93,7 @@ CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完�
 
 原生飞书新增入口、自己的 App ID／App Secret 表单、默认只读、未填凭据不能开始、取消返回已在 Windows 虚拟桌面真实窗口检查。先发现旧构建时间早于导航源码，拒绝验证，重新构建并核对进程路径、启动时间及二进制晚于全部源码后才进行烟测。未输入真实 App Secret、未创建远端测试数据。公私钥 GUI 生成／加解密端到端、真实飞书设备授权和云盘读写仍待验证；本地 TCP 假服务不是生产飞书账号。
 
-## 7. 公共协议依据
+## 8. 公共协议依据
 
 - 设备授权实际实现：https://raw.githubusercontent.com/larksuite/cli/main/internal/auth/device_flow.go
 - OAuth v3：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3.md
@@ -88,4 +102,5 @@ CLI 新增 `remote feishu check <位置>` / `reauthorize <位置>`。check 完�
 - 缺权限恢复：https://open.feishu.cn/document/faq/trouble-shooting/how-to-fix-the-99991672-error?lang=zh-CN
 - 应用权限与发布：https://open.feishu.cn/document/server-docs/application-scope/introduction?lang=zh-CN
 - 应用后台清单（需额外管理权限，不作为强制诊断依赖）：https://open.feishu.cn/document/server-docs/application-v6/application/get.md
+- 应用身份 v3（只做自身应用查询，不当用户权限）：https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/tenant_access_token
 - 普通云盘索引：https://open.feishu.cn/llms-docs/en-US/llms-docs.txt

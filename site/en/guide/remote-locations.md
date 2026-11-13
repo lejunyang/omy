@@ -139,7 +139,7 @@ Set the number of simultaneous child downloads under **Settings → Remote locat
 
 ## Feishu Drive
 
-Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads.
+Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads. Choose **Check app permissions first**; user authorization does not start immediately.
 
 - Enable and publish `drive:drive:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
 - Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Windows opens the complete link in the system default browser rather than passing it to File Explorer; copy it if browser startup fails. Closing the dialog cancels the wait.
@@ -161,6 +161,20 @@ omy remote download <place-ID> fs:file:<file-token> ./archive.omy
 ```
 
 `--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. The user's live authorization attempt failed; production authorization and Drive acceptance remain incomplete, and the page message's cause awaits safe diagnostic evidence.
+
+### App checks before first authorization
+
+The check uses app credentials entered locally to obtain an app-identity token and read **that app's own information** only. It never accesses user Drive data, stores the app token, or requests permissions. When the complete user-identity list is available, missing Drive scopes or a disabled app blocks authorization. Tenant-only scopes are not treated as user scopes.
+
+The information query itself requires management permissions. Missing management scopes, unclassified identities, or absent lists are shown as **unavailable**, neither a passed check nor proof of empty Drive scopes. Check the required user scopes and publishing/enabled status in your own permission console, then explicitly confirm manual verification to proceed. No management scopes are added automatically. That path requests only the selected read/write scope, without unverified `offline_access`, so authorize again after expiry. Automatically confirmed refresh permission is included; its absence does not block short-term use. Credentials stay behind a Rust-only check handle for up to ten minutes; closing or locking clears it.
+
+An App ID alone can open the permission page without a Secret. QR/copy actions remain in confirmed missing-scope recovery. Link buttons report system acceptance but do not claim a visible window. Existing default-browser windows may be on another desktop; omy does not change the default browser or terminate existing browser processes.
+
+CLI `app-check` supports the same secret channels and never starts user authorization. Exit 0 means the query completed; inspect `state`. `login` / `reauthorize` check first and do not silently continue when unavailable. After console verification, use `--app-permissions-checked`; it cannot bypass confirmed missing scopes. Failures use `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`, exit 1.
+
+```sh
+omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET --json
+```
 
 ### Authorization failure diagnostics
 
@@ -357,6 +371,7 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 
 | Capability | GUI | CLI |
 |---|---|---|
+| Feishu: own-app preflight, missing-scope blocking and manual console verification | Wired, live query pending | app-check / login / reauthorize, shared preflight |
 | Feishu: granted-scope checks, permission link/QR, existing-location reauthorization | Wired, live account not tested | check / reauthorize, shared backend |
 | Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
 | Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |

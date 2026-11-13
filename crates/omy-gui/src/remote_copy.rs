@@ -334,6 +334,7 @@ fn remote_code(e: &RemoteError) -> &'static str {
     match e {
         RemoteError::FeishuPermission(_) => "feishu_permission_required",
         RemoteError::FeishuOAuth(_) => "feishu_oauth_failed",
+        RemoteError::FeishuPreflight(_) => "feishu_app_check_required",
         RemoteError::Unauthorized => "remote_unauthorized",
         RemoteError::Forbidden => "remote_forbidden",
         RemoteError::NotFound(_) => "remote_not_found",

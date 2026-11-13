@@ -123,10 +123,22 @@ impl OAuthClient {
     #[cfg(test)]
     pub(crate) fn testing(base: &str) -> Self { Self::build(base, base).expect("测试客户端") }
 
+    /// 只获取应用身份凭据用于查询应用开通状态，不请求用户登录、不访问云盘。
+    pub(crate) async fn application_token(&self, app: &AppCredentials) -> Result<Tokens> {
+        self.token(&[("grant_type","client_credentials"),("client_id",&app.app_id),("client_secret",&app.app_secret)],"app_check").await.map_err(|e|at_stage(e,"app_check"))?.into_tokens("app_check")
+    }
+
     pub async fn begin(&self, app: &AppCredentials, writable: bool) -> Result<DeviceAuthorization> {
+        self.begin_with_scope(app, if writable {WRITE_SCOPE} else {READ_SCOPE}).await
+    }
+    /// scope 只能来自本产品工作模式或已验证的预检查结果，拒绝任意扩权输入。
+    pub async fn begin_with_scope(&self, app: &AppCredentials, scope: &str) -> Result<DeviceAuthorization> {
+        let scopes: Vec<_> = scope.split_ascii_whitespace().collect();
+        if scopes.is_empty() || scopes.len()>2 || !scopes.iter().all(|s|matches!(*s,"drive:drive"|"drive:drive:readonly"|"offline_access"))
+            || !scopes.iter().any(|s|matches!(*s,"drive:drive"|"drive:drive:readonly")) {return Err(protocol());}
         let resp = self.http.post(format!("{}/oauth/v1/device_authorization", self.accounts))
             .basic_auth(&app.app_id, Some(&app.app_secret))
-            .form(&[("client_id", app.app_id.as_str()), ("scope", if writable { WRITE_SCOPE } else { READ_SCOPE })])
+            .form(&[("client_id", app.app_id.as_str()), ("scope", scope)])
             .send().await.map_err(network)?;
         let (status, bytes) = response_bytes(resp, MAX_JSON).await?;
         let mut data: DeviceResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;

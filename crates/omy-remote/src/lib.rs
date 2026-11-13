@@ -64,6 +64,9 @@ pub enum Error {
     /// 飞书 OAuth 阶段诊断，拒绝授权与云盘资源权限不是同一回事。
     #[error("{0}")]
     FeishuOAuth(Box<feishu::auth::OAuthFailure>),
+    /// 授权前应用检查尚未通过，不能把未知状态当成已具备权限。
+    #[error("飞书应用授权前检查未通过，请查看应用检查结果；尚未发起用户授权")]
+    FeishuPreflight(Box<feishu::preflight::AppPreflight>),
     /// 目标不存在。
     #[error("找不到: {0}")]
     NotFound(String),

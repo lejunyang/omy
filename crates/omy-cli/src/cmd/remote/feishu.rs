@@ -12,10 +12,19 @@ use omy_remote::feishu::{auth::{AppCredentials, OAuthClient}, register};
 pub enum Cmd {
     /// 用自己的 App ID／App Secret 设备授权；只输出官方链接，不开回调端口
     Login(LoginArgs),
+    /// 授权前查询自身应用的用户权限；不发设备授权、不保存登录态
+    AppCheck(LoginArgs),
     /// 检查实际授权与根目录读取权限；不创建测试文件，不自动开通权限
     Check(super::NameArgs),
     /// 使用本机保存的应用凭据重新授权已有位置，保持原根目录与只读/可写配置
-    Reauthorize(super::NameArgs),
+    Reauthorize(ReauthorizeArgs),
+}
+#[derive(Debug, Args)]
+pub struct ReauthorizeArgs {
+    pub place: String,
+    /// 仅在自动查询不可用时，声明已在应用后台核对；已确认缺项不能绕过
+    #[arg(long)]
+    pub app_permissions_checked: bool,
 }
 #[derive(Debug, Args)]
 pub struct LoginArgs {
@@ -31,6 +40,9 @@ pub struct LoginArgs {
     /// 请求写入权限，未指定时只读
     #[arg(long)]
     pub writable: bool,
+    /// 自动查询不可用时声明已在应用后台核对；不跳过已确认的缺项
+    #[arg(long)]
+    pub app_permissions_checked: bool,
     /// App Secret 从环境变量读取，传变量名而非秘密值
     #[arg(long, conflicts_with_all=["app_secret_file","app_secret_stdin"])]
     pub app_secret_env: Option<String>,
@@ -42,9 +54,9 @@ pub struct LoginArgs {
     pub app_secret_stdin: bool,
 }
 pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
-    match cmd { Cmd::Login(args) => login(ctx,args), Cmd::Check(args) => check(ctx,args), Cmd::Reauthorize(args) => reauthorize(ctx,args) }
+    match cmd { Cmd::Login(args) => login(ctx,args,false), Cmd::AppCheck(args)=>login(ctx,args,true), Cmd::Check(args) => check(ctx,args), Cmd::Reauthorize(args) => reauthorize(ctx,args) }
 }
-fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
+fn login(ctx: &Ctx, args: &LoginArgs, check_only: bool) -> Result<()> {
     let config = register::config_path(ctx.config_path)?;
     let root = register::root_folder(&args.root_folder)?;
     let source=crate::password::PasswordSource { env:args.app_secret_env.clone(),file:args.app_secret_file.clone(),stdin:args.app_secret_stdin };
@@ -52,7 +64,12 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     let text=std::str::from_utf8(&secret)?;
     let app=AppCredentials::new(args.app_id.clone(),text.to_owned())?;
     let rt=super::rt()?;
-    rt.block_on(authorize(ctx, &config, app, &args.name, &root, args.writable, None))
+    if check_only {
+        let report=rt.block_on(OAuthClient::new()?.preflight(&app,args.writable))?;
+        ctx.out.result(&format!("应用检查：{:?}，{}\n需核对：{}\n权限页：{}\n未发起用户授权。",report.state,report.reason,report.requested_scopes.join(" / "),report.permission_url),&serde_json::to_value(&report)?);
+        return Ok(());
+    }
+    rt.block_on(authorize(ctx, &config, app, &args.name, &root, args.writable, None,args.app_permissions_checked))
 }
 
 fn check(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
@@ -71,18 +88,21 @@ fn check(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
     // 0 表示诊断已完成，不表示全部权限已具备；脚本检查 checks/issue。
     Ok(())
 }
-fn reauthorize(ctx: &Ctx, args: &super::NameArgs) -> Result<()> {
+fn reauthorize(ctx: &Ctx, args: &ReauthorizeArgs) -> Result<()> {
     let config = register::config_path(ctx.config_path)?;
     let saved = super::find_place(&omy_config::Config::load_from(&config)?, &args.place)?;
     let store = register::store(&saved, &config)?;
     super::rt()?.block_on(async {
         let app = store.session().ok_or_else(|| anyhow::anyhow!("请重新添加飞书位置"))?.app_credentials().await?;
-        authorize(ctx, &config, app, &saved.name, &store.config().identity.root_folder, saved.writable, Some(&store.config().identity.account_id)).await
+        authorize(ctx, &config, app, &saved.name, &store.config().identity.root_folder, saved.writable, Some(&store.config().identity.account_id),args.app_permissions_checked).await
     })
 }
-async fn authorize(ctx: &Ctx<'_>, config: &std::path::Path, app: AppCredentials, name: &str, root: &str, writable: bool, expected_account: Option<&str>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn authorize(ctx: &Ctx<'_>, config: &std::path::Path, app: AppCredentials, name: &str, root: &str, writable: bool, expected_account: Option<&str>,manually_checked:bool) -> Result<()> {
     let oauth=OAuthClient::new()?;
-    let device=oauth.begin(&app,writable).await.map_err(|e| omy_remote::feishu::auth::at_stage(e, "device_request"))?;
+    let report=oauth.preflight(&app,writable).await?;
+    report.require_confirmation(manually_checked)?;
+    let device=oauth.begin_with_scope(&app,&report.oauth_scope()).await.map_err(|e| omy_remote::feishu::auth::at_stage(e, "device_request"))?;
     eprintln!("请在浏览器完成飞书授权（{}秒有效）\n{}\n验证码 {}\n正在等待授权，Ctrl+C 可取消。",device.prompt.expires_in,device.prompt.verification_uri,device.prompt.user_code);
     let cancel=CancellationToken::new();
     let signal=cancel.clone();
@@ -106,6 +126,8 @@ mod tests {
     /// 不这样会怎样：新命令不可达或允许 App Secret 明文参数进入进程列表。
     #[test]
     fn login_is_reachable_and_secret_channels_are_exclusive() {
+        assert!(Cli::try_parse_from(["omy","remote","feishu","app-check","--app-id","cli_test","--app-secret-env","SECRET"]).is_ok(), "首次连接也必须可诊断而不授权");
+        assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--app-permissions-checked"]).is_ok(), "未知预检查需显式后台核对标记");
         assert!(Cli::try_parse_from(["omy","remote","feishu","check","fs-test"]).is_ok(), "诊断必须可脚本化");
         assert!(Cli::try_parse_from(["omy","remote","feishu","reauthorize","fs-test"]).is_ok(), "已有位置需要无秘密参数的重授权入口");
         assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--writable"]).is_ok(),"CLI 必须可达");

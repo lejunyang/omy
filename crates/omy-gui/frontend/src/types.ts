@@ -19,10 +19,12 @@ export interface FeishuLoginRequest {
   name: string;
   rootFolder: string;
   writable: boolean;
+  appPermissionsChecked?: boolean;
+  checkHandle?: string;
   placeId?: string;
 }
 export interface FeishuOAuthDiagnostic {
-  stage: 'device_request' | 'token_poll' | 'account' | 'save' | 'refresh';
+  stage: 'app_check' | 'device_request' | 'token_poll' | 'account' | 'save' | 'refresh';
   reason: 'access_denied' | 'expired_token' | 'cancelled' | 'invalid_grant' | 'invalid_client' | 'invalid_scope' | 'app_unavailable' | 'server_error' | 'unsupported_grant_type' | 'network_error' | 'response_invalid' | 'authentication_failed' | 'request_denied' | 'storage_error' | 'unsupported_token_type' | 'other';
   /** 0 表示没有收到 HTTP 响应或没有服务端数值码，不代表授权成功。 */
   code: number;
@@ -36,6 +38,19 @@ export interface FeishuPermissionIssue {
   permission_url: string | null;
   qr: QrMatrix | null;
   oauth_diagnostic?: FeishuOAuthDiagnostic;
+}
+export interface FeishuAppPreflight {
+  state: 'ready' | 'missing' | 'unavailable';
+  reason: string;
+  app_id: string;
+  requested_scopes: string[];
+  enabled_user_scopes: string[];
+  refresh_enabled: boolean | null;
+  app_status: number | null;
+  http_status: number;
+  code: number;
+  permission_url: string;
+  issue: FeishuPermissionIssue | null;
 }
 export interface FeishuPermissionReport {
   app_id: string;

@@ -39,6 +39,7 @@ async function invoke<T = unknown>(command: string, args?: Record<string, unknow
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
+  FeishuAppPreflight,
   FeishuLoginRequest,
   FeishuPermissionReport,
   FeishuPermissionIssue,
@@ -870,6 +871,7 @@ export const telegramTdataCheck = (path: any): Promise<any> => invoke('telegram_
  */
 export const telegramTdataImport = (path: any, passcode: any): Promise<any> => invoke('telegram_tdata_import', { path, passcode });
 
+export const feishuAppCheck = (request: FeishuLoginRequest): Promise<{handle:string;report:FeishuAppPreflight}> => invoke('feishu_app_check', { request });
 export const feishuLoginStart = (request: FeishuLoginRequest): Promise<FeishuLoginStarted> => invoke('feishu_login_start', { request });
 export const feishuLoginFinish = (handle: string): Promise<string> => invoke('feishu_login_finish', { handle });
 export const feishuLoginCancel = (handle: string): Promise<void> => invoke('feishu_login_cancel', { handle });
