@@ -416,7 +416,9 @@ omy remote <COMMAND>
 
 授权失败时，`--json` 返回 `FEISHU_OAUTH_FAILED`、退出码 1 和 `oauth_diagnostic`（`stage`、固定 `reason`、`http_status`、飞书数值 `code`），本机日志保留相同信息；服务端自由错误正文不回显。
 
-`omy remote feishu app-check --app-id <AppID> --app-secret-env <变量名>` 验证凭据并查询自身用户scope。返回0后检查 `state=ready/missing/unavailable`；缺scope仍可通过 `login` / `reauthorize` 生成设备链接，在飞书页开通并授权，停用应用阻止开始。新登录使用列目录/下载/上传/建目录/删除的细分范围，不请求旧drive umbrella；GUI/CLI共享策略。旧 `--app-permissions-checked` 保留兼容且隐藏。应用令牌遇 `invalid_scope / HTTP400 / 21001` 仅兼容一次公开旧凭据接口，令牌不落盘、不用于Drive；`offline_access` 经查询确认后才附加。
+`omy remote feishu permission-link --app-id <AppID> [--writable]` 只凭 App ID 输出一键开通链接与终端二维码，组合与 GUI「一键开通权限」相同：读取应用信息的 `application:application:self_manage` 加所选读写范围；`--json` 给出 `scopes` 与 `permission_url`。不需要 App Secret，也不发起授权。
+
+`omy remote feishu app-check --app-id <AppID> --app-secret-env <变量名>` 验证凭据并查询自身用户scope，逐项列出所需权限：✓ 已开通、✕ 未开通、? 查不到清单。返回0后检查 `state=ready/missing/unavailable`；缺scope仍可通过 `login` / `reauthorize` 生成设备链接，在飞书页开通并授权，停用应用阻止开始。新登录使用列目录/下载/上传/建目录/删除的细分范围，不请求旧drive umbrella；GUI/CLI共享策略。旧 `--app-permissions-checked` 保留兼容且隐藏。应用令牌遇 `invalid_scope / HTTP400 / 21001` 仅兼容一次公开旧凭据接口，令牌不落盘、不用于Drive；`offline_access` 经查询确认后才附加。
 
 `omy remote feishu check <位置>` 检查实际 API 授权并读取一页根目录（不创建测试文件）。完成诊断返回 0，脚本检查 `checks` / `directory_access` / `issue`，连接或登录失败返回非零。`--json` 保留结构；人类输出提供开通链接及终端二维码，不额外要求应用管理权限。
 

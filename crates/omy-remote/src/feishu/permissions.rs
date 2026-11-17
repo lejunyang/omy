@@ -79,6 +79,21 @@ pub const SELF_MANAGE: &str = "application:application:self_manage";
 pub fn setup_scopes(writable: bool) -> Vec<String> {
     std::iter::once(SELF_MANAGE.to_owned()).chain(login_scopes(writable)).collect()
 }
+/// 工作 scope 对应的操作名（list / download / …），给 CLI 逐项列出检查结果用。
+///
+/// GUI 的 `FeishuLoginDialog.vue` 里 `SCOPE_OPERATION` 是同一张表（前端拿不到 Rust 常量）。
+/// **新增工作 scope 时两边都要改**，漏了的那一侧会直接显示 scope 原文。
+pub fn operation_of(scope: &str) -> Option<&'static str> {
+    Some(match scope {
+        "space:document:retrieve" => "list",
+        "drive:file:download" => "download",
+        "drive:file:upload" => "upload",
+        "space:folder:create" => "create_dir",
+        "space:document:delete" => "delete",
+        "drive:drive.metadata:readonly" => "root_meta",
+        _ => return None,
+    })
+}
 pub(crate) fn allowed(scope: &str) -> bool {
     LIST.iter().chain(DOWNLOAD).chain(UPLOAD).chain(CREATE_DIR).chain(DELETE)
         .copied().chain(["offline_access", "drive:drive.metadata:readonly"]).any(|s| s == scope)

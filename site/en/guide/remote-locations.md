@@ -374,6 +374,8 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 | Capability | GUI | CLI |
 |---|---|---|
 | Feishu: own-app preflight, missing-scope blocking and scope-filtered authorization | Wired, live query pending | app-check / login / reauthorize, shared preflight |
+| Feishu: one-step permission link from App ID alone (including app-info management scope) | Wired, live account not tested | permission-link, shared link builder |
+| Feishu: automatic re-check when returning from the console | Wired | Not applicable: a terminal has no window focus; rerun app-check |
 | Feishu: granted-scope checks, permission link/QR, existing-location reauthorization | Wired, live account not tested | check / reauthorize, shared backend |
 | Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
 | Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |

@@ -30,7 +30,9 @@ let awaitingReturn = false;
 const canCheck = computed(() => !busy.value && (!!appCheck.value || !!props.placeId || (!!appId.value.trim() && !!appSecret.value)));
 const canStart = computed(() => !busy.value && !!appCheck.value && appCheck.value.report.reason !== 'app_unavailable');
 const ready = computed(() => appCheck.value?.report.state === 'ready');
-/** 工作权限逐项列出；`offline_access` 只决定能否长期保持登录，不进清单。 */
+/** 工作权限逐项列出；`offline_access` 只决定能否长期保持登录，不进清单。
+ *
+ * 与 omy-remote `permissions::operation_of`（CLI 用）是同一张表，**新增工作 scope 时两边都要改**。 */
 const SCOPE_OPERATION: Record<string, string> = {
   'space:document:retrieve': 'list',
   'drive:file:download': 'download',
