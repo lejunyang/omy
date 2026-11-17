@@ -70,6 +70,8 @@ export function errCode(e) {
 
 /** 列出一个目录的内容。目录 + 普通文件 + 加密文件，一次一层。 */
 export const browseDirectory = (dir: any): Promise<any> => invoke('browse_directory', { dir });
+/** 目录里改了后缀的加密文件路径；列目录本身只按 `.omy` 后缀识别，这一步在后台补上。 */
+export const probeDisguised = (dir: string): Promise<string[]> => invoke('probe_disguised', { dir });
 
 /** 侧栏的起点：常用目录与磁盘根。 */
 export const listPlaces = (): Promise<any> => invoke('list_places');

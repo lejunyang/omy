@@ -8,6 +8,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('./api.js', () => ({
   browseDirectory: vi.fn(),
+  probeDisguised: vi.fn(async () => []),
   scanDirectory: vi.fn(async () => []),
   configGet: vi.fn(async () => ({ ui: {} })),
   configSet: vi.fn(),
@@ -33,5 +34,31 @@ describe('navigate 竞态', () => {
     expect(state.cwd).toBe('/b');
     expect(state.entries.map((e) => e.path)).toEqual(['/b/x']);
     expect(state.busy).toBe(false);
+  });
+
+  it('列表到了就收起加载态，不等逐个读文件头的扫描', async () => {
+    vi.mocked(api.browseDirectory).mockResolvedValue([{ path: '/dl/a.zip', name: 'a.zip' }]);
+    let releaseScan: (v: any) => void = () => {};
+    vi.mocked(api.scanDirectory).mockImplementation(() => new Promise((r) => { releaseScan = r; }));
+    state.credentials = 1;
+    const done = navigate('/dl');
+    await vi.waitFor(() => expect(api.scanDirectory).toHaveBeenCalled());
+    expect(state.busy).toBe(false); // 否则大目录第一次进入时一直转圈，看起来像读不出来。
+    expect(state.entries.map((e) => e.path)).toEqual(['/dl/a.zip']);
+    releaseScan([]);
+    await done;
+    state.credentials = 0;
+  });
+
+  it('后台补查到的伪装密文改标为加密，并去掉按后缀猜的预览', async () => {
+    vi.mocked(api.browseDirectory).mockResolvedValue([
+      { path: '/p/photo.jpg', name: 'photo.jpg', is_encrypted: false, preview: 'image', mime: 'image/jpeg' },
+      { path: '/p/real.jpg', name: 'real.jpg', is_encrypted: false, preview: 'image', mime: 'image/jpeg' },
+    ]);
+    vi.mocked(api.probeDisguised).mockResolvedValue(['/p/photo.jpg']);
+    await navigate('/p');
+    await vi.waitFor(() => expect(state.entries[0].is_encrypted).toBe(true));
+    expect(state.entries[0].preview).toBeNull(); // 当图片预览只会显示损坏。
+    expect(state.entries[1].is_encrypted).toBe(false); // 不能连带误标普通文件。
   });
 });

@@ -210,6 +210,7 @@ export function installMockIpc(): void {
       case 'storage_access': return { granted: true, mode: 'not-applicable' };
       case 'list_places': return places;
       case 'browse_directory': return delay(listDir(args?.dir || ROOT));
+      case 'probe_disguised': return [];
       case 'parent_of': {
         const d: string = args?.path || '';
         if (d === ROOT || !d.startsWith(ROOT)) return null;

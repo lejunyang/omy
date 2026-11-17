@@ -256,6 +256,7 @@ pub fn run() {
             commands::pick_folder,
             commands::pick_files,
             browse::browse_directory,
+            browse::probe_disguised,
             browse::list_places,
             browse::parent_of,
             storage::storage_access,

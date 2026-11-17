@@ -906,13 +906,34 @@ export async function navigate(dir) {
     // 进磁盘目录就意味着不在容器里了。不清的话面包屑会同时显示
     // 磁盘路径和容器层级，点哪个都对不上
     state.container = null;
-    await refreshKnown();
     schedulePersistLastDir(dir);
+    // 列表已经可用，先收起加载态。下面两步都要逐个打开文件读头部：大目录第一次
+    // 进入时（系统缓存还是冷的、杀毒软件逐个扫描刚被打开的压缩包和安装包）
+    // 会花上好几秒，以前整个过程都挂着转圈，用户以为目录读不出来。
+    state.busy = false;
+    void markDisguised(dir, stale);
+    await refreshKnown();
   } catch (e) {
     if (stale()) return;
     state.error = i18n.te(api.errCode(e), i18n.t('errors.load_failed'));
   } finally {
     if (!stale()) state.busy = false;
+  }
+}
+
+/** 第二阶段：找出改了后缀伪装的加密文件。
+ *
+ * 后端列目录只按 `.omy` 后缀读头部，其余文件在这里于后台补查，查到的改标为
+ * 加密并去掉按后缀猜的预览类别（伪装成 .jpg 的密文当图片预览只会显示损坏）。 */
+async function markDisguised(dir: string, stale: () => boolean) {
+  const paths: string[] = await api.probeDisguised(dir).catch(() => []);
+  if (stale() || !paths.length) return;
+  const hit = new Set(paths);
+  for (const e of state.entries) {
+    if (!hit.has(e.path)) continue;
+    e.is_encrypted = true;
+    e.preview = null;
+    e.mime = null;
   }
 }
 

@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('./api.js', () => ({
   lock: vi.fn(),
   browseDirectory: vi.fn(),
+  probeDisguised: vi.fn(async () => []),
   remotePlaceList: vi.fn(),
   virtualPlaces: vi.fn(),
   deviceStatus: vi.fn(),

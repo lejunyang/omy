@@ -223,10 +223,13 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase());
 
-        // 判断是不是加密文件：读文件头，不看后缀。
-        // 用户可能把 .omy 改名成 .jpg 做伪装，也可能有别的 .omy 文件
-        // 其实不是我们的格式
-        let encrypted = probe_encrypted(&path);
+        // 这里只给 `.omy` 读头部：别的 .omy 文件可能不是我们的格式，必须读头确认。
+        //
+        // 改了后缀伪装的密文（.omy 改成 .jpg）交给 `probe_disguised` 在后台补查。
+        // 以前每个文件都在这里打开读头：「下载」这类几百个文件、满是压缩包和
+        // 安装包的目录，第一次进入时系统缓存是冷的、杀毒软件还要逐个扫描刚被打开
+        // 的文件，整个列目录要转好几秒。
+        let encrypted = has_omy_ext(&path) && probe_encrypted(&path);
 
         // 登记 token。加密文件也登记：「在文件管理器中显示」对它
         // 同样适用，那个操作不需要解密。
@@ -275,6 +278,43 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
     annotate_tree_names(&mut dirs, root, state);
 
     Ok(dirs)
+}
+
+/// 后缀是不是 `.omy`（不分大小写）。列目录只对这类文件同步读头部。
+fn has_omy_ext(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("omy"))
+}
+
+/// 第二阶段：找出目录里改了后缀的加密文件，返回它们的路径。
+///
+/// 与 `browse_directory` 分开调用，前端先显示列表再等这一步，慢也不挡浏览。
+/// 只看当前一层，与列目录的范围一致。
+///
+/// # Errors
+///
+/// - `not_a_directory`：路径不是目录
+#[tauri::command]
+pub async fn probe_disguised(dir: String) -> CmdResult<Vec<String>> {
+    let root = PathBuf::from(&dir);
+    if !root.is_dir() {
+        return Err(CmdError::code("not_a_directory"));
+    }
+    tauri::async_runtime::spawn_blocking(move || disguised_in(&root))
+        .await
+        .map_err(|_| CmdError::code("internal"))
+}
+
+fn disguised_in(root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|item| item.metadata().is_ok_and(|m| m.is_file()))
+        .map(|item| item.path())
+        // .omy 已在列目录时判过，这里不重复打开
+        .filter(|path| !has_omy_ext(path) && probe_encrypted(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// 读文件头判断是不是本应用的加密文件。
@@ -859,6 +899,27 @@ mod tests {
         #[cfg(not(windows))]
         let root = "/";
         assert!(parent_of(String::from(root)).is_none());
+    }
+
+    /// 不这样会怎样：列目录改成只按后缀读头后，伪装成 .jpg 的密文就被当成普通图片
+    /// 预览（显示损坏），而用户以为加密文件丢了。
+    #[test]
+    fn disguised_ciphertext_found_in_second_phase_only() {
+        let dir = std::env::temp_dir().join(format!("omy-disguise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let mut head = omy_core::header::MAGIC_FILE.to_vec();
+        head.extend((0..56).map(|i| (i as u8).wrapping_mul(13)));
+        std::fs::write(dir.join("photo.jpg"), &head).expect("写伪装密文");
+        std::fs::write(dir.join("real.omy"), &head).expect("写正常密文");
+        std::fs::write(dir.join("plain.jpg"), b"plain jpeg bytes").expect("写普通文件");
+        std::fs::create_dir_all(dir.join("sub.jpg")).expect("同名目录");
+
+        let found = disguised_in(&dir);
+        assert_eq!(found.len(), 1, "只报伪装的那一个，.omy 已在列目录时判过，目录和普通文件不算：{found:?}");
+        assert!(found[0].ends_with("photo.jpg"));
+        assert!(has_omy_ext(&dir.join("x.OMY")), "后缀判断要不分大小写，否则大写后缀的密文两阶段都漏掉");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

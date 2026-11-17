@@ -190,9 +190,13 @@ export async function refreshKnown() {
     state.known = {};
     return;
   }
+  const dir = state.cwd;
   try {
     // scan_directory 会把结果存进后端状态，预览时按 id 取
-    const files = await api.scanDirectory(state.cwd, false);
+    const files = await api.scanDirectory(dir, false);
+    // 列目录不再等这次扫描（navigate 先收起加载态），扫描期间用户可能已经进了
+    // 别的目录：旧结果不能覆盖新目录的索引
+    if (state.cwd !== dir) return;
     const map = {};
     for (const f of files) map[f.path] = f;
     state.known = map;
