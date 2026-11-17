@@ -8,7 +8,9 @@
 import { ref, computed, onMounted, watch } from 'vue';
 import * as i18n from '../i18n';
 import * as api from '../api';
-import type { FileKeyInfo, PasswordManagerCredential } from '../types';
+import type { PasswordManagerCredential } from '../types';
+import PublicKeyPicker from './PublicKeyPicker.vue';
+import { refreshFileKeys } from '../file-keys';
 import VideoDialog from './VideoDialog.vue';
 
 const props = defineProps({
@@ -23,12 +25,10 @@ const emit = defineEmits(['cancel', 'submit', 'password-manager', 'clear-passwor
 
 const password = ref('');
 const password2 = ref('');
-const availableKeys = ref<FileKeyInfo[]>([]);
-const selectedPublicKeys = ref<string[]>([]);
-const extraPublicKey = ref('');
-const publicKeys = computed(() => [...new Set([...selectedPublicKeys.value, ...extraPublicKey.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)])]);
+/** 除密码外还能用私钥打开的公钥。选择器保证不重复、不超过 8 个。 */
+const publicKeys = ref<string[]>([]);
 const publicOnly = computed(() => !props.managerCredential && !password.value && publicKeys.value.length > 0);
-onMounted(() => api.fileKeyList().then((keys) => { availableKeys.value = keys; }).catch(() => {}));
+onMounted(() => refreshFileKeys().catch(() => {}));
 /** `encrypt` / `keep_ext` / `plain` */
 const filenameMode = ref('encrypt');
 const compress = ref(true);
@@ -254,19 +254,6 @@ function submit() {
 
       <div class="hr"></div>
 
-      <div class="field public-key-access">
-        <div class="flabel">{{ i18n.t('file_keys.access') }}</div>
-        <div class="fhint">{{ i18n.t('file_keys.encrypt_hint') }}</div>
-        <label v-for="key in availableKeys" :key="key.id" class="chk">
-          <input v-model="selectedPublicKeys" type="checkbox" :value="key.public_key" data-fk="select-public" />
-          {{ key.name }}
-        </label>
-        <textarea v-model="extraPublicKey" data-fk="extra-public" rows="2" spellcheck="false" :placeholder="i18n.t('file_keys.paste_public')" />
-        <div class="fhint">{{ publicKeys.length }} / 8</div>
-        <div v-if="publicKeys.length > 8" class="ferr">{{ i18n.t('file_keys.limit') }}</div>
-        <div v-if="publicOnly" class="warnbox">{{ i18n.t('file_keys.keep_original') }}</div>
-      </div>
-
       <div v-if="passwordManager" class="field">
         <div class="flabel">{{ i18n.t('password_manager.key_source') }}</div>
         <button type="button" class="btn wide" data-sf="pm_encrypt" @click="$emit('password-manager')">
@@ -296,6 +283,13 @@ function submit() {
         <label class="flabel" for="e-pass2">{{ i18n.t('encrypt.password_again') }}</label>
         <input id="e-pass2" v-model="password2" type="password" autocomplete="new-password" />
         <div v-if="mismatch" class="ferr">{{ i18n.t('encrypt.password_mismatch') }}</div>
+      </div>
+
+      <div class="field public-key-access">
+        <div class="flabel">{{ i18n.t('file_keys.who_can_open') }}</div>
+        <PublicKeyPicker v-model="publicKeys" />
+        <div class="fhint">{{ i18n.t('file_keys.encrypt_hint') }}</div>
+        <div v-if="publicOnly" class="warnbox">{{ i18n.t('file_keys.keep_original') }}</div>
       </div>
 
       <!-- 高级选项默认收起：密码管理方式、文件名、压缩、缩略图、分块、强度都有

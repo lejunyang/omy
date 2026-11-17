@@ -25,7 +25,8 @@ import { isMobile } from '../viewport';
 import { isAndroid, registerMobileBack } from '../mobile-platform';
 import { setAccent, setTheme } from '../theme';
 import AccentPicker from './AccentPicker.vue';
-import FileKeysPanel from './FileKeysPanel.vue';
+import FileKeysDialog from './FileKeysDialog.vue';
+import { fileKeys, refreshFileKeys } from '../file-keys';
 import * as api from '../api';
 import { state, setNotice, reloadRemotePlaces } from '../store';
 
@@ -175,12 +176,21 @@ const CACHE_LIMITS = [
 /** 自动锁定的可选值（秒）。0 表示从不。 */
 const LOCK_OPTIONS = [0, 300, 600, 1800, 3600];
 
+/** 公私钥管理单独成对话框：设置页只放一行摘要，保持与其它设置行一致的布局 */
+const showFileKeys = ref(false);
+const fileKeySummary = computed(() => {
+  const pairs = fileKeys.value.filter((k) => k.has_private_key).length;
+  return i18n.t('file_keys.summary', { pairs, publics: fileKeys.value.length - pairs });
+});
+
 onMounted(async () => {
   try {
     const [c, p] = await Promise.all([api.configGet(), api.configPaths()]);
     cfg.value = c;
     paths.value = p;
     await dkRefresh();
+    // 摘要读不出来不影响其它设置；打开管理对话框时会再读一次并显示错误
+    void refreshFileKeys().catch(() => {});
   } catch (e) {
     error.value = i18n.te(api.errCode(e), 'settings.load_failed');
   } finally {
@@ -967,7 +977,16 @@ async function openLogDir() {
 
           <!-- 安全 -->
           <template v-else-if="(isMobile ? mobilePane : pane) === 'security'">
-            <FileKeysPanel />
+            <div class="row">
+              <label class="lb">{{ i18n.t('file_keys.title') }}</label>
+              <div class="fld">
+                <div>{{ fileKeySummary }}</div>
+                <button type="button" class="btn small" data-sf="file_keys" @click="showFileKeys = true">
+                  {{ i18n.t('file_keys.manage') }}
+                </button>
+                <div class="desc">{{ i18n.t('file_keys.settings_desc') }}</div>
+              </div>
+            </div>
             <div class="row">
               <label class="lb">{{ i18n.t('settings.auto_lock') }}</label>
               <div class="fld">
@@ -1260,6 +1279,7 @@ async function openLogDir() {
         </button>
       </nav>
     </div>
+    <FileKeysDialog v-if="showFileKeys" @close="showFileKeys = false" />
   </div>
 </template>
 

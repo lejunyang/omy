@@ -38,8 +38,8 @@ Everything travels over the custom `omystream://` protocol, so plaintext is neve
 | Decrypt / restore | Restore one or many to a chosen location |
 | Browse | Mixed listing of plain files and `.omy`, with lock state visible |
 | Preview and playback | Video seeking, volume, speed, 10-second jumps and mobile press-to-speed-up; images, audio and text inline; arrow keys, the side buttons or a horizontal swipe flip to the previous / next file in the folder; images support pinch zoom, double-click zoom and Ctrl + wheel |
-| Password management | Add slots, change passwords, re-encrypt; Key access reads/replaces public keys for a file or tree |
-| Public/private keys | Generate pairs, save public keys, load private keys and import/export password-protected backups under Security settings; select public keys in the encrypt dialog |
+| Password management | Add slots, change passwords, re-encrypt; **Also openable with private keys** lists and edits a file's or tree's public keys |
+| Public & private keys | **Manage** under Security settings: create pairs, save others' public keys, load private keys, import/export password-protected backups; pick public keys in the encrypt dialog |
 | Drag to encrypt (desktop) | Drag files from one folder in your system file manager onto the window: omy opens that folder, selects them and shows the encrypt dialog |
 | Keyboard (desktop) | Arrow keys move the current item, Shift + arrows or Shift + click selects a range; Enter opens, Delete moves to trash, Shift + Delete deletes permanently (with confirmation), F2 renames, Esc closes the topmost dialog or preview |
 | Sorting | Sort by name, size, modified time or type (folders always first); click a column header in list view; the choice is remembered on this device |

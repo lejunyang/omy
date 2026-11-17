@@ -6,7 +6,7 @@ title: Encrypt and decrypt
 
 ## Public-key encryption
 
-**Key access** in the encrypt dialog, or `--public-key` / `--public-key-file` in the CLI, adds public keys alongside a password. `--no-password` enables public-key-only encryption. Standalone files, `container` and `tree` all work without holding a private key on the encrypting device. Public-key-only mode keeps originals; verify private-key decryption before removing them. See [Public/private keys](passwords.md#public-private-keys-and-key-access).
+**Also openable with private keys** in the encrypt dialog, or `--public-key` / `--public-key-file` in the CLI, adds public keys alongside a password. `--no-password` enables public-key-only encryption. Standalone files, `container` and `tree` all work without holding a private key on the encrypting device. Public-key-only mode keeps originals; verify private-key decryption before removing them. See [Public/private keys](passwords.md#public-private-keys-and-key-access).
 
 ## Choosing a cipher
 

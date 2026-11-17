@@ -34,7 +34,7 @@ The reason: command line arguments are visible to other users on the machine and
 
 Share a public key with someone encrypting files for you; keep the private key yourself to open them. Standalone files, directory containers and encrypted trees all work. Each object supports **8 public-key access entries**, separate from its original 8 password/device/recovery slots. There is no global limit of 8 saved key pairs.
 
-In the GUI, **Settings → Security & passwords → Public / private keys** generates pairs, saves public keys and imports/exports private-key backups. Load a private key before browsing. Preview, thumbnails and seeking keep using the same chunked access path. **Key access** in the encrypt dialog selects saved keys or accepts pasted public keys, one per line. A blank password enables public-key-only encryption and always keeps originals.
+In the GUI, **Settings → Security → Public & private keys → Manage** has two groups. **My key pairs** creates pairs (prompting you to back up the private key right away), copies the public key to share, loads private keys, and exports or imports backups. **Public keys** stores keys others send you, with the format checked as you paste. Lists show only names and an 8-digit fingerprint, not the full key text. Load a private key before browsing. Preview, thumbnails and seeking keep using the same chunked access path. In the encrypt dialog, **Also openable with private keys** uses **Add** to pick saved public keys, or **Add public key…** right in the menu, which selects the key once saved; up to 8. A blank password enables public-key-only encryption and always keeps originals.
 
 ```bash
 omy key pair generate personal
@@ -56,7 +56,7 @@ Private keys are encrypted in configuration; the local credential store holds th
 
 ### Change an object's public-key access
 
-Select an unlocked encrypted file or tree in the GUI and use **Key access** inside the password-management dialog. The CLI offers the same operations:
+Select an unlocked encrypted file or tree in the GUI; **Also openable with private keys** in the password-management dialog lists the current public keys right away. Add or remove keys, then choose **Save**; removing asks for confirmation because existing copies cannot be revoked. The CLI offers the same operations:
 
 ```bash
 omy key access file.omy --list --private-key <current-fingerprint>
