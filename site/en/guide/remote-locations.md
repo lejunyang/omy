@@ -180,6 +180,8 @@ omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET 
 
 ### Authorization failure diagnostics
 
+If the authorization page says the current account cannot use the app and lists every permission as "cannot be granted", first confirm the app has a published version under **Version Management & Release** whose availability includes the account, and that it was approved (sensitive scopes need an organization admin). These are known prerequisites but **not confirmed to be the only cause**: the same message has been seen with all of them met, so keep the step and error code from the authorization dialog when troubleshooting. Reading **My Space** requires user identity; app identity cannot read personal Drive files. Both GUI and CLI show this hint on `access_denied`.
+
 The dialog shows the failed step, a brief reason, and the Feishu error code. `invalid_scope` includes the requested scopes. Official fixed token `status_message` values distinguish no authorizable scopes, pending scope adaptation, an app-owner requirement, and pending review; unknown text remains access_denied. Code 20096 alone is not used to guess a cause. Logs and CLI JSON retain safe classifications and stage/HTTP/code without secrets or free-text responses.
 
 CLI authorization failures exit 1 with `FEISHU_OAUTH_FAILED` and `oauth_diagnostic`. A live attempt recorded `token_poll / access_denied / 400 / 20096`; the first-connection fixes still require live-account acceptance.

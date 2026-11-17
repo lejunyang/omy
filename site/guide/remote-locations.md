@@ -182,6 +182,8 @@ omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET 
 
 授权框显示失败步骤、简短原因和飞书错误码。`invalid_scope` 提供带本次范围的开通入口；token响应中的官方固定 `status_message` 分为无可授权范围、待权限适配、需应用所有者、待审核，未知消息使用access_denied。20096本身不推测原因。日志和CLI JSON保留安全分类与stage/HTTP/code，自由正文和秘密不输出。
 
+如果授权页显示「当前账号无法使用」并列出全部「无法授予的权限」，先确认应用已在开发者后台「版本管理与发布」发布、可用范围包含当前账号且审核通过（敏感权限由企业管理员审核）。这几项是已知前提，但**尚未确认是唯一原因**：已有满足这些条件后仍出现同样提示的记录，排查时请保留授权框里的阶段和错误码。读取「我的空间」必须用用户身份，应用身份读不到个人云盘文件。GUI 与 CLI 在 `access_denied` 时都会给出这条提示。
+
 CLI 授权失败退出1，`FEISHU_OAUTH_FAILED` 的 `oauth_diagnostic` 可用于排查。已有真实尝试记录 `token_poll / access_denied / 400 / 20096`，当前首接入修复还需真实账号验收。
 
 ### 权限检查与开通入口
