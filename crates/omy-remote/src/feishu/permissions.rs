@@ -26,7 +26,7 @@ impl std::fmt::Display for PermissionIssue {
         let message = match self.kind {
             PermissionKind::ApplicationScope => "飞书应用缺少 API 权限，请开通并完成必要的发布/审核后重新授权",
             PermissionKind::AuthorizationScope => "飞书当前登录未获得所需权限，请检查应用开通状态并重新授权",
-            PermissionKind::Resource => "飞书拒绝访问此文件或文件夹，请检查当前用户的资源权限或企业安全策略；这不是已确认的应用权限缺失",
+            PermissionKind::Resource => "此账号无权访问该文件或文件夹，请检查分享权限或企业安全策略",
         };
         write!(f, "{message}")?;
         if !self.required_any.is_empty() { write!(f, "；所需权限（任一即可）：{}", self.required_any.join(", "))?; }
@@ -59,13 +59,34 @@ pub const DOWNLOAD: &[&str] = &["drive:drive", "drive:drive:readonly", "drive:fi
 pub const UPLOAD: &[&str] = &["drive:drive", "drive:file", "drive:file:upload"];
 pub const CREATE_DIR: &[&str] = &["drive:drive", "space:folder:create"];
 pub const DELETE: &[&str] = &["drive:drive", "space:document:delete"];
-fn allowed(scope: &str) -> bool {
+pub const ROOT_META: &[&str] = &["drive:drive", "drive:drive.metadata:readonly"];
+/// 新登录只申请操作级权限，旧大范围权限仅用于已存登录态的兼容检查。
+/// 根目录上传还会读取根 token，因此可写登录携带该接口要求的元数据权限。
+pub const READ_LOGIN: &[&str] = &["space:document:retrieve", "drive:file:download"];
+pub const WRITE_LOGIN: &[&str] = &["space:document:retrieve", "drive:file:download", "drive:file:upload", "space:folder:create", "space:document:delete", "drive:drive.metadata:readonly"];
+pub fn login_scopes(writable: bool) -> Vec<String> {
+    (if writable { WRITE_LOGIN } else { READ_LOGIN }).iter().map(|s| (*s).to_owned()).collect()
+}
+/// 读取自身应用权限清单所需的应用身份权限。
+///
+/// 只能出现在「去开发者后台开通」的链接里，绝不能进用户 OAuth 请求：
+/// `allowed` 同时把关设备授权的 scope，那里放进它就成了替用户申请管理应用的权限。
+pub const SELF_MANAGE: &str = "application:application:self_manage";
+/// 首次接入一键开通的完整组合：先让检查本身能读清单，再是工作权限。
+///
+/// 缺了 SELF_MANAGE，检查永远停在「无法查询」，而开通链接里又没有它，
+/// 用户只能自己去后台搜这个权限名。
+pub fn setup_scopes(writable: bool) -> Vec<String> {
+    std::iter::once(SELF_MANAGE.to_owned()).chain(login_scopes(writable)).collect()
+}
+pub(crate) fn allowed(scope: &str) -> bool {
     LIST.iter().chain(DOWNLOAD).chain(UPLOAD).chain(CREATE_DIR).chain(DELETE)
         .copied().chain(["offline_access", "drive:drive.metadata:readonly"]).any(|s| s == scope)
 }
 fn clean_scopes<'a>(scopes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut clean = Vec::new();
-    for s in scopes.into_iter().take(64).filter(|s| allowed(s)) {
+    // 链接白名单比 OAuth 白名单多一个 SELF_MANAGE：它只用于引导开通，不用于登录
+    for s in scopes.into_iter().take(64).filter(|s| allowed(s) || *s == SELF_MANAGE) {
         if !clean.iter().any(|v| v == s) { clean.push(s.to_owned()); }
     }
     clean
@@ -95,8 +116,11 @@ pub fn require(tokens: &Tokens, app_id: &str, scopes: &[&str]) -> Result<()> {
     if has_any(tokens, scopes) { Ok(()) } else { Err(PermissionIssue::new(PermissionKind::AuthorizationScope, app_id, scopes).error()) }
 }
 pub fn require_login(tokens: &Tokens, app_id: &str, writable: bool) -> Result<()> {
-    // 登录只检查本产品申请的工作模式。offline_access 缺失仅提示，不阻止有效期内使用。
-    require(tokens, app_id, if writable { &["drive:drive"] } else { &["drive:drive", "drive:drive:readonly"] })
+    // 工作模式按接口组合检查，细分权限必须全部覆盖；旧已授予大scope仍按原接口规则兼容。
+    // offline_access 只决定能否刷新，不阻止有效期内使用。
+    for scopes in [LIST, DOWNLOAD] { require(tokens, app_id, scopes)?; }
+    if writable { for scopes in [UPLOAD, CREATE_DIR, DELETE] { require(tokens, app_id, scopes)?; } }
+    Ok(())
 }
 pub fn report(tokens: &Tokens, app_id: &str, root: &str, writable: bool) -> PermissionReport {
     let checks = [("list", LIST), ("download", DOWNLOAD), ("upload", UPLOAD), ("create_dir", CREATE_DIR), ("delete", DELETE)]
@@ -135,6 +159,30 @@ mod tests {
         let r = report(&tokens("space:document:retrieve drive:file:download"),"cli_test","folder",false);
         assert!(r.checks.iter().filter(|c| c.operation == "list" || c.operation == "download").all(|c| c.granted), "公开替代 scope 是或关系");
         assert!(!r.checks.iter().find(|c| c.operation == "upload").expect("上传项").granted && !r.refresh_granted, "下载权限不能自动扩大成上传");
+    }
+    /// 不这样会怎样：开通链接丢掉管理权限，检查永远停在「无法查询」，用户只能手动去后台搜权限名；
+    /// 或者管理权限混进用户授权白名单，设备授权替用户申请了管理应用的权限。
+    #[test]
+    fn self_manage_only_in_console_link() {
+        let url = permission_url("cli_test", &setup_scopes(true)).expect("链接");
+        let q: String = url::Url::parse(&url).expect("url").query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).expect("q");
+        assert!(q.split(',').any(|s| s == SELF_MANAGE), "一键开通必须带上清单查询权限");
+        assert!(WRITE_LOGIN.iter().all(|s| q.split(',').any(|v| v == *s)), "一键开通必须同时带上全部工作权限");
+        assert!(!allowed(SELF_MANAGE), "管理权限不能进入用户 OAuth 白名单");
+    }
+    /// 不这样会怎样：改细分scope后登录仍强制旧drive umbrella，或缺某一操作也声称全可写。
+    #[test]
+    fn login_accepts_operation_sets_without_legacy_umbrella() {
+        let full=login_scopes(true);
+        assert!(require_login(&tokens(&full.join(" ")),"cli_test",true).is_ok(),"新权限组合应能登录可写位置");
+        let read=login_scopes(false);
+        assert!(require_login(&tokens(&read.join(" ")),"cli_test",false).is_ok(),"两个读取scope必须足够只读登录");
+        assert!(require_login(&tokens(&read.join(" ")),"cli_test",true).is_err(),"只读组合不能误给可写");
+        for required in READ_LOGIN.iter().chain(WRITE_LOGIN.iter().filter(|s|!ROOT_META.contains(s))) {
+            let partial=full.iter().filter(|s|s.as_str()!=*required).cloned().collect::<Vec<_>>().join(" ");
+            assert!(require_login(&tokens(&partial),"cli_test",true).is_err(),"工作组合每个操作都应检查，不能只看list成功");
+        }
+        assert!(require_login(&tokens("drive:drive"),"cli_test",true).is_ok(),"旧已授权登录态仍兼容");
     }
     /// 不这样会怎样：99991679 被误认为资源或应用缺 scope，错指引到开通权限。
     #[test]

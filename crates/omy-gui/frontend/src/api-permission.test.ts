@@ -9,6 +9,11 @@ const issue={kind:'application_scope' as const,app_id:'cli_test',required_any:['
 const error={code:'feishu_permission_required',params:{permission_issue:issue}};
 beforeEach(()=>{h.invoke.mockReset();permissionDialog.value=null;});
 describe('IPC权限恢复统一入口',()=>{
+  it('初填权限范围只传工作模式，由Rust统一生成',async()=>{
+    h.invoke.mockResolvedValue(undefined);
+    await api.feishuPermissionOpen('cli_test',[],true);
+    expect(h.invoke).toHaveBeenCalledWith('feishu_permission_open',{appId:'cli_test',scopes:[],writable:true,checkHandle:null}); // 前端不能重复维护scope组合而落后后端。
+  });
   it('普通操作保留原始错误并打开当前应用恢复入口',async()=>{
     h.invoke.mockRejectedValue(error);
     await expect(api.remoteEffectiveCaps('fs-test','')).rejects.toEqual(error); // 调用方仍需处理失败，不能把诊断变成功。

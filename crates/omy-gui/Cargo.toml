@@ -71,6 +71,8 @@ tokio-util = { workspace = true }
 # 设备库密码留在会话里以免反复询问，Drop 时必须抹掉
 zeroize = { workspace = true }
 uuid = { workspace = true }
+# 所有平台共用官方 HTTPS 边界，不能由系统命令接受任意协议或本地路径。
+url = "2.5"
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -87,9 +89,9 @@ todo                    = "warn"
 unimplemented           = "warn"
 
 [target.'cfg(windows)'.dependencies]
-# HTTPS 链接查询系统默认浏览器并直接启动，不把长查询串交给 Explorer 解析。
-# 仅 Rust 可调用，不向 WebView 开放通用 URL/路径启动权限。
-webbrowser = { version = "=1.2.7", features = ["hardened"] }
+# 原生 ShellExecute 按 HTTPS 关联调度并请求显示；不把复杂链接交给 Explorer 或命令字符串。
+# 仅 Rust 可调用，启动前严格校验官方域名，不开放通用 URL/路径启动权限。
+opener = "=0.9.0"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # 「移到回收站」：原生回收站 API 的跨平台封装。

@@ -877,7 +877,8 @@ export const feishuLoginFinish = (handle: string): Promise<string> => invoke('fe
 export const feishuLoginCancel = (handle: string): Promise<void> => invoke('feishu_login_cancel', { handle });
 export const onFeishuPermission = (handler: (payload: { issue: FeishuPermissionIssue; placeId?: string }) => void): Promise<() => void> => listen('feishu://permission', e => handler(e.payload as { issue: FeishuPermissionIssue; placeId?: string }));
 export const feishuPermissionCheck = (placeId: string): Promise<FeishuPermissionReport> => invoke('feishu_permission_check', { placeId });
-export const feishuPermissionOpen = (appId: string, scopes: string[]): Promise<void> => invoke('feishu_permission_open', { appId, scopes });
+/** 有 `checkHandle` 时后端直接打开检查结果算好的链接（含是否需要管理权限），前端不再自拼 scope。 */
+export const feishuPermissionOpen = (appId: string, scopes: string[], writable?: boolean, checkHandle?: string): Promise<void> => invoke('feishu_permission_open', { appId, scopes, writable, checkHandle: checkHandle ?? null });
 export const feishuAuthorizationOpen = (handle: string): Promise<void> => invoke('feishu_authorization_open', { handle });
 
 /** 开始扫码登录。代理由后端统一按全局设置解析。 */

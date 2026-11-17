@@ -8,8 +8,6 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{Error, Result};
 
-pub const READ_SCOPE: &str = "drive:drive:readonly offline_access";
-pub const WRITE_SCOPE: &str = "drive:drive offline_access";
 const MAX_JSON: usize = 256 * 1024;
 
 /// 仅包含固定阶段、白名单原因与数值码，服务端 error_description 不进入日志或 IPC。
@@ -22,7 +20,7 @@ pub struct OAuthFailure {
 }
 impl std::fmt::Display for OAuthFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f,"飞书授权流程失败（阶段 {}，原因 {}，HTTP {}，代码 {}）；这不是已确认的云盘资源权限不足",self.stage,self.reason,self.http_status,self.code)
+        write!(f,"飞书请求失败（阶段 {}，原因 {}，HTTP {}，代码 {}）",self.stage,self.reason,self.http_status,self.code)
     }
 }
 
@@ -102,6 +100,7 @@ pub struct DeviceAuthorization {
     pub prompt: DevicePrompt,
     device_code: Zeroizing<String>,
     deadline: tokio::time::Instant,
+    requested_scopes: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -125,17 +124,40 @@ impl OAuthClient {
 
     /// 只获取应用身份凭据用于查询应用开通状态，不请求用户登录、不访问云盘。
     pub(crate) async fn application_token(&self, app: &AppCredentials) -> Result<Tokens> {
-        self.token(&[("grant_type","client_credentials"),("client_id",&app.app_id),("client_secret",&app.app_secret)],"app_check").await.map_err(|e|at_stage(e,"app_check"))?.into_tokens("app_check")
+        let result=self.token(&[("grant_type","client_credentials"),("client_id",&app.app_id),("client_secret",&app.app_secret)],"app_check").await.map_err(|e|at_stage(e,"app_check"))?.into_tokens("app_check");
+        match result {
+            // 真实应用返回invalid_scope/HTTP400/21001，使后续清单查询无法执行。
+            // 仅此确定失败尝试公开的旧应用凭据接口；用户授权/刷新绝不回退或重放。
+            Err(Error::FeishuOAuth(ref diagnostic)) if diagnostic.reason=="invalid_scope" && diagnostic.code==21001 && diagnostic.http_status==400 => self.legacy_application_token(app).await,
+            other => other,
+        }
+    }
+    async fn legacy_application_token(&self, app: &AppCredentials) -> Result<Tokens> {
+        #[derive(Serialize)]
+        struct Request<'a> { app_id: &'a str, app_secret: &'a str }
+        let response=self.http.post(format!("{}/open-apis/auth/v3/tenant_access_token/internal",self.api))
+            .header(reqwest::header::CONTENT_TYPE,"application/json; charset=utf-8")
+            // 借用输入凭据，避免为临时JSON值再复制一份无法清零的App Secret。
+            .json(&Request {app_id:&app.app_id,app_secret:&app.app_secret})
+            .send().await.map_err(|e|at_stage(network(e),"app_check"))?;
+        let (status,bytes)=response_bytes(response,MAX_JSON).await.map_err(|e|at_stage(e,"app_check"))?;
+        let mut data: LegacyAppToken=serde_json::from_slice(&bytes).map_err(|_|at_stage(protocol(),"app_check"))?;
+        if !status.is_success() || data.code!=0 {return Err(oauth_error("app_check",status.as_u16(),data.code,None));}
+        let ttl=data.expire.filter(|n|*n>0).ok_or_else(||at_stage(protocol(),"app_check"))?;
+        if data.tenant_access_token.is_empty() || data.tenant_access_token.len()>65536 {return Err(at_stage(protocol(),"app_check"));}
+        Ok(Tokens {access_token:std::mem::take(&mut data.tenant_access_token),refresh_token:None,
+            expires_at:now().checked_add(ttl).ok_or_else(||at_stage(protocol(),"app_check"))?,refresh_expires_at:None,scope:String::new()})
     }
 
     pub async fn begin(&self, app: &AppCredentials, writable: bool) -> Result<DeviceAuthorization> {
-        self.begin_with_scope(app, if writable {WRITE_SCOPE} else {READ_SCOPE}).await
+        self.begin_with_scope(app, &super::permissions::login_scopes(writable).join(" ")).await
     }
     /// scope 只能来自本产品工作模式或已验证的预检查结果，拒绝任意扩权输入。
     pub async fn begin_with_scope(&self, app: &AppCredentials, scope: &str) -> Result<DeviceAuthorization> {
         let scopes: Vec<_> = scope.split_ascii_whitespace().collect();
-        if scopes.is_empty() || scopes.len()>2 || !scopes.iter().all(|s|matches!(*s,"drive:drive"|"drive:drive:readonly"|"offline_access"))
-            || !scopes.iter().any(|s|matches!(*s,"drive:drive"|"drive:drive:readonly")) {return Err(protocol());}
+        // 限于普通云盘的细分scope，历史umbrella不再送进新版设备页；不能仅请求刷新权限。
+        if scopes.is_empty() || scopes.len()>7 || !scopes.iter().all(|s|super::permissions::allowed(s) && !matches!(*s,"drive:drive"|"drive:drive:readonly"|"drive:file"|"drive:file:readonly"))
+            || !scopes.iter().any(|s|*s!="offline_access") {return Err(protocol());}
         let resp = self.http.post(format!("{}/oauth/v1/device_authorization", self.accounts))
             .basic_auth(&app.app_id, Some(&app.app_secret))
             .form(&[("client_id", app.app_id.as_str()), ("scope", scope)])
@@ -144,7 +166,7 @@ impl OAuthClient {
         let mut data: DeviceResponse = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
         if !status.is_success() || data.code != 0 || data.error.is_some() {
             if matches!(data.error.as_deref(), Some("invalid_scope")) || data.code == 20027 {
-                return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[])
+                return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &scopes)
                     .with_oauth(OAuthFailure {stage:"device_request",reason:"invalid_scope",code:data.code,http_status:status.as_u16()}).error());
             }
             return Err(oauth_error("device_request", status.as_u16(), data.code, data.error.as_deref()));
@@ -161,6 +183,7 @@ impl OAuthClient {
             prompt: DevicePrompt { verification_uri: uri, user_code: std::mem::take(&mut data.user_code), expires_in, interval },
             device_code: Zeroizing::new(std::mem::take(&mut data.device_code)),
             deadline: tokio::time::Instant::now() + Duration::from_secs(expires_in),
+            requested_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
         })
     }
 
@@ -186,9 +209,12 @@ impl OAuthClient {
             match data.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => { interval = interval.saturating_add(5); }
-                Some("invalid_scope") => return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &[])
+                Some("invalid_scope") => return Err(super::permissions::PermissionIssue::new(super::permissions::PermissionKind::ApplicationScope, &app.app_id, &device.requested_scopes.iter().map(String::as_str).collect::<Vec<_>>())
                     .with_oauth(OAuthFailure {stage:"token_poll",reason:"invalid_scope",code:data.code,http_status:data.http_status}).error()),
-                Some(error) => return Err(oauth_error("token_poll", data.http_status, data.code, Some(error))),
+                Some(error) => {
+                    let failure=if error=="access_denied" { device_denial_reason(data.status_message.as_deref()).or_else(||device_denial_reason(data.error_description.as_deref())).unwrap_or(error) } else {error};
+                    return Err(oauth_error("token_poll", data.http_status, data.code, Some(failure)));
+                },
                 None => return data.into_tokens("token_poll"),
             }
         }
@@ -233,6 +259,13 @@ impl OAuthClient {
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct LegacyAppToken {
+    code: i64,
+    #[serde(default)] tenant_access_token: String,
+    expire: Option<u64>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct DeviceResponse {
     #[serde(default)] code: i64,
     error: Option<String>,
@@ -248,6 +281,8 @@ struct TokenResponse {
     #[serde(skip)] http_status: u16,
     #[serde(default)] code: i64,
     error: Option<String>,
+    status_message: Option<String>,
+    error_description: Option<String>,
     #[serde(default)] access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<u64>, refresh_token_expires_in: Option<u64>,
@@ -277,10 +312,24 @@ pub(crate) fn network(e: reqwest::Error) -> Error {
     Error::Network(if e.is_timeout() { "飞书请求超时" } else { "飞书连接失败" }.into())
 }
 pub(crate) fn protocol() -> Error { Error::Protocol("飞书响应结构无效".into()) }
+/// 只映射官方页面已确认的固定终止消息，自由status_message仍不可进入IPC/日志。
+fn device_denial_reason(message: Option<&str>) -> Option<&'static str> {
+    match message {
+        Some("Unable to authorize. These permissions are restricted by your organization's security policy.") => Some("no_authorizable_scopes"),
+        Some("Unable to authorize. The app has pending scope split adaptation tasks.") => Some("scope_adaptation_required"),
+        Some("You are not the app owner and cannot authorize.") => Some("app_owner_required"),
+        Some("The requested permissions are already under review. Please wait for approval." | "Unable to authorize. The app is pending approval.") => Some("app_review_pending"),
+        _ => None,
+    }
+}
 fn oauth_error(stage: &'static str, http_status: u16, code: i64, error: Option<&str>) -> Error {
     // access_denied 只能证明这次授权没有获准，不能断言用户点了拒绝，更不能说云盘没权限。
     let reason = match error {
         Some("access_denied") => "access_denied",
+        Some("no_authorizable_scopes") => "no_authorizable_scopes",
+        Some("scope_adaptation_required") => "scope_adaptation_required",
+        Some("app_owner_required") => "app_owner_required",
+        Some("app_review_pending") => "app_review_pending",
         Some("expired_token") => "expired_token",
         Some("cancelled") => "cancelled",
         Some("invalid_grant") => "invalid_grant",

@@ -22,8 +22,8 @@ pub enum Cmd {
 #[derive(Debug, Args)]
 pub struct ReauthorizeArgs {
     pub place: String,
-    /// 仅在自动查询不可用时，声明已在应用后台核对；已确认缺项不能绕过
-    #[arg(long)]
+    /// 兼容旧脚本；当前权限查询受限时可直接生成指定范围的授权链接
+    #[arg(long, hide=true)]
     pub app_permissions_checked: bool,
 }
 #[derive(Debug, Args)]
@@ -40,8 +40,8 @@ pub struct LoginArgs {
     /// 请求写入权限，未指定时只读
     #[arg(long)]
     pub writable: bool,
-    /// 自动查询不可用时声明已在应用后台核对；不跳过已确认的缺项
-    #[arg(long)]
+    /// 兼容旧脚本；当前权限查询受限时可直接生成指定范围的授权链接
+    #[arg(long, hide=true)]
     pub app_permissions_checked: bool,
     /// App Secret 从环境变量读取，传变量名而非秘密值
     #[arg(long, conflicts_with_all=["app_secret_file","app_secret_stdin"])]
@@ -66,7 +66,7 @@ fn login(ctx: &Ctx, args: &LoginArgs, check_only: bool) -> Result<()> {
     let rt=super::rt()?;
     if check_only {
         let report=rt.block_on(OAuthClient::new()?.preflight(&app,args.writable))?;
-        ctx.out.result(&format!("应用检查：{:?}，{}\n需核对：{}\n权限页：{}\n未发起用户授权。",report.state,report.reason,report.requested_scopes.join(" / "),report.permission_url),&serde_json::to_value(&report)?);
+        ctx.out.result(&format!("应用检查：{:?}，{}\n授权范围：{}\n开通入口：{}",report.state,report.reason,report.requested_scopes.join(" / "),report.permission_url),&serde_json::to_value(&report)?);
         return Ok(());
     }
     rt.block_on(authorize(ctx, &config, app, &args.name, &root, args.writable, None,args.app_permissions_checked))
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn login_is_reachable_and_secret_channels_are_exclusive() {
         assert!(Cli::try_parse_from(["omy","remote","feishu","app-check","--app-id","cli_test","--app-secret-env","SECRET"]).is_ok(), "首次连接也必须可诊断而不授权");
-        assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--app-permissions-checked"]).is_ok(), "未知预检查需显式后台核对标记");
+        assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--app-permissions-checked"]).is_ok(), "旧脚本参数需兼容，当前授权不依赖人工声明");
         assert!(Cli::try_parse_from(["omy","remote","feishu","check","fs-test"]).is_ok(), "诊断必须可脚本化");
         assert!(Cli::try_parse_from(["omy","remote","feishu","reauthorize","fs-test"]).is_ok(), "已有位置需要无秘密参数的重授权入口");
         assert!(Cli::try_parse_from(["omy","remote","feishu","login","--app-id","cli_test","--app-secret-env","SECRET","--writable"]).is_ok(),"CLI 必须可达");

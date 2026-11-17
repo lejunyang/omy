@@ -15,7 +15,7 @@ async fn fixture(responses: Vec<String>, writable: bool) -> Fixture {
     let oauth = OAuthClient::testing(&server.base);
     let session = Arc::new(Session::new(path, identity.clone(), Arc::new(MemoryProtector::default()), oauth.clone()));
     session.save_authorized(AppCredentials::new(identity.app_id.clone(), "APP-SECRET".into()).expect("应用"),
-        Account {account_id:identity.account_id.clone(),name:"测试".into()}, Tokens {access_token:"ACCESS-TEST".into(),refresh_token:None,expires_at:now()+3600,refresh_expires_at:None,scope:if writable {"drive:drive"} else {"drive:drive:readonly"}.into()}).await.expect("保存");
+        Account {account_id:identity.account_id.clone(),name:"测试".into()}, Tokens {access_token:"ACCESS-TEST".into(),refresh_token:None,expires_at:now()+3600,refresh_expires_at:None,scope:super::permissions::login_scopes(writable).join(" ")}).await.expect("保存");
     let store = FeishuStore::with_client(FeishuConfig {identity,writable},Some(session),oauth).expect("驱动").into();
     Fixture { store, server, _temp:temp }
 }

@@ -139,10 +139,10 @@ Set the number of simultaneous child downloads under **Settings → Remote locat
 
 ## Feishu Drive
 
-Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Request write access** for uploads. Choose **Check app permissions first**; user authorization does not start immediately.
+Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Allow uploads and file management** for uploads. On first setup, choose **Enable permissions** to open the Feishu console, come back and choose **Check app**, then **Sign in** once permissions are ready.
 
-- Enable and publish `drive:drive:readonly` for reading, `drive:drive` for writing, and `offline_access` for refresh. The user must be allowed to use the app.
-- Open the official authorization link and approve it; omy polls in the background. **No callback URL or local listening port is required.** Windows opens the complete link in the system default browser rather than passing it to File Explorer; copy it if browser startup fails. Closing the dialog cancels the wait.
+- New logins request operation-level user scopes: `space:document:retrieve` and `drive:file:download` for reading; writes add `drive:file:upload`, `space:folder:create`, `space:document:delete`, and `drive:drive.metadata:readonly` (root-token lookup for root uploads). The device page can enable and authorize scopes directly, including its review workflow. Existing umbrella grants remain compatible; new device links do not request legacy umbrellas.
+- Generate the link, open the official authorization page and approve it; omy polls in the background. **No callback URL or local listening port is required.** Windows passes the complete HTTPS URL to the native system open API in a background task. The button shows Opening browser while waiting and offers copying on failure. Closing the dialog cancels the wait.
 - App Secret and tokens are encrypted on this device and never returned in frontend lists. Authorize again on another device. Single-use refresh tokens are protected by shared serialization and atomic storage; uncertain results require reauthorization, not blind replay.
 - Only ordinary `file` / `folder` objects are listed. Online documents and shortcuts are skipped. Listings are fully paginated; unknown file sizes are probed on demand instead of downloading every file before showing a folder.
 - `.omy` authentication, public/private-key opening, preview, and random access reuse the core. Range offsets, total length, and body lengths are checked; seeking never scans a large file from the start.
@@ -160,17 +160,19 @@ omy remote upload <place-ID> ./archive.omy /
 omy remote download <place-ID> fs:file:<file-token> ./archive.omy
 ```
 
-`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. The user's live authorization attempt failed; production authorization and Drive acceptance remain incomplete, and the page message's cause awaits safe diagnostic evidence.
+`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. The current investigation confirms that the new authorization page filters historical scopes and terminates empty-scope flows. New logins now use operation-level scopes; production authorization and Drive operations await acceptance through a new device link.
+
+macOS `open` and Linux `xdg-open` also run in the background with exit-status checks. Android currently uses copying. On Windows the native-open attempt previously showed no browser in PIP and still requires visible-window acceptance; macOS/Linux have not been verified on real devices.
 
 ### App checks before first authorization
 
-The check uses app credentials entered locally to obtain an app-identity token and read **that app's own information** only. It never accesses user Drive data, stores the app token, or requests permissions. When the complete user-identity list is available, missing Drive scopes or a disabled app blocks authorization. Tenant-only scopes are not treated as user scopes.
+The check verifies credentials, queries **this app's user scopes**, and lists each required permission: ✓ enabled, ✕ not enabled, ? not readable yet. Until everything is ready the primary button is **Enable permissions**, which opens the Feishu permission page prefilled with the app and scopes; after enabling them in the console, switching back to the omy window **re-checks automatically**. With missing scopes you can still choose **Sign in anyway** and let the Feishu device page enable and authorize them; disabled apps still block starting. **Edit app details** returns to the form (the App Secret must be entered again).
 
-The information query itself requires management permissions. Missing management scopes, unclassified identities, or absent lists are shown as **unavailable**, neither a passed check nor proof of empty Drive scopes. Check the required user scopes and publishing/enabled status in your own permission console, then explicitly confirm manual verification to proceed. No management scopes are added automatically. That path requests only the selected read/write scope, without unverified `offline_access`, so authorize again after expiry. Automatically confirmed refresh permission is included; its absence does not block short-term use. Credentials stay behind a Rust-only check handle for up to ten minutes; closing or locking clears it.
+The scope query itself requires the "get app info" permission (`application:application:self_manage`, app identity). The **Enable permissions** link includes it **together with** the work scopes, so the next check can read the list; it is used only for this query and never requested in user authorization. When the query is restricted you can also choose **Sign in anyway** to request the selected read/write scopes. `offline_access` is included only when the query confirms it is enabled; otherwise the connection uses a short-term login. Credentials stay behind a Rust-only handle for up to ten minutes; closing or locking clears it.
 
-An App ID alone can open the permission page without a Secret. QR/copy actions remain in confirmed missing-scope recovery. Link buttons report system acceptance but do not claim a visible window. Existing default-browser windows may be on another desktop; omy does not change the default browser or terminate existing browser processes.
+At the application-token step, `invalid_scope / HTTP400 / 21001` permits one attempt through the public legacy custom-app credential endpoint before continuing the own-app scope query. An App ID alone is enough for **Enable permissions** to open the scope-filtered permission page, without a Secret.
 
-CLI `app-check` supports the same secret channels and never starts user authorization. Exit 0 means the query completed; inspect `state`. `login` / `reauthorize` check first and do not silently continue when unavailable. After console verification, use `--app-permissions-checked`; it cannot bypass confirmed missing scopes. Failures use `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`, exit 1.
+CLI `app-check` uses the same secret channels; inspect `state` after exit 0. `login` / `reauthorize` check first and request the same operation-level scope set. Missing work scopes can be enabled on the device page; disabled apps return `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`, exit 1. The old `--app-permissions-checked` flag remains compatible but hidden.
 
 ```sh
 omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET --json
@@ -178,19 +180,19 @@ omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET 
 
 ### Authorization failure diagnostics
 
-Failures preserve the stage (**request device authorization / wait for tokens / read account identity / save the local location**), a fixed reason, and HTTP/Feishu numeric codes. `access_denied` only establishes that this authorization was not approved; it does not prove missing app scopes or manual user denial. Identity failures are not folder-access failures. A zero diagnostic code means none was received, not success.
+The dialog shows the failed step, a brief reason, and the Feishu error code. `invalid_scope` includes the requested scopes. Official fixed token `status_message` values distinguish no authorizable scopes, pending scope adaptation, an app-owner requirement, and pending review; unknown text remains access_denied. Code 20096 alone is not used to guess a cause. Logs and CLI JSON retain safe classifications and stage/HTTP/code without secrets or free-text responses.
 
-If the browser says no permissions need enabling or authorization, use the actual token, granted scopes and failed stage as evidence. That page message proves neither success nor the cause. Do not repeatedly reopen an old authorization URL or add scopes/callbacks based on that message alone. The GUI shows safe diagnostics; the local `feishu-auth` log records fixed classifications without authorization URLs, App Secret, tokens, accounts or free-text responses. CLI failure exits 1; `FEISHU_OAUTH_FAILED` JSON includes `oauth_diagnostic`.
+CLI authorization failures exit 1 with `FEISHU_OAUTH_FAILED` and `oauth_diagnostic`. A live attempt recorded `token_poll / access_denied / 400 / 20096`; the first-connection fixes still require live-account acceptance.
 
 ### Permission checks and recovery
 
 Click **Check permissions** on a Feishu row in the remote location list (under **More** on mobile). The check reads scopes actually granted to the current login and requests one directory page to verify root listing. It creates no test files and requires no additional app-management scopes.
 
-- **App scope missing**: structured Feishu errors show required scopes (alternatives for one API mean any one), with **Open permission page**, **Copy link**, and **Show QR code**. Both link and QR code are bound to the current app, with no App Secret or token.
-- **Current login scope missing**: after enabling scopes and completing required publishing/admin review, choose **Authorize again**, then **Check again**. An existing location reuses protected app credentials and keeps the original account, root and read-only/write configuration. A different account is rejected without updating the location.
-- **Resource access denied**: check this user's file download/folder edit access or enterprise security policy. A plain 403 is not treated as a confirmed app-scope failure and does not suggest broader API permissions.
-- **API scope granted** does not prove access to an individual file or upload destination. Feishu checks resource permissions on every operation. A read-only location remains read-only even when the login has write scopes.
-- The permission page requires app developer access. QR codes only open that same page, never apply for or approve scopes. Without `offline_access`, the login remains usable until expiry and then needs authorization again.
+- **App scope missing**: required scopes are listed with **Enable required permissions**, **Copy link**, and **Show QR code**. The link is bound to the current app and scopes.
+- **Current login scope missing**: authorize and check again after permissions take effect. Existing locations reuse protected app credentials and keep the account, root, and read/write configuration.
+- **Resource access denied**: check sharing permissions for this account or the enterprise security policy.
+- The check reads one directory page and lists each operation's actual token scopes. Uploads and individual downloads validate resource access when performed. Read-only configuration stays read-only.
+- The permission page filters the required scopes; choose **Batch enable** and submit an app version when review is needed. Without `offline_access`, authorize again after expiry.
 
 The CLI uses the same diagnostics and recovery:
 
@@ -371,7 +373,7 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 
 | Capability | GUI | CLI |
 |---|---|---|
-| Feishu: own-app preflight, missing-scope blocking and manual console verification | Wired, live query pending | app-check / login / reauthorize, shared preflight |
+| Feishu: own-app preflight, missing-scope blocking and scope-filtered authorization | Wired, live query pending | app-check / login / reauthorize, shared preflight |
 | Feishu: granted-scope checks, permission link/QR, existing-location reauthorization | Wired, live account not tested | check / reauthorize, shared backend |
 | Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
 | Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |

@@ -57,18 +57,19 @@ async fn app_preflight_distinguishes_missing_unavailable_and_user_identity() {
     let application_token=||serde_json::json!({"code":0,"access_token":"APP-TOKEN-CANARY","expires_in":3600,"token_type":"Bearer"}).to_string();
     for (scopes,state,reason) in [
         (serde_json::json!([]),CheckState::Missing,"work_scope_missing"),
-        (serde_json::json!([{"scope":"drive:drive:readonly","token_types":["tenant"]}]),CheckState::Missing,"work_scope_missing"),
-        (serde_json::json!([{"scope":"drive:drive:readonly"}]),CheckState::Unavailable,"identity_unclassified"),
-        (serde_json::json!([{"scope":"drive:drive:readonly","token_types":["user"]}]),CheckState::Ready,"checked"),
+        (serde_json::json!([{"scope":"space:document:retrieve","token_types":["tenant"]},{"scope":"drive:file:download","token_types":["tenant"]}]),CheckState::Missing,"work_scope_missing"),
+        (serde_json::json!([{"scope":"space:document:retrieve"}]),CheckState::Unavailable,"identity_unclassified"),
+        (serde_json::json!([{"scope":"space:document:retrieve","token_types":["user"]},{"scope":"drive:file:download","token_types":["user"]}]),CheckState::Ready,"checked"),
+        (serde_json::json!([{"scope":"drive:drive","token_types":["user"]}]),CheckState::Missing,"work_scope_missing"),
     ] {
         let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":scopes,"owner":{"name":"SECRET-CANARY"}}}}).to_string();
         let server=Server::responses(vec![application_token(),info]).await;
         let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("预检查");
         assert_eq!((report.state,report.reason),(state,reason),"查询失败或tenant scope不能当用户已授权");
-        assert_eq!(report.require_confirmation(false).is_ok(),state==CheckState::Ready,"默认不得未经检查就授权");
-        assert_eq!(report.require_confirmation(true).is_ok(),state!=CheckState::Missing,"已确认缺项即使声明核对也不能绕过");
+        assert!(report.require_confirmation(false).is_ok(),"已知缺scope仍可由设备授权页自动开通");
+        assert!(report.require_confirmation(true).is_ok(),"人工标记不影响飞书页面实际开通流程");
         assert!(!serde_json::to_string(&report).expect("公开结果").contains("CANARY"),"应用token或owner不得进IPC");
-        if state==CheckState::Ready {assert_eq!(report.oauth_scope(),"drive:drive:readonly","未开刷新权限不能偷偷带offline_access");}
+        if state==CheckState::Ready {assert_eq!(report.oauth_scope(),"space:document:retrieve drive:file:download","未开刷新权限不能偷偷带offline_access");}
         let requests=server.requests.lock().expect("捕获");
         assert_eq!(requests.len(),2,"预检查不能发设备授权或列云盘");
         assert!(requests[0].1.contains("grant_type=client_credentials") && !requests[0].1.contains("scope="),"应用凭据读取默认开通范围，不自动扩权");
@@ -78,7 +79,7 @@ async fn app_preflight_distinguishes_missing_unavailable_and_user_identity() {
     let report=OAuthClient::testing(&server.base).preflight(&app(),true).await.expect("管理权限不足");
     assert_eq!((report.state,report.reason,report.code),(CheckState::Unavailable,"management_scope_required",99991672),"管理查询缺权限不等于云盘权限为空");
     assert!(report.issue.is_none(),"未知状态不能凭空伪造云盘缺项");
-    assert!(report.require_confirmation(false).is_err(),"自动检测不可用不能当通过");
+    assert!(report.require_confirmation(false).is_ok(),"管理清单查询受限时仍允许显式生成工作scope链接");
 }
 
 /// 不这样会怎样：未知启用状态请求错误scope，离线权限丢失后仍扩权，异常响应泄露秘密。
@@ -86,15 +87,16 @@ async fn app_preflight_distinguishes_missing_unavailable_and_user_identity() {
 async fn app_preflight_checks_status_refresh_and_invalid_responses() {
     use super::preflight::CheckState;
     let token=||serde_json::json!({"code":0,"access_token":"APP-TOKEN-CANARY","expires_in":3600,"token_type":"Bearer"}).to_string();
-    for (status,state,scope) in [(0,CheckState::Missing,"drive:drive"),(2,CheckState::Missing,"drive:drive"),(3,CheckState::Unavailable,"drive:drive"),(1,CheckState::Ready,"drive:drive offline_access")] {
-        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":status,"scopes":[{"scope":"drive:drive","token_types":["user","tenant"]},{"scope":"offline_access","token_types":["user"]}]}}}).to_string();
+    for (status,state) in [(0,CheckState::Missing),(2,CheckState::Missing),(3,CheckState::Unavailable),(1,CheckState::Ready)] {
+        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":status,"scopes":[{"scope":"space:document:retrieve","token_types":["user","tenant"]},{"scope":"drive:file:download","token_types":["user"]},{"scope":"offline_access","token_types":["user"]}]}}}).to_string();
         let server=Server::responses(vec![token(),info]).await;
         let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("应用状态");
         assert_eq!(report.state,state,"未知或未启用应用不能假装检查通过");
-        assert_eq!(report.oauth_scope(),scope,"只读已开全读写时可复用，但状态未知不得附加刷新权限");
+        assert_eq!(report.require_confirmation(false).is_ok(),!matches!(status,0|2),"停用状态必须阻断，不能被可申请scope覆盖");
+        assert_eq!(report.oauth_scope(),if matches!(status,0|2) {"space:document:retrieve drive:file:download"} else {"space:document:retrieve drive:file:download offline_access"},"只请求细分工作范围，刷新仅随已确认权限附加");
     }
     for types in [serde_json::json!([]),serde_json::json!(["unknown"]),serde_json::json!([1])] {
-        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":[{"scope":"drive:drive:readonly","token_types":types}]}}}).to_string();
+        let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":[{"scope":"space:document:retrieve","token_types":types}]}}}).to_string();
         let server=Server::responses(vec![token(),info]).await;
         let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("身份分类");
         assert_eq!(report.reason,"identity_unclassified","未知身份字段不能误判为明确缺项");
@@ -112,6 +114,67 @@ async fn app_preflight_checks_status_refresh_and_invalid_responses() {
     assert!(!error.to_string().contains("CANARY"),"原始响应不能泄露");
 }
 
+/// 不这样会怎样：真实21001在清单查询前终止，或者兼容处理重放用户授权/秘密泄露。
+#[tokio::test]
+async fn app_check_21001_uses_scope_free_legacy_credential_only() {
+    let denied=serde_json::json!({"code":21001,"error":"invalid_scope","error_description":"APP-SECRET-CANARY"}).to_string();
+    let legacy=serde_json::json!({"code":0,"tenant_access_token":"LEGACY-TOKEN-CANARY","expire":7200}).to_string();
+    let info=serde_json::json!({"code":99991672,"msg":"OWNER-CANARY"}).to_string();
+    let raw=|status:&str,body:String| format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len());
+    let server=Server::raw(vec![raw("400 Bad Request",denied),raw("200 OK",legacy),raw("200 OK",info)]).await;
+    let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("兼容后返回权限入口");
+    assert_eq!(report.reason,"management_scope_required","凭据兼容后缺清单查询权限需要可操作结果");
+    // 查不到清单的根因就是缺管理权限：链接不带它，用户开通完工作权限后检查仍然停在这里
+    assert!(report.permission_url.contains("q=application%3Aapplication%3Aself_manage%2Cspace%3Adocument%3Aretrieve%2Cdrive%3Afile%3Adownload"),"入口必须带管理权限与所选工作权限");
+    assert!(report.require_confirmation(false).is_ok(),"用户主动生成工作scope链接不应再被人工声明阻挡");
+    assert!(!serde_json::to_string(&report).expect("报告").contains("CANARY"),"旧token与错误正文均不得返回前端");
+    let requests=server.requests.lock().expect("请求");
+    assert_eq!(requests.len(),3,"兼容最多一次且只能查询本应用，不发用户授权或读云盘");
+    assert!(requests[1].1.starts_with("POST /open-apis/auth/v3/tenant_access_token/internal"),"21001必须走已公开支持的应用凭据接口");
+    let (_,body)=requests[1].1.split_once("\r\n\r\n").expect("正文");
+    let payload:serde_json::Value=serde_json::from_str(body).expect("JSON");
+    assert_eq!(payload.get("app_id").and_then(|v|v.as_str()),Some("cli_test"),"不能借用宿主应用");
+    assert!(payload.get("scope").is_none(),"旧兼容不得申请未知scope");
+    assert!(requests[2].1.contains("Bearer LEGACY-TOKEN-CANARY"),"后续仅以此应用的临时凭据查自身");
+}
+
+/// 不这样会怎样：任意OAuth失败触发降级，旧接口失败循环，或异常旧token被接受。
+#[tokio::test]
+async fn app_token_compatibility_is_bounded_and_preserves_failure() {
+    let raw=|status:&str,body:serde_json::Value| {
+        let body=body.to_string();
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len())
+    };
+    for (status,code,reason) in [("400 Bad Request",20002,"invalid_client"),("400 Bad Request",20068,"invalid_scope"),("500 Internal Server Error",21001,"invalid_scope")] {
+        let server=Server::raw(vec![raw(status,serde_json::json!({"code":code,"error":reason}))]).await;
+        let error=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("其它错误不能回退");
+        assert!(matches!(error,Error::FeishuOAuth(_)),"原始安全诊断须保留");
+        assert_eq!(server.requests.lock().expect("请求").len(),1,"只有真实400/21001能进行兼容请求");
+    }
+    for legacy in [
+        serde_json::json!({"code":20002,"msg":"APP-SECRET-CANARY"}),
+        serde_json::json!({"code":0,"tenant_access_token":"TOKEN-CANARY","expire":0}),
+        serde_json::json!({"code":0,"expire":7200}),
+        serde_json::json!({"tenant_access_token":"TOKEN-CANARY","expire":7200}),
+    ] {
+        let server=Server::raw(vec![raw("400 Bad Request",serde_json::json!({"code":21001,"error":"invalid_scope"})),raw("200 OK",legacy)]).await;
+        let error=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("旧接口错误");
+        assert!(!error.to_string().contains("CANARY"),"异常正文与token不可回显");
+        assert_eq!(server.requests.lock().expect("请求").len(),2,"兼容失败不能继续查询或循环请求");
+    }
+}
+
+/// 不这样会怎样：轮询缺scope后恢复链接无本次范围，用户打开只得到空权限页。
+#[tokio::test]
+async fn poll_scope_recovery_retains_requested_permissions() {
+    let server=Server::responses(vec![device(),serde_json::json!({"code":20027,"error":"invalid_scope"}).to_string()]).await;
+    let oauth=OAuthClient::testing(&server.base);
+    let device=oauth.begin_with_scope(&app(),"space:document:retrieve drive:file:download").await.expect("设备请求");
+    let Err(Error::FeishuPermission(issue))=oauth.poll(&app(),&device,&CancellationToken::new()).await else {panic!("缺权限应保留恢复信息");};
+    assert_eq!(issue.required_any,vec!["space:document:retrieve","drive:file:download"],"必须保存请求时范围，不能后来猜测");
+    assert!(issue.permission_url.as_deref().is_some_and(|u|u.contains("q=space%3Adocument%3Aretrieve%2Cdrive%3Afile%3Adownload")),"轮询恢复链接也要带范围");
+}
+
 /// 不这样会怎样：设备首步缺权限只报笼统授权失败，HTTP错误自由正文泄露秘密。
 #[tokio::test]
 async fn invalid_scope_has_application_recovery_and_read_request_is_minimal() {
@@ -119,11 +182,55 @@ async fn invalid_scope_has_application_recovery_and_read_request_is_minimal() {
     let server = Server::raw(vec![format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())]).await;
     let Error::FeishuPermission(issue) = OAuthClient::testing(&server.base).begin(&app(),false).await.err().expect("缺scope") else { panic!("需要恢复信息"); };
     assert_eq!(issue.kind, super::permissions::PermissionKind::ApplicationScope, "明确invalid_scope需要开通入口");
+    assert_eq!(issue.required_any,vec!["space:document:retrieve","drive:file:download"],"设备请求缺权限入口必须携带本次真实范围");
+    assert!(issue.permission_url.as_deref().is_some_and(|u|u.contains("q=space%3Adocument%3Aretrieve%2Cdrive%3Afile%3Adownload")),"不能只打开没有筛选项的后台页");
     let diagnostic = issue.oauth_diagnostic.as_ref().expect("授权阶段");
     assert_eq!((diagnostic.stage,diagnostic.code,diagnostic.http_status),("device_request",20027,400),"有恢复入口仍必须保留真实授权响应码");
     assert!(!issue.to_string().contains("CANARY"), "不得回显自由正文");
     let request = &server.requests.lock().expect("请求")[0].1;
-    assert!(!request.contains("metadata") && request.contains("drive%3Adrive%3Areadonly"), "当前接口不需元数据权限不能额外申请");
+    assert!(!request.contains("metadata") && request.contains("drive%3Afile%3Adownload") && !request.contains("offline_access"), "只读接口不需元数据或未确认刷新权限");
+}
+
+/// 不这样会怎样：旧大scope被飞书页面过滤成空清单，或任意scope扩权进入设备请求。
+#[tokio::test]
+async fn new_device_requests_only_operation_scopes_and_rejects_legacy_inputs() {
+    for writable in [false,true] {
+        let server=Server::responses(vec![device()]).await;
+        let client=OAuthClient::testing(&server.base);
+        client.begin(&app(),writable).await.expect("生成操作权限链接");
+        let requests=server.requests.lock().expect("请求");
+        let body=requests[0].1.split_once("\r\n\r\n").expect("表单").1;
+        let form=url::form_urlencoded::parse(body.as_bytes()).collect::<HashMap<_,_>>();
+        assert_eq!(form.get("scope").map(|s|s.as_ref()),Some(super::permissions::login_scopes(writable).join(" ").as_str()),"表单要发送完整细分范围，不能丢成一个大scope");
+        assert!(!body.contains("drive%3Adrive+") && !body.contains("drive%3Adrive%3Areadonly"),"新授权不再依赖历史umbrella");
+    }
+    let server=Server::responses(vec![]).await;
+    let client=OAuthClient::testing(&server.base);
+    for invalid in ["drive:drive","drive:drive:readonly offline_access","offline_access","contact:user.base:readonly","drive:file"] {
+        assert!(client.begin_with_scope(&app(),invalid).await.is_err(),"旧大scope或非云盘输入必须在发请求前拒绝");
+    }
+    assert!(server.requests.lock().expect("请求").is_empty(),"无效scope不能请求飞书");
+}
+
+/// 不这样会怎样：页面自动终止仍只报“授权被拒绝”，或者未知消息原文泄露秘密。
+#[tokio::test]
+async fn device_status_messages_are_classified_without_echoing_body() {
+    for (message,reason) in [
+        ("Unable to authorize. These permissions are restricted by your organization's security policy.","no_authorizable_scopes"),
+        ("Unable to authorize. The app has pending scope split adaptation tasks.","scope_adaptation_required"),
+        ("You are not the app owner and cannot authorize.","app_owner_required"),
+        ("Unable to authorize. The app is pending approval.","app_review_pending"),
+        ("APP-SECRET-CANARY","access_denied"),
+    ] {
+        let server=Server::responses(vec![device(),serde_json::json!({"error":"access_denied","code":20096,"error_description":message}).to_string()]).await;
+        let client=OAuthClient::testing(&server.base);
+        let device=client.begin(&app(),false).await.expect("首步");
+        let Err(Error::FeishuOAuth(error))=client.poll(&app(),&device,&CancellationToken::new()).await else {panic!("安全诊断");};
+        assert_eq!(error.reason,reason,"固定页面原因要区分，未知消息不能凭20096定性");
+        assert_eq!(error.code,20096,"安全分类不能丢平台数值码");
+        assert!(!serde_json::to_string(&error).expect("诊断").contains(message),"status_message原文不能泄漏到界面日志");
+        assert_eq!(server.requests.lock().expect("请求").len(),2,"终止必须停止轮询与账号请求");
+    }
 }
 
 /// 不这样会怎样：设备秘密经 IPC 输出，或者错误地加回调/租户 token，授权就不是用户应用流程。

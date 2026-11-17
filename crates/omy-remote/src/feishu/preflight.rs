@@ -27,24 +27,19 @@ pub struct AppPreflight {
 impl AppPreflight {
     fn unknown(app_id: &str, writable: bool, status: u16, code: i64, reason: &'static str) -> Result<Self> {
         let requested_scopes = requested(writable);
-        let permission_url = super::permissions::permission_url(app_id, &requested_scopes)?;
+        // 查不到清单时链接必须带上管理权限，否则开通完工作权限仍然查不到
+        let link = if reason == "management_scope_required" { super::permissions::setup_scopes(writable) } else { requested_scopes.clone() };
+        let permission_url = super::permissions::permission_url(app_id, &link)?;
         Ok(Self {state:CheckState::Unavailable,reason,app_id:app_id.into(),requested_scopes,enabled_user_scopes:Vec::new(),refresh_enabled:None,app_status:None,http_status:status,code,permission_url,issue:None})
     }
-    /// 明确缺项不允许继续；无法自动查全时必须由调用方确认已在后台核对。
-    pub fn require_confirmation(&self, manually_checked: bool) -> Result<()> {
-        match self.state {
-            CheckState::Ready => Ok(()),
-            CheckState::Missing => Err(Error::FeishuPreflight(Box::new(self.clone()))),
-            CheckState::Unavailable if manually_checked => Ok(()),
-            CheckState::Unavailable => Err(Error::FeishuPreflight(Box::new(self.clone()))),
-        }
+    /// 检查结果仍显示缺项；用户主动开始后由飞书页面完成开通与授权，停用应用继续阻断。
+    pub fn require_confirmation(&self, _manually_checked: bool) -> Result<()> {
+        if self.reason=="app_unavailable" { Err(Error::FeishuPreflight(Box::new(self.clone()))) } else { Ok(()) }
     }
-    /// 只请求已确认开通的工作权限；刷新缺失不阻止短期使用，也不偷加未知权限。
+    /// 按工作模式请求权限；仅已确认开通时附加刷新权限。
     pub fn oauth_scope(&self) -> String { self.requested_scopes.join(" ") }
 }
-fn requested(writable: bool) -> Vec<String> {
-    vec![if writable {"drive:drive"} else {"drive:drive:readonly"}.to_owned()]
-}
+fn requested(writable: bool) -> Vec<String> { super::permissions::login_scopes(writable) }
 
 impl OAuthClient {
     /// 不发设备授权，不写配置。查询自身应用需管理scope；缺该scope必须返回无法查询而非空清单。
@@ -71,7 +66,7 @@ impl OAuthClient {
         let mut enabled = Vec::new();
         for item in scopes {
             let scope = item.get("scope").and_then(|v|v.as_str()).ok_or_else(||at_stage(protocol(),"app_check"))?;
-            if !["drive:drive", "drive:drive:readonly", "offline_access"].contains(&scope) { continue; }
+            if !super::permissions::allowed(scope) { continue; }
             let Some(types)=item.get("token_types").and_then(|v|v.as_array()) else {
                 return AppPreflight::unknown(&app.app_id,writable,status.as_u16(),code,"identity_unclassified");
             };
@@ -84,21 +79,22 @@ impl OAuthClient {
         report.enabled_user_scopes=enabled;
         report.app_status=info.get("status").and_then(|v|v.as_i64());
         report.refresh_enabled=Some(report.enabled_user_scopes.iter().any(|s|s=="offline_access"));
-        let work_scope=if writable {"drive:drive"} else if report.enabled_user_scopes.iter().any(|s|s=="drive:drive:readonly") {"drive:drive:readonly"} else {"drive:drive"};
-        let has_work_scope=report.enabled_user_scopes.iter().any(|s|s==work_scope);
-        if has_work_scope {report.requested_scopes=vec![work_scope.to_owned()];}
-        if !has_work_scope {
+        // 新登录必须申请细分scope，不能复用会被新版页面过滤的历史大scope。
+        let missing=report.requested_scopes.iter().filter(|s|!report.enabled_user_scopes.contains(s)).cloned().collect::<Vec<_>>();
+        if !missing.is_empty() {
             report.state=CheckState::Missing; report.reason="work_scope_missing";
-            report.issue=Some(PermissionIssue::new(PermissionKind::ApplicationScope,&app.app_id, if writable {&["drive:drive"]} else {&["drive:drive:readonly","drive:drive"]}));
-        } else if matches!(report.app_status,Some(0|2)) {
+            // 展示首个缺项；完整请求组合在requested_scopes中，设备页一次性完成开通/授权。
+            report.issue=Some(PermissionIssue::new(PermissionKind::ApplicationScope,&app.app_id,&[missing[0].as_str()]));
+        }
+        if matches!(report.app_status,Some(0|2)) {
             report.state=CheckState::Missing; report.reason="app_unavailable";
         } else if report.app_status != Some(1) {
-            report.reason="app_status_unavailable";
-        } else {
+            report.state=CheckState::Unavailable; report.reason="app_status_unavailable";
+        } else if missing.is_empty() {
             report.state=CheckState::Ready; report.reason="checked";
-            report.requested_scopes=vec![work_scope.to_owned()];
-            if report.refresh_enabled==Some(true) {report.requested_scopes.push("offline_access".into());}
         }
+        if report.refresh_enabled==Some(true) && report.reason!="app_unavailable" {report.requested_scopes.push("offline_access".into());}
+        report.permission_url=super::permissions::permission_url(&app.app_id,&report.requested_scopes)?;
         Ok(report)
     }
 }

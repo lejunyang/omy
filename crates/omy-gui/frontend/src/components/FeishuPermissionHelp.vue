@@ -7,14 +7,23 @@ const props = defineProps<{ issue: FeishuPermissionIssue }>();
 const issueLabels = { application_scope: 'feishu.issue_application_scope', authorization_scope: 'feishu.issue_authorization_scope', resource: 'feishu.issue_resource' };
 const message = ref('');
 const showQr = ref(false);
+const opening = ref(false);
+// OAuth拒绝返回本次申请范围；普通API缺权限返回可替代scope，不能统一写成任选一项。
+const requiredLabel = computed(() => props.issue.oauth_diagnostic ? 'feishu.app_requested' : 'feishu.required_any');
 const squares = computed(() => {
   const matrix = props.issue.qr;
   if (!matrix || matrix.modules.length !== matrix.size * matrix.size) return [];
   return matrix.modules.flatMap((dark, index) => dark ? [{ x: index % matrix.size + 4, y: Math.floor(index / matrix.size) + 4 }] : []);
 });
 async function open() {
-  try { await api.feishuPermissionOpen(props.issue.app_id, props.issue.required_any); }
-  catch { message.value = i18n.t('feishu.copy_hint'); }
+  if (opening.value) return;
+  opening.value = true;
+  message.value = i18n.t('feishu.opening_browser');
+  try {
+    await api.feishuPermissionOpen(props.issue.app_id, props.issue.required_any);
+    message.value = '';
+  } catch { message.value = i18n.t('feishu.copy_hint'); }
+  finally { opening.value = false; }
 }
 async function copy() {
   if (!props.issue.permission_url) return;
@@ -25,11 +34,11 @@ async function copy() {
 <template>
   <section class="permission-help" data-feishu="permission-help">
     <p>{{ i18n.t(issueLabels[issue.kind]) }}</p>
-    <p v-if="issue.required_any.length">{{ i18n.t('feishu.required_any') }} <code>{{ issue.required_any.join(' / ') }}</code></p>
+    <p v-if="issue.required_any.length">{{ i18n.t(requiredLabel) }} <code>{{ issue.required_any.join(' / ') }}</code></p>
     <template v-if="issue.permission_url">
       <input class="link" data-feishu="permission-link" :value="issue.permission_url" readonly :aria-label="i18n.t('feishu.permission_open')" />
       <div class="acts">
-        <button type="button" class="btn" data-feishu="permission-open" @click="open">{{ i18n.t('feishu.permission_open') }}</button>
+        <button type="button" class="btn" data-feishu="permission-open" :disabled="opening" @click="open">{{ i18n.t('feishu.permission_open') }}</button>
         <button type="button" class="btn" data-feishu="permission-copy" @click="copy">{{ i18n.t('feishu.copy') }}</button>
         <button v-if="issue.qr" type="button" class="btn" data-feishu="permission-qr-toggle" @click="showQr = !showQr">{{ i18n.t('feishu.show_qr') }}</button>
       </div>

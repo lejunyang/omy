@@ -228,13 +228,14 @@ impl RemoteStore for FeishuStore {
     }
     async fn effective_capabilities(&self, dir: &str) -> Result<Capabilities> {
         let tokens = self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?;
-        if self.cfg.writable { permissions::require_login(&tokens, &self.cfg.identity.app_id, true)?; }
         self.directory(dir).await?;
-        let write = self.cfg.writable && tokens.has_scope("drive:drive");
+        let write = self.cfg.writable && permissions::has_any(&tokens, permissions::UPLOAD);
+        let delete = self.cfg.writable && permissions::has_any(&tokens, permissions::DELETE);
+        let create_dir = self.cfg.writable && permissions::has_any(&tokens, permissions::CREATE_DIR);
         // 公共权限 introspection 的 type 枚举不含 folder，不伪造“目录编辑权限已验证”。
         // 这里按配置和实际 scope 收窄；资源权限仍由每次服务端操作检查，403 不重试。
         let read = permissions::has_any(&tokens, permissions::DOWNLOAD);
-        Ok(self.capabilities().narrowed_to(Capabilities { read, range_read:read, write, delete:write, create_dir:write, ..Capabilities::read_only() }))
+        Ok(self.capabilities().narrowed_to(Capabilities { read, range_read:read, write, delete, create_dir, ..Capabilities::read_only() }))
     }
     fn describe(&self) -> String { "飞书普通云盘".into() }
     fn cache_namespace(&self) -> String { self.cache_generation() }
@@ -259,10 +260,11 @@ impl RemoteStore for FeishuStore {
     }
     async fn write_stream(&self, dir: &str, name: &str, size: u64, mut reader: Box<dyn AsyncRead + Unpin + Send>) -> Result<Entry> {
         if !self.cfg.writable { return Err(Error::Forbidden); }
-        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::UPLOAD)?;
         check_name(name, false)?;
         let mut folder = self.directory(dir).await?;
         if folder.is_empty() {
+            permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::ROOT_META)?;
             folder = self.get("/open-apis/drive/explorer/v2/root_folder/meta", &[]).await?.get("token").and_then(|v| v.as_str()).ok_or_else(protocol)?.to_owned();
         }
         check_token(&folder, false)?;
@@ -294,7 +296,7 @@ impl RemoteStore for FeishuStore {
     }
     async fn create_dir(&self, parent: &str, name: &str) -> Result<Entry> {
         if !self.cfg.writable { return Err(Error::Forbidden); }
-        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::CREATE_DIR)?;
         check_name(name, true)?;
         let folder = self.directory(parent).await?;
         if self.list_folder(&folder).await?.iter().any(|e| e.name == name) { return Err(Error::Conflict); }
@@ -305,7 +307,7 @@ impl RemoteStore for FeishuStore {
     }
     async fn delete(&self, id: &str) -> Result<()> {
         if !self.cfg.writable { return Err(Error::Forbidden); }
-        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, &["drive:drive"])?;
+        permissions::require(&self.session.as_ref().ok_or(Error::Unauthorized)?.tokens().await?, &self.cfg.identity.app_id, permissions::DELETE)?;
         let e = self.resolve(id).await?;
         let token = if e.is_dir { folder_token(&e.id)? } else { file_token(&e.id)? };
         if token.is_empty() || token == self.cfg.identity.root_folder { return Err(Error::Unsupported("delete_root")); }

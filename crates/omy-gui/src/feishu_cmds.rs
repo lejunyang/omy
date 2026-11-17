@@ -225,34 +225,75 @@ pub async fn feishu_permission_check(reg: tauri::State<'_,Arc<PlaceRegistry>>, p
 }
 /// 只按公开应用标识和受限 scope 重建官方地址，不能被用来启动任意 URL。
 #[tauri::command]
-pub fn feishu_permission_open(app_id: String, scopes: Vec<String>) -> CmdResult<()> {
+pub async fn feishu_permission_open(login: tauri::State<'_,SharedLogin>, app_id: String, scopes: Vec<String>, writable: Option<bool>, check_handle: Option<String>) -> CmdResult<()> {
+    // 有检查结果时直接用后端算好的链接：管理权限是否该带上取决于检查原因，
+    // 前端再拼一遍就成了两处实现。
+    if let Some(handle)=check_handle {
+        let url=login.checked.lock().map_err(|_|CmdError::code("feishu_failed"))?.get(&handle).map(|c|c.report.permission_url.clone()).ok_or_else(||CmdError::code("feishu_app_check_expired"))?;
+        return dispatch_link(url).await;
+    }
+    // 还没检查过：一键开通要连同读取权限清单的管理权限一起带上，否则首次检查必然查不到。
+    let scopes=if scopes.is_empty() {omy_remote::feishu::permissions::setup_scopes(writable.unwrap_or(false))} else {scopes};
     let url = omy_remote::feishu::permissions::permission_url(&app_id, &scopes).map_err(|e| error(&e))?;
-    open_authorization(&url).map_err(|_| CmdError::code("feishu_open_failed"))
+    dispatch_link(url).await
 }
 /// 只打开当前授权已校验的官方地址，不接受前端传入任意 URL。
 #[tauri::command]
-pub fn feishu_authorization_open(login: tauri::State<'_,SharedLogin>, handle: String) -> CmdResult<()> {
-    let pending=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?.get(&handle).cloned().ok_or_else(|| CmdError::code("feishu_failed"))?;
-    let result=open_authorization(&pending.device.prompt.verification_uri);
-    crate::applog::info("feishu-browser",if result.is_ok(){"系统接受授权页启动请求；窗口显示未验证"}else{"系统拒绝授权页启动请求；请复制链接"});
-    result.map_err(|_| CmdError::code("feishu_open_failed"))
+pub async fn feishu_authorization_open(login: tauri::State<'_,SharedLogin>, handle: String) -> CmdResult<()> {
+    let url=login.pending.lock().map_err(|_| CmdError::code("feishu_failed"))?.get(&handle).map(|p|p.device.prompt.verification_uri.clone()).ok_or_else(|| CmdError::code("feishu_failed"))?;
+    dispatch_link(url).await
+}
+async fn dispatch_link(url: String) -> CmdResult<()> {
+    // 系统调度可能等待浏览器关联/DDE；不能在同步 IPC 上阻塞 WebView，让按钮看起来没反应。
+    let result=tauri::async_runtime::spawn_blocking(move || open_authorization(&url)).await;
+    let accepted=matches!(result,Ok(Ok(())));
+    crate::applog::info("feishu-browser",if accepted {"官方页启动完成"} else {"官方页启动失败"});
+    if accepted {Ok(())} else {Err(CmdError::code("feishu_open_failed"))}
+}
+fn official_url(url: &str) -> bool {
+    // 原生打开接口也能启动文件/自定义协议，必须在 Rust 边界再次限制，不能只靠 UI。
+    if url.len()>16384 || url.bytes().any(|b| b.is_ascii_control() || b==b'"') {return false;}
+    let Ok(parsed)=url::Url::parse(url) else {return false;};
+    parsed.scheme()=="https" && matches!(parsed.host_str(),Some("accounts.feishu.cn"|"open.feishu.cn"))
+        && parsed.username().is_empty() && parsed.password().is_none() && parsed.port_or_known_default()==Some(443)
 }
 #[cfg(windows)]
 fn open_authorization(url: &str) -> std::io::Result<()> {
-    // Explorer 解析复杂授权 URL 会退回文件管理器；此处仅传入后端已验证的官方 HTTPS 链接。
-    // 查询默认浏览器关联后直接传完整 URL 参数，不经过 cmd / PowerShell 字符串拼接。
-    webbrowser::open(url).map_err(|_| std::io::Error::other("无法启动系统默认浏览器"))
+    if !official_url(url) {return Err(std::io::Error::other("只支持飞书官方 HTTPS 页面"));}
+    // 不解析/拼接默认浏览器命令；HTTPS 原文交给 ShellExecuteW，SW_SHOW 请求显示已有或新窗口。
+    // open 而非 open_browser，避免 BROWSER 环境变量将官方页面交给任意命令。
+    opener::open(url).map_err(|_| std::io::Error::other("系统未接受浏览器打开请求"))
 }
 #[cfg(target_os="macos")]
-fn open_authorization(url: &str) -> std::io::Result<()> { std::process::Command::new("open").arg(url).spawn().map(|_| ()) }
+fn open_authorization(url: &str) -> std::io::Result<()> { open_with_command("open",url) }
 #[cfg(all(unix,not(target_os="macos"),not(target_os="android")))]
-fn open_authorization(url: &str) -> std::io::Result<()> { std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ()) }
+fn open_authorization(url: &str) -> std::io::Result<()> { open_with_command("xdg-open",url) }
+#[cfg(all(unix,not(target_os="android")))]
+fn open_with_command(command: &str,url: &str) -> std::io::Result<()> {
+    if !official_url(url) {return Err(std::io::Error::other("只支持飞书官方 HTTPS 页面"));}
+    // 命令启动后也可能立即退出失败；后台阻塞任务中等待退出码，才能把打开失败传回界面。
+    if std::process::Command::new(command).arg(url).status()?.success() {Ok(())}
+    else {Err(std::io::Error::other("浏览器打开失败"))}
+}
 #[cfg(not(any(windows,target_os="macos",all(unix,not(target_os="android")))))]
-fn open_authorization(_url: &str) -> std::io::Result<()> { Err(std::io::Error::other("请复制授权链接到浏览器")) }
+fn open_authorization(url: &str) -> std::io::Result<()> {
+    if !official_url(url) {return Err(std::io::Error::other("只支持飞书官方 HTTPS 页面"));}
+    Err(std::io::Error::other("请复制授权链接到浏览器"))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 不这样会怎样：原生启动接口成为任意文件/协议启动器，或改写长查询串。
+    #[test]
+    fn native_link_validation_rejects_files_commands_and_nonofficial_hosts() {
+        assert!(official_url("https://accounts.feishu.cn/device?code=test%2Bvalue&scope=drive%3Adrive"),"官方设备URL必须保持完整查询串可用");
+        assert!(official_url("https://open.feishu.cn/app/cli_test/auth?q=drive%3Adrive&op_from=openapi"),"权限页与授权页复用相同边界");
+        for input in ["file:///E:/secret.txt","http://accounts.feishu.cn/device","https://accounts.feishu.cn.evil.test/device","https://user@accounts.feishu.cn/device","https://accounts.feishu.cn:8443/device","https://open.feishu.cn/\nfile","https://open.feishu.cn/\"arg","C:\\Windows\\explorer.exe","ms-settings:defaultapps"] {
+            assert!(!official_url(input),"非官方/控制字符链接不能交给系统");
+            assert!(open_authorization(input).is_err(),"拒绝必须发生在系统调用前，不能仅有验证函数而实际漏用");
+        }
+    }
     /// 不这样会怎样：共享 OAuth 数值码经 IPC 又退化成「没有权限」。
     #[test]
     fn oauth_diagnostic_survives_ipc_without_permission_recovery() {
