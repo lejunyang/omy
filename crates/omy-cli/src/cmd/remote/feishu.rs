@@ -92,6 +92,7 @@ fn app_check_text(report: &omy_remote::feishu::preflight::AppPreflight) -> Strin
         "management_scope_required" => "\n应用还没开通「获取应用信息」（application:application:self_manage），读不到权限清单；用下面的入口连同它一起开通。",
         "work_scope_missing" => "\n标 ✕ 的权限还没开通。",
         "app_unavailable" => "\n应用已停用，请先在开发者后台启用。",
+        "app_info_rejected" => "\n飞书拒绝了权限清单查询（错误码见 JSON 的 code）。可以直接 login，由飞书页面校验。",
         _ => "",
     };
     format!("应用检查：{state}（{}）\n{rows}{hint}\n开通入口：{}", report.reason, report.permission_url)

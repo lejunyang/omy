@@ -58,6 +58,8 @@ Windows改为限定依赖 `opener 0.9.0` 的 `open`，HTTPS原文交给 `ShellEx
 
 ## 6. 验证记录
 
+2026-11-19 真实复现：同一 21001 以 `HTTP200`、无 error 字段的形态出现（日志 `app_check / other / 200 / 21001`），原来只匹配 `HTTP400 + invalid_scope` 的兼容条件没有命中，接入在第一步失败。现改为只认数值码 21001（排除 5xx）；清单接口自身的未知错误码降为 `Unavailable / app_info_rejected`，不再硬失败。日志无法区分 21001 来自令牌还是清单接口，两条路径都已兜住。
+
 旧scope版本真实验收：应用凭据检查已越过21001，返回management_scope_required，未取得完整用户scope清单；用户再次打开设备页仍是空权限提示，轮询再次 `token_poll/access_denied/400/20096`，尚无用户token、账号读取或位置注册。Windows打开按钮未在PIP显示浏览器，既有Edge位于主桌面，尚未核到对应新tab。
 
 本轮最终GUI二进制mtime为2026-11-13 19:12:31 UTC、42626048字节；启动前检查GUI/remote/前端全部源码无更新晚于二进制。旧PID67320已核路径关闭，新PID62792来自target/debug，PIP真实打开新版表单，已看见操作级权限短文案。本人凭据输入接管被跳过，停止该授权分支；未生成新flow、未访问账号或云盘。新操作级scope是否解决当前应用空权限页仍待真实验收，不能记为已修通生产授权。

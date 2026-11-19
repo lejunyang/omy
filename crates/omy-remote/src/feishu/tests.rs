@@ -138,6 +138,36 @@ async fn app_check_21001_uses_scope_free_legacy_credential_only() {
     assert!(requests[2].1.contains("Bearer LEGACY-TOKEN-CANARY"),"后续仅以此应用的临时凭据查自身");
 }
 
+/// 不这样会怎样：21001 换成 HTTP 200 且不带 error 字段时（真实出现过）不走兼容，用户在第一步就失败。
+#[tokio::test]
+async fn app_check_21001_with_http_200_still_uses_legacy_credential() {
+    let raw=|status:&str,body:String| format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len());
+    let denied=serde_json::json!({"code":21001,"msg":"APP-SECRET-CANARY"}).to_string();
+    let legacy=serde_json::json!({"code":0,"tenant_access_token":"LEGACY-TOKEN-CANARY","expire":7200}).to_string();
+    let info=serde_json::json!({"code":0,"data":{"app":{"app_id":"cli_test","status":1,"scopes":[{"scope":"space:document:retrieve","token_types":["user"]},{"scope":"drive:file:download","token_types":["user"]}]}}}).to_string();
+    let server=Server::raw(vec![raw("200 OK",denied),raw("200 OK",legacy),raw("200 OK",info)]).await;
+    let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("HTTP 200 的 21001 也要兼容");
+    assert_eq!(report.state,super::preflight::CheckState::Ready);
+    let requests=server.requests.lock().expect("请求");
+    assert!(requests[1].1.starts_with("POST /open-apis/auth/v3/tenant_access_token/internal"),"必须换到旧应用凭据接口");
+}
+
+/// 不这样会怎样：清单接口回一个没见过的错误码，整个接入在第一步硬失败，用户连「仍然授权」都点不到。
+#[tokio::test]
+async fn unknown_app_info_error_is_unavailable_not_fatal() {
+    use super::preflight::CheckState;
+    let raw=|status:&str,body:String| format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len());
+    let token=serde_json::json!({"code":0,"access_token":"APP-TOKEN-CANARY","expires_in":3600,"token_type":"Bearer"}).to_string();
+    let rejected=serde_json::json!({"code":21001,"msg":"OWNER-CANARY"}).to_string();
+    let server=Server::raw(vec![raw("200 OK",token.clone()),raw("200 OK",rejected)]).await;
+    let report=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect("读不到清单不是硬失败");
+    assert_eq!((report.state,report.reason,report.code),(CheckState::Unavailable,"app_info_rejected",21001),"要保留数值码供排查");
+    assert!(report.require_confirmation(false).is_ok(),"读不到清单仍须允许用户授权");
+    assert!(!serde_json::to_string(&report).expect("报告").contains("CANARY"),"错误正文不能进前端");
+    let server=Server::raw(vec![raw("200 OK",token),raw("503 Service Unavailable",serde_json::json!({"code":1}).to_string())]).await;
+    assert!(OAuthClient::testing(&server.base).preflight(&app(),false).await.is_err(),"服务端故障要报错让用户重试，不能当成检查完成");
+}
+
 /// 不这样会怎样：任意OAuth失败触发降级，旧接口失败循环，或异常旧token被接受。
 #[tokio::test]
 async fn app_token_compatibility_is_bounded_and_preserves_failure() {
@@ -149,7 +179,7 @@ async fn app_token_compatibility_is_bounded_and_preserves_failure() {
         let server=Server::raw(vec![raw(status,serde_json::json!({"code":code,"error":reason}))]).await;
         let error=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("其它错误不能回退");
         assert!(matches!(error,Error::FeishuOAuth(_)),"原始安全诊断须保留");
-        assert_eq!(server.requests.lock().expect("请求").len(),1,"只有真实400/21001能进行兼容请求");
+        assert_eq!(server.requests.lock().expect("请求").len(),1,"只有非5xx的21001能进行兼容请求");
     }
     for legacy in [
         serde_json::json!({"code":20002,"msg":"APP-SECRET-CANARY"}),

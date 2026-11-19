@@ -92,7 +92,8 @@
     "checked_at": "检查于",
     "edit_app": "修改应用信息",
     "auto_recheck": "在飞书后台开通后切回本窗口，会自动重新检查。",
-    "operation_root_meta": "读取根目录信息"
+    "operation_root_meta": "读取根目录信息",
+    "app_reason_app_info_rejected": "飞书拒绝了权限清单查询（错误码见下方）。可以直接授权，由飞书页面校验；也可以稍后重新检查。"
   },
   "file_keys": {
     "title": "公钥与私钥",

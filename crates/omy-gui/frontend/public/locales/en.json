@@ -92,7 +92,8 @@
     "checked_at": "Checked at",
     "edit_app": "Edit app details",
     "auto_recheck": "After enabling permissions in the Feishu console, switch back to this window and it checks again automatically.",
-    "operation_root_meta": "Read root folder info"
+    "operation_root_meta": "Read root folder info",
+    "app_reason_app_info_rejected": "Feishu rejected the permission-list query (error code below). You can sign in anyway and let Feishu validate, or check again later."
   },
   "file_keys": {
     "title": "Public & private keys",

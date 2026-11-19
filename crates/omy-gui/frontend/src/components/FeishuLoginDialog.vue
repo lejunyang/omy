@@ -211,6 +211,8 @@ onBeforeUnmount(() => {
           <button v-if="!placeId" type="button" class="linkbtn" data-feishu="edit" :disabled="busy" @click="editApp">{{ i18n.t('feishu.edit_app') }}</button>
         </div>
         <p class="fhint">{{ i18n.t(`feishu.app_reason_${appCheck.report.reason}`) }}</p>
+        <!-- 查不到清单时数值码是唯一的排查线索，不能只在日志里 -->
+        <p v-if="appCheck.report.state === 'unavailable' && appCheck.report.code" class="fhint" data-feishu="check-code">{{ i18n.t('feishu.oauth_codes') }} <code>{{ appCheck.report.code }}</code></p>
         <ul class="scopes">
           <li v-for="row in scopeRows" :key="row.scope" :data-feishu-scope="row.scope">
             <span class="mark" :class="row.granted === true ? 'ok' : row.granted === false ? 'no' : 'unk'">{{ row.granted === true ? '✓' : row.granted === false ? '✕' : '?' }}</span>

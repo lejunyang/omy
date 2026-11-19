@@ -126,9 +126,13 @@ impl OAuthClient {
     pub(crate) async fn application_token(&self, app: &AppCredentials) -> Result<Tokens> {
         let result=self.token(&[("grant_type","client_credentials"),("client_id",&app.app_id),("client_secret",&app.app_secret)],"app_check").await.map_err(|e|at_stage(e,"app_check"))?.into_tokens("app_check");
         match result {
-            // 真实应用返回invalid_scope/HTTP400/21001，使后续清单查询无法执行。
-            // 仅此确定失败尝试公开的旧应用凭据接口；用户授权/刷新绝不回退或重放。
-            Err(Error::FeishuOAuth(ref diagnostic)) if diagnostic.reason=="invalid_scope" && diagnostic.code==21001 && diagnostic.http_status==400 => self.legacy_application_token(app).await,
+            // 新版应用凭据接口对自建应用返回 21001，后续清单查询无法执行，改走公开的旧应用凭据接口。
+            //
+            // 只认数值码、不认 HTTP 状态与 error 字段：实测同一个 21001 先后出现过
+            // 「HTTP 400 + invalid_scope」和「HTTP 200 + 无 error 字段」两种形态。只匹配前一种时，
+            // 后一种落进 other，用户在第一步就被挡住，连「仍然授权」都走不到。
+            // 5xx 是服务端故障，不能当成确定的 21001 去换接口。用户授权/刷新绝不回退或重放。
+            Err(Error::FeishuOAuth(ref diagnostic)) if diagnostic.code==21001 && diagnostic.http_status<500 => self.legacy_application_token(app).await,
             other => other,
         }
     }

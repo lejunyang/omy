@@ -170,7 +170,7 @@ macOS 的 `open` 和 Linux 的 `xdg-open` 同样在后台执行并检查退出�
 
 权限清单查询本身需要「获取应用信息」权限（`application:application:self_manage`，应用身份）。一键开通链接会**连同它一起**带上，开通后检查就能读到清单；它只用于这一次查询，不会出现在用户授权里。查询受限时也可直接点「仍然授权」，请求所选读写范围。`offline_access` 仅在查询确认已开通后附加；其余情况使用短期登录。凭据由Rust短期句柄保管，10分钟后失效，关闭或锁定时清除。
 
-应用令牌阶段收到 `invalid_scope / HTTP400 / 21001` 时，兼容处理仅调用一次公开的旧自建应用凭据接口，再继续自身权限查询。填入 App ID 后即可点「一键开通权限」打开带范围的权限页，无需先填 Secret。
+应用令牌阶段收到错误码 `21001`（实测有 `HTTP400 + invalid_scope` 与 `HTTP200` 不带 error 字段两种形态，5xx 除外）时，兼容处理仅调用一次公开的旧自建应用凭据接口，再继续自身权限查询。权限清单查询本身返回未知错误码时，检查结果为「无法自动检查」并显示错误码，仍可「仍然授权」，不会挡住接入。填入 App ID 后即可点「一键开通权限」打开带范围的权限页，无需先填 Secret。
 
 CLI `app-check` 使用相同 Secret 通道；返回0后检查 `state`。`login` / `reauthorize` 先检查，再申请同一组合的细分scope；缺工作scope可继续在设备页开通，停用应用才返回 `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`、退出1。旧 `--app-permissions-checked` 保留兼容并隐藏。
 

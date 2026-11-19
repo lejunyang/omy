@@ -183,6 +183,7 @@ describe('FeishuLoginDialog',()=>{
     h.check.mockResolvedValue({handle:'check-test',report:{...report,state:'unavailable',reason:'management_scope_required',enabled_user_scopes:[],refresh_enabled:null,app_status:null,code:99991672}});
     const w=await filled();
     expect(w.find('[data-feishu-scope="drive:drive:readonly"] .mark').text()).toBe('?'); // 查不到不等于没开通，标 ✕ 会把用户引向错误方向。
+    expect(w.find('[data-feishu="check-code"]').text()).toContain('99991672'); // 读不到清单时错误码是唯一线索，必须显示。
     await w.find('[data-feishu="app-permission-open"]').trigger('click');await flushPromises();
     expect(h.permission).toHaveBeenCalledWith('cli_test',[],false,'check-test'); // 必须用后端按检查原因算好的链接，否则丢掉管理权限。
     w.unmount();

@@ -55,8 +55,14 @@ impl OAuthClient {
             return AppPreflight::unknown(&app.app_id,writable,status.as_u16(),code,"management_scope_required");
         }
         if status.as_u16()==403 {return AppPreflight::unknown(&app.app_id,writable,status.as_u16(),code,"query_denied");}
+        // 应用凭据已经验证通过，到这里只是「读不到权限清单」。清单只是授权前的预检查，
+        // 读不到就报「无法自动检查」并保留数值码，让用户仍可授权；当成硬失败的话，
+        // 一个未知错误码就把整个接入挡在第一步。5xx 仍按服务端故障报错，让用户稍后重试。
+        if status.is_server_error() {
+            return Err(Error::FeishuOAuth(Box::new(super::auth::OAuthFailure {stage:"app_check",reason:"server_error",code,http_status:status.as_u16()})));
+        }
         if !status.is_success() || code!=0 {
-            return Err(Error::FeishuOAuth(Box::new(super::auth::OAuthFailure {stage:"app_check",reason:"other",code,http_status:status.as_u16()})));
+            return AppPreflight::unknown(&app.app_id,writable,status.as_u16(),code,"app_info_rejected");
         }
         let info = value.pointer("/data/app").ok_or_else(||at_stage(protocol(),"app_check"))?;
         if info.get("app_id").and_then(|v|v.as_str()) != Some(app.app_id.as_str()) { return Err(at_stage(protocol(),"app_check")); }
