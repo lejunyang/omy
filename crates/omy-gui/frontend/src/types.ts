@@ -25,7 +25,7 @@ export interface FeishuLoginRequest {
 }
 export interface FeishuOAuthDiagnostic {
   stage: 'app_check' | 'device_request' | 'token_poll' | 'account' | 'save' | 'refresh';
-  reason: 'no_authorizable_scopes' | 'scope_adaptation_required' | 'app_owner_required' | 'app_review_pending' | 'access_denied' | 'expired_token' | 'cancelled' | 'invalid_grant' | 'invalid_client' | 'invalid_scope' | 'app_unavailable' | 'server_error' | 'unsupported_grant_type' | 'network_error' | 'response_invalid' | 'authentication_failed' | 'request_denied' | 'storage_error' | 'unsupported_token_type' | 'other';
+  reason: 'no_authorizable_scopes' | 'scope_adaptation_required' | 'app_owner_required' | 'app_review_pending' | 'access_denied' | 'expired_token' | 'cancelled' | 'invalid_grant' | 'invalid_client' | 'invalid_scope' | 'app_unavailable' | 'server_error' | 'unsupported_grant_type' | 'network_error' | 'response_invalid' | 'authentication_failed' | 'request_denied' | 'storage_error' | 'unsupported_token_type' | 'platform_policy' | 'other';
   /** 0 表示没有收到 HTTP 响应或没有服务端数值码，不代表授权成功。 */
   code: number;
   http_status: number;

@@ -328,7 +328,12 @@ fn device_denial_reason(message: Option<&str>) -> Option<&'static str> {
 }
 fn oauth_error(stage: &'static str, http_status: u16, code: i64, error: Option<&str>) -> Error {
     // access_denied 只能证明这次授权没有获准，不能断言用户点了拒绝，更不能说云盘没权限。
-    let reason = match error {
+    //
+    // 21001 优先于 error 字段：它是飞书平台侧访问控制策略的拒绝（Access denied by access
+    // control/platform policy），不是凭据或 scope 错误；同一码出现过带 invalid_scope 和不带
+    // error 两种形态。2026-10 起大量见于豆包账号下的应用，令牌签发、刷新和用户授权都被拒，
+    // 客户端无法绕过。归成 other 的话用户只看到「按错误码排查」，会去反复开通权限、发布版本。
+    let reason = if code == 21001 { "platform_policy" } else { match error {
         Some("access_denied") => "access_denied",
         Some("no_authorizable_scopes") => "no_authorizable_scopes",
         Some("scope_adaptation_required") => "scope_adaptation_required",
@@ -342,7 +347,7 @@ fn oauth_error(stage: &'static str, http_status: u16, code: i64, error: Option<&
         Some("server_error") => "server_error",
         Some("unsupported_grant_type") => "unsupported_grant_type",
         _ => match code { 20002 => "invalid_client", 20009 | 20010 | 20048 | 20069 => "app_unavailable", 20027 | 20068 => "invalid_scope", 20036 => "unsupported_grant_type", 20050 | 20072 => "server_error", _ => "other" },
-    };
+    } };
     Error::FeishuOAuth(Box::new(OAuthFailure { stage, reason, code, http_status }))
 }
 

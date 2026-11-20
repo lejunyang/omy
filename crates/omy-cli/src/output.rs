@@ -227,7 +227,9 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
         return 1;
     }
     // OAuth 终态要保留发生阶段与数值码，不把 access_denied 说成云盘资源权限不足。
-    const ACCESS_DENIED_HINT: &str = "若授权页提示「当前账号无法使用」：先确认应用已在「版本管理与发布」发布、可用范围包含当前账号且审核通过；都满足仍失败时请保留上面的阶段和错误码排查。";
+    const ACCESS_DENIED_HINT: &str = "若授权页提示「当前账号无法使用」且应用属于豆包账号：通常是飞书平台策略限制（应用检查会报 21001），开通权限或发布版本无法解决，需改用企业账号下的应用。其它情况先确认应用已发布、可用范围包含当前账号，并保留上面的阶段和错误码排查。";
+    // 21001：飞书平台策略拒绝，客户端无法绕过；见 omy-remote auth::oauth_error 的说明
+    const PLATFORM_POLICY_HINT: &str = "飞书平台策略拒绝了这个应用（21001），不是权限或配置问题，omy 无法绕过。目前主要见于豆包账号下的应用；请用不关联豆包的企业账号重新创建自建应用，再把文件夹共享或转移过去。";
     if let Some(omy_remote::Error::FeishuOAuth(diagnostic)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
         let value = feishu_oauth_json(diagnostic);
         if out.is_json() { out.result("", &value); } else {
@@ -235,6 +237,7 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
             // access_denied 只说明授权没成，原因要看飞书页面。只给错误码的话用户会去反复开通权限，
             // 所以列出已知要满足的前提；这不是确诊，满足后仍失败要带错误码排查
             if diagnostic.reason == "access_denied" { eprintln!("{ACCESS_DENIED_HINT}"); }
+            if diagnostic.reason == "platform_policy" { eprintln!("{PLATFORM_POLICY_HINT}"); }
         }
         return 1;
     }

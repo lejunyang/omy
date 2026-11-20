@@ -48,7 +48,7 @@
     "stage_account": "Read account",
     "stage_save": "Save login",
     "stage_refresh": "Refresh login",
-    "reason_access_denied": "Authorization didn't complete. If the Feishu page said the current account can't use the app, first confirm the app has a published, approved version (Version Management & Release) whose availability includes you. If that's all in place, keep the error code below for troubleshooting.",
+    "reason_access_denied": "Authorization didn't complete. If the Feishu page said the current account can't use the app and listed every permission as not grantable, and the app belongs to a Doubao account, this is usually a Feishu platform policy restriction (the app check also reports 21001); enabling permissions or publishing won't fix it, so use an app under an enterprise account. Otherwise, confirm the app is published with you in its availability, and keep the error code below for troubleshooting.",
     "reason_no_authorizable_scopes": "Feishu found no scopes to enable or authorize. Check user scopes and organization restrictions.",
     "reason_scope_adaptation_required": "Complete the app's pending permission adaptation in its console.",
     "reason_app_owner_required": "Authorize with the account that owns this app.",
@@ -93,7 +93,8 @@
     "edit_app": "Edit app details",
     "auto_recheck": "After enabling permissions in the Feishu console, switch back to this window and it checks again automatically.",
     "operation_root_meta": "Read root folder info",
-    "app_reason_app_info_rejected": "Feishu rejected the permission-list query (error code below). You can sign in anyway and let Feishu validate, or check again later."
+    "app_reason_app_info_rejected": "Feishu rejected the permission-list query (error code below). You can sign in anyway and let Feishu validate, or check again later.",
+    "reason_platform_policy": "Feishu's platform policy blocked this app (error 21001). This is not a permission or configuration problem, and omy can't work around it. It currently affects mainly apps created under Doubao accounts; enabling permissions or publishing versions won't change it. The workaround is to create the custom app under an enterprise/team account not linked to Doubao, then share or move the folders you need there."
   },
   "file_keys": {
     "title": "Public & private keys",

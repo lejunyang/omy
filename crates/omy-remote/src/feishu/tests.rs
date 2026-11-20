@@ -168,6 +168,19 @@ async fn unknown_app_info_error_is_unavailable_not_fatal() {
     assert!(OAuthClient::testing(&server.base).preflight(&app(),false).await.is_err(),"服务端故障要报错让用户重试，不能当成检查完成");
 }
 
+/// 不这样会怎样：新旧两个应用凭据接口都回 21001（平台策略拒绝，真实复现）时归成 other，
+/// 用户只看到「按错误码排查」，去反复开通权限、发布版本，而这根本不是应用配置问题。
+#[tokio::test]
+async fn app_check_21001_on_both_endpoints_is_platform_policy() {
+    let raw=|status:&str,body:String| format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len());
+    let blocked=serde_json::json!({"code":21001,"msg":"Access denied by access control policy. POLICY-CANARY"}).to_string();
+    let server=Server::raw(vec![raw("200 OK",blocked.clone()),raw("200 OK",blocked)]).await;
+    let Error::FeishuOAuth(error)=OAuthClient::testing(&server.base).preflight(&app(),false).await.expect_err("策略拒绝") else {panic!("要保留安全诊断");};
+    assert_eq!((error.stage,error.reason,error.code),("app_check","platform_policy",21001));
+    assert!(!error.to_string().contains("CANARY"),"服务端正文不能回显");
+    assert_eq!(server.requests.lock().expect("请求").len(),2,"旧接口也被拒后不能再查清单或循环");
+}
+
 /// 不这样会怎样：任意OAuth失败触发降级，旧接口失败循环，或异常旧token被接受。
 #[tokio::test]
 async fn app_token_compatibility_is_bounded_and_preserves_failure() {

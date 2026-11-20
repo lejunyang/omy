@@ -158,6 +158,13 @@ describe('FeishuLoginDialog',()=>{
     expect(w.find('[data-feishu="open"]').attributes('disabled')).toBeUndefined(); // 完成后要恢复可用。
     w.unmount();
   });
+  it('平台策略拒绝（21001）显示具体原因，不再让用户按错误码自查',async()=>{
+    h.check.mockRejectedValue({code:'feishu_oauth_failed',params:{oauth_diagnostic:{stage:'app_check',reason:'platform_policy',code:21001,http_status:200}}});
+    const w=await filled();
+    expect(w.find('[data-feishu="oauth-diagnostic"]').text()).toContain('feishu.reason_platform_policy'); // 否则用户以为是配置问题，反复开通权限、发布版本。
+    expect(w.find('[data-feishu="error-permission-open"]').exists()).toBe(false); // 开通权限解决不了策略拒绝，不能给出误导入口。
+    w.unmount();
+  });
   it('检查阶段权限错误直接提供当前应用的带范围入口',async()=>{
     h.check.mockRejectedValue({code:'feishu_oauth_failed',params:{oauth_diagnostic:{stage:'app_check',reason:'invalid_scope',code:21001,http_status:400}}});
     const w=await filled();

@@ -58,6 +58,8 @@ Windows改为限定依赖 `opener 0.9.0` 的 `open`，HTTPS原文交给 `ShellEx
 
 ## 6. 验证记录
 
+2026-11-20 结论：21001 是飞书平台访问控制策略拒绝（Access denied by access control / platform policy），兼容到旧 `tenant_access_token/internal` 后同样返回 HTTP200 + 21001。用户应用属于「豆包账号」，与 larksuite/cli #2815、#2902，openclaw-lark #639 的报告一致：2026-10-13 起豆包账号下的应用令牌签发、刷新和用户授权均被拒，官方无公开答复，社区报告改用企业账号重建应用可用。omy 现将 21001 统一归为 `platform_policy` 并直接说明原因与出路，不再归入 other。
+
 2026-11-19 真实复现：同一 21001 以 `HTTP200`、无 error 字段的形态出现（日志 `app_check / other / 200 / 21001`），原来只匹配 `HTTP400 + invalid_scope` 的兼容条件没有命中，接入在第一步失败。现改为只认数值码 21001（排除 5xx）；清单接口自身的未知错误码降为 `Unavailable / app_info_rejected`，不再硬失败。日志无法区分 21001 来自令牌还是清单接口，两条路径都已兜住。
 
 旧scope版本真实验收：应用凭据检查已越过21001，返回management_scope_required，未取得完整用户scope清单；用户再次打开设备页仍是空权限提示，轮询再次 `token_poll/access_denied/400/20096`，尚无用户token、账号读取或位置注册。Windows打开按钮未在PIP显示浏览器，既有Edge位于主桌面，尚未核到对应新tab。
