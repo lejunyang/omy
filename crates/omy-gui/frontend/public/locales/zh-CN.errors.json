@@ -242,6 +242,7 @@
   "remote_cache_full": "缓存放不下了：这一批加起来超过了缓存上限。可在设置里调大上限，或对重要的文件用「永久保留」",
   "remote_scan_interrupted": "没能列完全部文件，已找到的都处理了。重新执行一次即可接着来，缓存过的会自动跳过",
   "remote_too_large": "文件超过 Telegram 的单文件上限：普通账号约 2 GB，Premium 约 4 GB",
+  "tg_relogin_locked": "这个账号已经在列表里，并且设了密码。请先打开它、输入密码解锁，再重新登录",
   "remote_open_failed": "打不开这个远程文件，它可能已损坏或密码不对",
   "remote_readonly": "这个位置是只读的",
   "remote_source_unidentified": "认不出这个远程位置，请重新连接后再试",

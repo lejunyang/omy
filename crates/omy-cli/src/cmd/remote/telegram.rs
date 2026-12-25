@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use omy_core::crypto::Kek;
 use omy_remote::placebook::protect_key;
 use omy_remote::telegram::appid_store::{self, ResolveError};
 use omy_remote::telegram::login::CodeShape;
@@ -45,7 +46,9 @@ use serde_json::json;
 use crate::cmd::KdfProfile;
 use crate::password::{PasswordSource, read_password};
 
-use super::{Ctx, find_place, mutate_places, qrterm, rt};
+use super::{
+    Ctx, PlacePasswordArgs, find_place, mutate_places, qrterm, resolve_place_password, rt,
+};
 
 /// Telegram 子命令。
 #[derive(Debug, Subcommand)]
@@ -790,7 +793,12 @@ fn register_and_report(
         chosen.expect("闭包必然给 chosen 赋值")
     };
 
-    if let Err(e) = session::adopt_pending(&id) {
+    let app = resolve_app(AppIdChoice::FromConfig, ctx.config_path).map_err(|e| anyhow!("{e}"))?;
+    let keks = existing_place_keks(ctx, &id, duplicate)?;
+    if let Err(e) = session::adopt_pending(&app, &id, &keks) {
+        if duplicate {
+            bail!("登录成功，但没能更新位置 {id} 的登录态：{e}");
+        }
         ctx.out.warn(&format!("收编登录态失败（不影响本次已登录）：{e}"));
     }
 
@@ -804,6 +812,24 @@ fn register_and_report(
     };
     ctx.out.result(&human, &success_payload(&id, &label, duplicate, user_id, session_saved));
     Ok(())
+}
+
+/// 重新登录一个已有的位置时，打开它要用的钥匙。设过密码的会当场问。
+///
+/// 没有钥匙就换不了里面的登录态；直接覆盖的话，这个位置的密码就没了。
+fn existing_place_keks(ctx: &Ctx<'_>, id: &str, existing: bool) -> Result<Vec<Kek>> {
+    let sp = existing
+        .then(|| match ctx.config_path {
+            Some(p) => omy_config::Config::load_from(p),
+            None => omy_config::Config::load(),
+        })
+        .transpose()?
+        .and_then(|c| c.remote.places.into_iter().find(|p| p.id == id));
+    let password = match &sp {
+        Some(sp) => resolve_place_password(sp, &PlacePasswordArgs::default())?,
+        None => None,
+    };
+    connect::place_keks(id, password.as_deref()).map_err(|e| anyhow!("{e}"))
 }
 
 /// 登录成功的结构化结果。**绝不**放任何秘密（验证码、二步密码、tg:// 票据）。
@@ -943,7 +969,8 @@ async fn run_tdata_import(
     };
 
     // 4. 落 session 到该 id（独立副本，与 Telegram Desktop 再无关系）。
-    let saved_ok = match session::save_current(&saved, &id) {
+    let keks = existing_place_keks(ctx, &id, duplicate)?;
+    let saved_ok = match session::replace(&saved, &id, &keks) {
         Ok(_) => true,
         Err(session::SessionError::NoProtector) => {
             ctx.out.warn("这台机器没有可用的凭据库，导入的登录态不会保存");

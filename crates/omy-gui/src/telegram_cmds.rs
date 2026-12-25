@@ -637,6 +637,7 @@ pub fn telegram_tdata_check(path: String) -> bool {
 #[tauri::command]
 pub async fn telegram_tdata_import(
     reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
+    state: tauri::State<'_, crate::commands::Shared>,
     path: String,
     passcode: Option<String>,
 ) -> CmdResult<RegisterOutcome> {
@@ -689,11 +690,10 @@ pub async fn telegram_tdata_import(
     // 去重在**建位置之前**做——这样命中时根本不必回滚一个刚建的位置。
     // exclude 传 None：tdata 这条路此刻还没有属于自己的占位。
     if let Some(existing) = dedupe_target(&reg, user_id, None) {
-        // 命中已有账号：不新建。用这次的登录态覆盖已有位置的 session 与连接，
-        // 不留孤儿——tdata 的 session 此刻还没落盘，直接 save_current 到
-        // 已有位置的 id 即可。
-        if let Err(e) = tgsession::save_current(&saved, &existing) {
-            eprintln!("[omy] 覆盖已有账号 session 失败：{e}");
+        // 命中已有账号：不新建，用这次的登录态换掉已有位置的，它设的密码照旧。
+        match tgsession::replace(&saved, &existing, &crate::place_keys::unlock_keks(&state)) {
+            Ok(_) | Err(tgsession::SessionError::NoProtector) => {}
+            Err(e) => return Err(replace_error(&e)),
         }
         reg.update_telegram_connection(&existing, store, proxy.clone(), user_id);
         if let Err(e) = reg.persist() {
@@ -792,6 +792,15 @@ fn dedupe_target(
     reg.find_telegram_by_user(uid, exclude)
 }
 
+/// 新的登录态放不进去：这个账号的位置设了密码，还没解锁。
+fn replace_error(e: &tgsession::SessionError) -> CmdError {
+    let code = match e {
+        tgsession::SessionError::PlaceLocked => "tg_relogin_locked",
+        _ => "tg_session_unreadable",
+    };
+    CmdError::with(code, detail(&e.to_string()))
+}
+
 /// # 每次调用都新建一个位置，**不再复用已有的**
 ///
 /// 早先这里会先查「有没有 Telegram 位置」，有就直接返回那个 id。那基于
@@ -838,13 +847,10 @@ pub async fn telegram_place_connect(
 
     // 去重：这个账号是不是已经加过了？此处还没建位置，exclude 传 None。
     if let Some(existing) = dedupe_target(&reg, user_id, None) {
-        // 命中已有账号：不新建。用这次更新鲜的登录态覆盖已有位置的连接，
-        // 并把 PENDING 那份 session 收编成已有位置的（覆盖旧的），
-        // 绝不留孤儿 session 文件。
+        // 命中已有账号：不新建。把 PENDING 那份 session 收编成已有位置的，它设的密码
+        // 照旧。先收编再换连接：位置锁着时收编不了，那就什么都不该变
+        tgsession::adopt_pending(&app, &existing, &keks).map_err(|e| replace_error(&e))?;
         reg.update_telegram_connection(&existing, store, proxy.clone(), user_id);
-        if let Err(e) = tgsession::adopt_pending(&existing) {
-            eprintln!("[omy] 覆盖已有账号 session 失败：{e}");
-        }
         if let Err(e) = reg.persist() {
             eprintln!("[omy] 保存 Telegram 位置失败：{e}");
         }
@@ -863,7 +869,7 @@ pub async fn telegram_place_connect(
     //
     // 不做这一步的话，下次启动按位置 id 去找必然落空，用户要重新扫码——
     // 而 pending 那份还躺在磁盘上，成了谁也不认领的孤儿。
-    if let Err(e) = tgsession::adopt_pending(&id) {
+    if let Err(e) = tgsession::adopt_pending(&app, &id, &keks) {
         eprintln!("[omy] 收编 Telegram 登录态失败：{e}");
     }
 
