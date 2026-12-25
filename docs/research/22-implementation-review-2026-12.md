@@ -448,7 +448,7 @@
 - 打开加密文件夹里的空文件，会多显示下一个文件的一个字符。`gui/protocol.rs:235` **状态：** 已修复，空文件的正文就是空的。
 - 锁定后重命名框里还留着真名，改密码重试用的密码也没清。`fe/App.vue:1088` **状态：** 已修复，锁定时关掉所有对话框并清掉重试用的密码。
 - 前端开着对话框权限，文档说没开。`gui` 的 `capabilities/default.json:8`
-- 密码错误时 `omy verify` 的退出码是「文件损坏」。`cli/cmd/verify.rs:144`
+- 密码错误时 `omy verify` 的退出码是「文件损坏」。`cli/cmd/verify.rs:144` **状态：** 已修复，密码不对返回 3，文件损坏返回 4，读不到文件返回 1。
 - KeePassXC 弹窗没人理时会一直等。`omy-password-manager/src/keepassxc.rs:211`
 
 ## 检查过、可以放心的部分

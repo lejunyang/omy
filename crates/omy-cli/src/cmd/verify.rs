@@ -59,6 +59,9 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
 
     let mut results = Vec::new();
     let mut failed = 0usize;
+    // 退出码按最严重的那个给：有文件坏了是 4；都没坏、只是密码不对是 3；
+    // 只是读不到文件是 1
+    let mut worst: Option<omy_core::Error> = None;
 
     for f in &a.files {
         let data = match std::fs::read(f) {
@@ -88,6 +91,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
                     "stage": "header",
                     "error": e.to_string(),
                 }));
+                worst = Some(omy_core::Error::ContentHashMismatch);
                 continue;
             }
         };
@@ -115,6 +119,11 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
                 Err(e) => {
                     ctx.out.warn(&format!("{}: {e}", f.display()));
                     failed += 1;
+                    if !matches!(e, omy_core::Error::NoMatchingSlot) {
+                        worst = Some(omy_core::Error::ContentHashMismatch);
+                    } else if worst.is_none() {
+                        worst = Some(omy_core::Error::NoMatchingSlot);
+                    }
                     results.push(json!({
                         "file": f.display().to_string(),
                         "ok": false,
@@ -147,9 +156,12 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     );
 
     if failed > 0 {
-        // 用 core 的错误类型以取得正确的退出码
-        return Err(anyhow::Error::new(omy_core::Error::ContentHashMismatch)
-            .context(format!("{failed} 个文件校验失败")));
+        let why = format!("{failed} 个文件校验失败");
+        return Err(match worst {
+            // 用 core 的错误类型以取得正确的退出码
+            Some(e) => anyhow::Error::new(e).context(why),
+            None => anyhow::anyhow!(why),
+        });
     }
     Ok(())
 }

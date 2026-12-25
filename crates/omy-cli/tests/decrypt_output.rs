@@ -147,3 +147,30 @@ fn a_damaged_file_is_reported_and_the_rest_restored() {
     assert!(!d.0.join("out/src/a.txt").exists());
     assert_eq!(std::fs::read(d.0.join("out/src/b.txt")).unwrap(), bytes(9000, 2));
 }
+
+/// `verify` 的退出码分得清「密码不对」「文件坏了」「读不到文件」。
+///
+/// 不这样会怎样：备份脚本拿错密码时收到「文件损坏」，用户以为备份毁了。
+#[test]
+fn verify_tells_a_wrong_password_from_a_damaged_file() {
+    let d = Dir::new("verify-code");
+    d.write("a.txt", &bytes(4000, 7));
+    assert!(encrypt(&d.0, &["a.txt"]).status.success());
+    d.write("wrong.txt", b"not this one");
+    let mut damaged = std::fs::read(d.0.join("a.txt.omy")).unwrap();
+    let last = damaged.len() - 40;
+    damaged[last] ^= 1;
+    d.write("bad.omy", &damaged);
+
+    let code = |pw: &[&str], files: &[&str]| {
+        omy(&d.0, &[&["verify"], pw, files].concat()).status.code()
+    };
+    let right = ["--password-env", "OMY_TEST_PW"];
+    let wrong = ["--password-file", "wrong.txt"];
+    assert_eq!(code(&right, &["a.txt.omy"]), Some(0));
+    assert_eq!(code(&wrong, &["a.txt.omy"]), Some(3));
+    assert_eq!(code(&right, &["bad.omy"]), Some(4));
+    assert_eq!(code(&right, &["nosuch.omy"]), Some(1));
+    // 几个文件各有各的问题时，报最严重的
+    assert_eq!(code(&right, &["nosuch.omy", "bad.omy", "a.txt.omy"]), Some(4));
+}
