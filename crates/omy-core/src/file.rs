@@ -1090,14 +1090,26 @@ pub fn rewrite_key_access_header(
 pub fn rewrite_key_access_file(
     path: &std::path::Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
 ) -> Result<()> {
-    use std::io::Seek as _;
     let head = crate::scan::read_header_area(path)?;
-    let old = peek_header(&head)?;
-    let new_head = rewrite_key_access_header(&head, keks, private_keys, keys)?;
+    replace_header_file(path, &rewrite_key_access_header(&head, keks, private_keys, keys)?)
+}
+
+/// 原子地换掉磁盘文件的头部，载荷按有界缓冲原样搬运。
+///
+/// 改密码只动头部，把几 GB 的视频整个读进内存再写一遍，在手机上会被系统结束。
+/// `new_head` 必须出自同一个文件、同一把 FEK，否则后面的载荷解不开——这里不验，
+/// 由调用方在写盘之前确认保留的钥匙都能打开它。
+///
+/// # Errors
+///
+/// 原文件不是 omy 文件、读写失败时返回，此时原文件不变。
+pub fn replace_header_file(path: &std::path::Path, new_head: &[u8]) -> Result<()> {
+    use std::io::Seek as _;
+    let old = peek_header(&crate::scan::read_prefix(path, FIXED_HEADER_LEN)?)?;
     let mut input = std::fs::File::open(path)?;
     input.seek(std::io::SeekFrom::Start(u64::from(old.header_len)))?;
     let mut output = crate::fsatomic::AtomicWriter::create(path)?;
-    output.write_all(&new_head)?;
+    output.write_all(new_head)?;
     std::io::copy(&mut input, &mut output)?;
     // Windows 源句柄必须在原子替换前释放，否则无法提交。
     drop(input);

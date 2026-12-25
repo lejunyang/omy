@@ -177,7 +177,7 @@ fn password_rewrite_external_edit_and_fek_rotation_preserve_public_access() {
     let edited = omy_core::reencrypt::replace_plaintext_preserving_slots_with_keys(&rewrite.bytes, &[], std::slice::from_ref(&private), b"after external edit", &omy_core::reencrypt::ReplacementMetadata::default(), nonce).expect("私钥外部编辑");
     assert!(file::open(&edited.bytes, std::slice::from_ref(&next)).is_ok(), "私钥编辑不能丢掉未知密码和恢复入口");
     assert_eq!(file::open_with_keys(&edited.bytes, &[], std::slice::from_ref(&private)).expect("私钥打开").decrypt_all(&edited.bytes).expect("编辑内容"), b"after external edit", "回写必须使用新内容而不丢授权");
-    let rotated = omy_core::reencrypt::rotate_fek_with_keys_and_progress(&edited.bytes, &[], std::slice::from_ref(&private), &[], None, &RandomMaterial::generate(), None, None).expect("私钥轮换");
+    let rotated = omy_core::reencrypt::rotate_fek_with_keys(&edited.bytes, &[], std::slice::from_ref(&private), &[], None, &RandomMaterial::generate()).expect("私钥轮换");
     let new_opened = file::open_with_keys(&rotated.bytes, &[], std::slice::from_ref(&private)).expect("轮换私钥访问");
     assert_eq!(new_opened.decrypt_all(&rotated.bytes).expect("轮换内容"), b"after external edit", "公钥入口必须封装新 FEK 而不是继续封旧 FEK");
     assert_ne!(new_opened.fek().as_key().as_bytes(), file::open_with_keys(&edited.bytes, &[], std::slice::from_ref(&private)).expect("旧 FEK").fek().as_key().as_bytes(), "轮换必须真的更换 FEK");

@@ -252,18 +252,12 @@ fn read_slots(_state: &Shared, req: &SlotQuery) -> CmdResult<SlotList> {
 }
 /// 造一个把 core 进度转成前端事件的回调。
 ///
-/// `stage` / `stages` 直接映射成 `index` / `total_files`，复用前端现成的
-/// 「第 i / n 个」渲染——轮换的两个阶段（读一遍、写一遍）对用户来说正好
-/// 就是"两步"。
-///
 /// 按整百分比节流：不节流的话 256 KiB 分块下处理 1 GB 要发四千多次事件，
 /// IPC 开销反而拖慢操作，进度条也会因刷新过密而卡顿（与 encrypt.rs 同一
 /// 理由，改动时两处都要看）。
 fn progress_cb<'a>(
     app: &'a tauri::AppHandle,
     name: &'a str,
-    stage: usize,
-    stages: usize,
 ) -> impl FnMut(u64, u64) + 'a {
     let mut last_pct = u8::MAX;
     move |done: u64, total: u64| {
@@ -282,8 +276,8 @@ fn progress_cb<'a>(
         let _ = app.emit(
             ENCRYPT_PROGRESS_EVENT,
             EncryptProgress {
-                index: stage,
-                total_files: stages,
+                index: 1,
+                total_files: 1,
                 name: name.to_owned(),
                 done,
                 total,
@@ -438,6 +432,26 @@ fn managed_rewrite(
     omy_core::keyslot::rewrite_slots_managed(data, &[current.duplicate()], &plans, &dir)
         .map_err(map_core_err)
 }
+/// 读文件头。改密码只动头部，不需要把几 GB 的载荷读进内存。
+fn read_head(path: &Path) -> CmdResult<Vec<u8>> {
+    omy_core::scan::read_header_area(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
+        _ => CmdError::code("io_error"),
+    })
+}
+
+/// 换掉文件头，载荷原样保留。写之前逐把确认保留的钥匙都能打开。
+///
+/// 顺序不能反：先覆盖再发现打不开，用户就同时失去了旧文件和访问权。也不能只验
+/// 第一把——新增密码最容易犯的错是新的能开、原来的被挤掉。
+fn write_head(path: &Path, head: &[u8], keep: &[Kek]) -> CmdResult<()> {
+    for k in keep {
+        omy_core::file::open(head, &[k.duplicate()])
+            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
+    }
+    omy_core::file::replace_header_file(path, head).map_err(|_| CmdError::code("io_error"))
+}
+
 fn run(
     ticket: &SessionTicket,
     app: &tauri::AppHandle,
@@ -450,10 +464,7 @@ fn run(
     if path.is_dir() {
         return run_tree(app, ticket, path, req, action);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
 
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
     let params = header.argon2_params();
@@ -463,37 +474,25 @@ fn run(
     let next = derive_optional(&req.next, &header.vault_salt, params)?;
     let keep = action.keep(&current, next);
 
-    // 两条路径只差这一步：slot 改写只动头部，轮换要把载荷读一遍再写一遍。
-    // 前后的检查（自证可打开、原子写回、装入会话）完全共用——分开写的话，
-    // 将来加一项检查就必然漏掉一边
-    let (bytes, slot_used) = if action.rewrites_payload() {
+    let slot_used = if action.rewrites_payload() {
         // 进度条上显示文件名，让用户知道在处理哪个文件。
         // 取磁盘名而不是解出来的原名：这一步还没解密，而且用户是在列表里
         // 按显示名选中它的
         let shown = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        // 两个阶段各自独立汇报，不合成一条总进度：合成会让进度条在中点
-        // 莫名减速（读的速度和写的速度不一样），用户以为卡住了
-        let mut dec = progress_cb(app, &shown, 1, 2);
-        let mut enc = progress_cb(app, &shown, 2, 2);
-        let out = omy_core::reencrypt::rotate_fek_with_progress(
-            &data,
-            &[current],
-            &keep,
-            &omy_core::file::RandomMaterial::generate(),
-            Some(&mut dec),
-            Some(&mut enc),
-        )
-        .map_err(map_core_err)?;
-        (out.bytes, out.slot_used)
+        let mut tick = progress_cb(app, &shown);
+        omy_core::reencrypt::rotate_file(path, &[current], &keep, Some(&mut tick))
+            .map_err(map_core_err)?
+            .slot_used
     } else if header.has_flag(omy_core::header::flags::SLOT_DIRECTORY) {
         // 这里再开一次只是用 FEK 解头部，不含 Argon2，开销可忽略；
         // 换来的是不必把 OpenedFile 从上面一路传下来
         let opened = omy_core::file::open(&data, &[current.duplicate()])
             .map_err(|_| CmdError::code("wrong_password"))?;
         let out = managed_rewrite(&data, &opened, &current, &keep, action, req.slot_index)?;
-        (out.bytes, out.slot_used)
+        write_head(path, &out.bytes, &keep)?;
+        out.slot_used
     } else {
         // 可否认模式收到 slot_index 要如实拒绝，不能悄悄忽略：
         // 用户以为删掉的是某一个，实际做的是「清掉其余全部」
@@ -502,20 +501,9 @@ fn run(
         }
         let out = omy_core::keyslot::rewrite_slots(&data, &[current], &keep, action.other_slots())
             .map_err(map_core_err)?;
-        (out.bytes, out.slot_used)
+        write_head(path, &out.bytes, &keep)?;
+        out.slot_used
     };
-
-    // 写回前先自证每个保留密码都能打开新文件。逐个验而不是只验第一个：
-    // add 最容易犯的错是新密码能开、原密码被挤掉，只验一个正好漏掉。
-    //
-    // 顺序不能反——先覆盖原文件再发现打不开，用户就同时失去了旧文件
-    // 和访问权
-    for k in &keep {
-        omy_core::file::open(&bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &bytes).map_err(|_| CmdError::code("io_error"))?;
 
     // 把改动后仍然有效的密码装进会话，否则列表会把这个文件显示成
     // 「🔒 需要密码」——用户刚刚才输过密码，再被问一次很荒唐。
@@ -815,6 +803,7 @@ fn run_retry(
         &action.keep(&current, next),
         req.rotate,
         action.other_slots(),
+        omy_core::slotdir::SlotKind::Vault,
         if req.rotate { Some(&mut tick) } else { None },
     )
     .map_err(map_core_err)?;
@@ -1001,10 +990,7 @@ fn run_recovery(ticket: &SessionTicket, req: &RecoveryRequest) -> CmdResult<Reco
     if path.is_dir() {
         return run_recovery_tree(ticket, req, path);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
 
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
     let params = header.argon2_params();
@@ -1047,15 +1033,7 @@ fn run_recovery(ticket: &SessionTicket, req: &RecoveryRequest) -> CmdResult<Reco
         .map_err(map_core_err)?
     };
 
-    // 写回前自证：恢复码真的能打开新文件。顺序不能反——先写回再发现
-    // 恢复码无效，用户会拿着一张废纸以为自己有了兜底
-    for k in &keep {
-        omy_core::file::open(&out.bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &out.bytes)
-        .map_err(|_| CmdError::code("io_error"))?;
+    write_head(path, &out.bytes, &keep)?;
 
     // 当前密码仍然有效，装回会话：用户刚输过它，不该再被问一次
     ticket.with_session(|s| {
@@ -1127,10 +1105,7 @@ fn run_restore(ticket: &SessionTicket, req: &RestoreRequest) -> CmdResult<Restor
     if path.is_dir() {
         return run_restore_tree(ticket, req, path);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
 
     // 解析错误要把 core 的原文带出去。它会说「第 7 个词『acadmic』不在
@@ -1191,13 +1166,7 @@ fn run_restore(ticket: &SessionTicket, req: &RestoreRequest) -> CmdResult<Restor
         .map_err(map_core_err)?
     };
 
-    for k in &keep {
-        omy_core::file::open(&out.bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &out.bytes)
-        .map_err(|_| CmdError::code("io_error"))?;
+    write_head(path, &out.bytes, &keep)?;
 
     // 装入新密码：用户刚设完，列表该立刻显形
     ticket.with_session(|s| {

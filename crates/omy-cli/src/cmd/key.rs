@@ -231,8 +231,7 @@ fn recovery(ctx: &Ctx<'_>, a: &RecoveryArgs) -> Result<()> {
     if a.file.is_dir() {
         return recovery_tree(ctx, a);
     }
-    let data = std::fs::read(&a.file)
-        .with_context(|| format!("读取 {} 失败", a.file.display()))?;
+    let data = read_head(&a.file)?;
     let h = omy_core::file::peek_header(&data)?;
 
     let src = PasswordSource {
@@ -298,7 +297,7 @@ fn recovery(ctx: &Ctx<'_>, a: &RecoveryArgs) -> Result<()> {
         );
     }
 
-    omy_core::fsatomic::write_atomic(&a.file, &out.bytes)
+    omy_core::file::replace_header_file(&a.file, &out.bytes)
         .with_context(|| format!("写回 {} 失败", a.file.display()))?;
 
     let phrase = code.to_phrase();
@@ -352,8 +351,7 @@ fn restore(ctx: &Ctx<'_>, a: &RestoreArgs) -> Result<()> {
     if a.file.is_dir() {
         return restore_tree(ctx, a);
     }
-    let data = std::fs::read(&a.file)
-        .with_context(|| format!("读取 {} 失败", a.file.display()))?;
+    let data = read_head(&a.file)?;
     let h = omy_core::file::peek_header(&data)?;
 
     let csrc = PasswordSource {
@@ -441,7 +439,7 @@ fn restore(ctx: &Ctx<'_>, a: &RestoreArgs) -> Result<()> {
         )?
     };
     verify_reopenable(&out.bytes, &keep)?;
-    omy_core::fsatomic::write_atomic(&a.file, &out.bytes)
+    omy_core::file::replace_header_file(&a.file, &out.bytes)
         .with_context(|| format!("写回 {} 失败", a.file.display()))?;
 
     let human = format!(
@@ -1004,40 +1002,16 @@ fn device_add(
         return Ok(());
     }
 
-    let data = std::fs::read(&a.file)
-        .with_context(|| format!("读取 {} 失败", a.file.display()))?;
-    let opened = omy_core::file::open(&data, &[cur.duplicate()])?;
-    let keep = vec![cur.duplicate(), dev_kek.duplicate()];
-
-    let out = if opened.is_slot_managed() {
-        // 可管理模式：类型如实记成 device，别记成日常密码——
-        // 否则用户在清单里分不出哪个是指纹解锁
-        use omy_core::keyslot::SlotPlan;
-        use omy_core::slotdir::{SlotEntry, SlotKind};
-        let mut dir = opened.slot_directory()?;
-        let free = dir
-            .first_free()
-            .ok_or_else(|| anyhow::anyhow!("8 个槽位已全部占用，先用 key remove 腾一个"))?;
-        let mut plans: Vec<SlotPlan> =
-            (0..omy_core::header::SLOT_COUNT).map(|_| SlotPlan::Keep).collect();
-        *plans.get_mut(free).ok_or_else(|| anyhow::anyhow!("槽位下标越界"))? =
-            SlotPlan::Write(dev_kek);
-        dir.set(free, SlotEntry::of(SlotKind::Device))?;
-        ctx.out.detail(&format!("设备密钥写入 slot {free}"));
-        omy_core::keyslot::rewrite_slots_managed(&data, &[cur.duplicate()], &plans, &dir)?
-    } else {
-        omy_core::keyslot::rewrite_slots(
-            &data,
-            &[cur.duplicate()],
-            &keep,
-            // Carry：这个文件上可能还挂着恢复码，加设备密钥不该抹掉它
-            omy_core::keyslot::OtherSlots::Carry,
-        )?
-    };
-
-    verify_reopenable(&out.bytes, &keep)?;
-    omy_core::fsatomic::write_atomic(&a.file, &out.bytes)
-        .with_context(|| format!("写回 {} 失败", a.file.display()))?;
+    // Carry：这个文件上可能还挂着恢复码，加设备密钥不该抹掉它。类型如实记成
+    // device，否则用户在清单里分不出哪个是指纹解锁
+    let out = omy_core::keyslot::rewrite_slots_file(
+        &a.file,
+        &[cur.duplicate()],
+        &[cur, dev_kek],
+        omy_core::keyslot::OtherSlots::Carry,
+        omy_core::keyslot::Newcomer { kind: omy_core::slotdir::SlotKind::Device, slot: None },
+    )
+    .with_context(|| format!("改写 {} 失败", a.file.display()))?;
 
     ctx.out.result(
         &format!(
@@ -1193,8 +1167,7 @@ fn list_tree(ctx: &Ctx<'_>, a: &ListArgs) -> Result<()> {
 
 /// 列出可管理模式文件的槽位类型。
 fn list_managed(ctx: &Ctx<'_>, a: &ListArgs, h: &omy_core::header::FixedHeader) -> Result<()> {
-    let data = std::fs::read(&a.file)
-        .with_context(|| format!("读取 {} 失败", a.file.display()))?;
+    let data = read_head(&a.file)?;
     let src = PasswordSource {
         env: a.password_env.clone(),
         file: a.password_file.clone(),
@@ -1345,8 +1318,7 @@ fn modify(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
     if a.file.is_dir() {
         return modify_tree(ctx, a, op);
     }
-    let data = std::fs::read(&a.file)
-        .with_context(|| format!("读取 {} 失败", a.file.display()))?;
+    let data = read_head(&a.file)?;
     let h = omy_core::file::peek_header(&data)?;
 
     // 先验证现有密码——所有 slot 操作都要求已知一个有效密码
@@ -1460,20 +1432,15 @@ fn modify(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
     // 两条路径只差中间这一步：slot 改写只动头部，轮换要重写整个载荷。
     // 前后的检查（验密码、确认、自证可打开、原子写回）完全共用——
     // 分成两个函数的话，将来加一项检查就必然漏掉一边
-    let (bytes, slot_used) = if op.rewrites_payload() {
-        let out = omy_core::reencrypt::rotate_fek(
-            &data,
-            &[unlock],
-            &keep,
-            &omy_core::file::RandomMaterial::generate(),
-        )?;
+    let (new_head, slot_used) = if op.rewrites_payload() {
+        let out = omy_core::reencrypt::rotate_file(&a.file, &[unlock], &keep, None)?;
         ctx.out
             .detail(&format!("已重写 {} 字节明文", out.plaintext_size));
-        (out.bytes, out.slot_used)
+        (None, out.slot_used)
     } else if opened.is_slot_managed() {
         // 可管理模式：按槽位目录精确改写，不必赌下标也不会无差别抹槽
         let out = managed_rewrite(ctx, &data, &opened, &unlock, &keep, op)?;
-        (out.bytes, out.slot_used)
+        (Some(out.bytes), out.slot_used)
     } else {
         let out = omy_core::keyslot::rewrite_slots(&data, &[unlock], &keep, op.other_slots())?;
         if out.carried_opaque > 0 {
@@ -1493,15 +1460,17 @@ fn modify(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
             ctx.out
                 .warn("如果这个文件设过恢复码，请重新生成并妥善保存。");
         }
-        (out.bytes, out.slot_used)
+        (Some(out.bytes), out.slot_used)
     };
 
     // 写回前先自证新文件真的能用新密码打开。顺序很重要：一旦覆盖了原文件
-    // 又发现打不开，用户就同时失去了旧文件和访问权
-    verify_reopenable(&bytes, &keep)?;
-
-    omy_core::fsatomic::write_atomic(&a.file, &bytes)
-        .with_context(|| format!("写回 {} 失败", a.file.display()))?;
+    // 又发现打不开，用户就同时失去了旧文件和访问权。重新加密那条路在
+    // rotate_file 里已经验过并写回
+    if let Some(head) = new_head {
+        verify_reopenable(&head, &keep)?;
+        omy_core::file::replace_header_file(&a.file, &head)
+            .with_context(|| format!("写回 {} 失败", a.file.display()))?;
+    }
 
     let payload_note = if op.rewrites_payload() {
         "已重写（文件密钥已更换）"
@@ -1544,6 +1513,11 @@ fn verify_reopenable(bytes: &[u8], keep: &[Kek]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 读文件头。改密码只动头部，不需要把几 GB 的载荷读进内存。
+fn read_head(p: &std::path::Path) -> Result<Vec<u8>> {
+    omy_core::scan::read_header_area(p).with_context(|| format!("读取 {} 失败", p.display()))
 }
 
 fn read_prefix(p: &std::path::Path, n: usize) -> Result<Vec<u8>> {

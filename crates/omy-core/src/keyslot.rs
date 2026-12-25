@@ -76,7 +76,9 @@ use crate::util::Writer;
 /// slot 区改写的结果。
 #[derive(Debug)]
 pub struct RewriteOutcome {
-    /// 改写后的完整文件字节。
+    /// 改写后的字节：传进来的是完整文件，这里就是完整文件；只传了头部，
+    /// 这里就只有头部，要用 [`crate::file::replace_header_file`] 写回——
+    /// 直接写盘会把文件截断。
     pub bytes: Vec<u8>,
     /// 解开原文件时命中的 slot 下标，供调用方展示。
     pub opened_slot: u16,
@@ -402,6 +404,30 @@ pub fn rewrite_slots_as(
     newcomer: Newcomer,
 ) -> Result<RewriteOutcome> {
     rewrite_opened(data, unlock, &[], keep, others, newcomer)
+}
+
+/// 直接改写磁盘文件的槽位，只读写头部，载荷原样搬运。
+///
+/// # Errors
+///
+/// 同 [`rewrite_slots`]；另外读写失败、或改写后 `keep` 里有一把打不开时返回，
+/// 此时原文件不变。
+pub fn rewrite_slots_file(
+    path: &std::path::Path,
+    unlock: &[Kek],
+    keep: &[Kek],
+    others: OtherSlots,
+    newcomer: Newcomer,
+) -> Result<RewriteOutcome> {
+    let head = crate::scan::read_header_area(path)?;
+    let out = rewrite_slots_as(&head, unlock, keep, others, newcomer)?;
+    // 写回前逐把确认都能打开。顺序不能反——先覆盖再发现打不开，用户就同时
+    // 失去了文件和访问权；也不能只验第一把，新增最容易犯的错是把原来那把挤掉
+    for k in keep {
+        crate::file::open(&out.bytes, &[k.duplicate()])?;
+    }
+    crate::file::replace_header_file(path, &out.bytes)?;
+    Ok(out)
 }
 
 fn rewrite_opened(

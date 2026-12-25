@@ -532,7 +532,7 @@ fn plans_clearing(slot: usize) -> Vec<crate::keyslot::SlotPlan> {
 /// 不看文件自己的目录说那个槽占没占：旧版本改写树里的文件时没有同步目录，
 /// 它可能说是空的而其实有人。
 fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
-    let data = std::fs::read(path)?;
+    let data = crate::scan::read_header_area(path)?;
     let opened = crate::file::open(&data, keks)?;
     if usize::from(opened.slot_index) == slot {
         return Err(Error::MalformedTlv {
@@ -545,7 +545,7 @@ fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
     let out = crate::keyslot::rewrite_slots_managed(&data, keks, &plans_clearing(slot), &dir)?;
     // 顺序不能反：先确认当前钥匙还能打开，再覆盖原文件
     crate::file::open(&out.bytes, keks)?;
-    crate::fsatomic::write_atomic(path, &out.bytes)?;
+    crate::file::replace_header_file(path, &out.bytes)?;
     Ok(())
 }
 
@@ -1229,6 +1229,8 @@ pub fn rewrite_tree_public_keys(
 /// `files` 是绝对路径（报告里返回的就是绝对路径）。不接受相对路径：
 /// 相对于谁很容易搞错，而调用方手里本来就有绝对路径。
 ///
+/// `newcomer` 是新钥匙在槽位目录里记成什么类型，记错的话用户分不出哪个槽是谁。
+///
 /// # Errors
 ///
 /// `keep` 为空时拒绝：那会留下永远打不开的文件。
@@ -1238,6 +1240,7 @@ pub fn retry_files(
     keep: &[Kek],
     rotate: bool,
     others: crate::keyslot::OtherSlots,
+    newcomer: crate::slotdir::SlotKind,
     mut progress: Option<RekeyProgressFn<'_>>,
 ) -> Result<RekeyReport> {
     if keep.is_empty() {
@@ -1256,7 +1259,7 @@ pub fn retry_files(
                 cb(&shown, idx, total, done, bytes);
             }
         };
-        let newcomer = crate::keyslot::Newcomer::PASSWORD;
+        let newcomer = crate::keyslot::Newcomer { kind: newcomer, slot: None };
         match rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes) {
             Ok(written) => {
                 rep.changed = rep.changed.saturating_add(1);
@@ -1465,58 +1468,16 @@ fn rekey_one(
     newcomer: crate::keyslot::Newcomer,
     on_bytes: &mut dyn FnMut(u64, u64),
 ) -> core::result::Result<u64, String> {
-    let data = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-
-    // 两条路径只差这一步：改密码只重建 384 字节的 slot 区，轮换要把载荷
-    // 读一遍再写一遍。前后的检查（自证可打开、原子写回）完全共用——
-    // 分成两个函数的话，将来加一项检查就必然漏掉一边
-    let (bytes, written) = if rotate {
-        // 读与写各占一半：把两个阶段拼成一条 0→100，用户看到的是一条
-        // 匀速推进的进度，而不是「跑到 100% 又归零重来一遍」
-        //
-        // 走 RefCell 是因为 rotate_fek_with_progress 要两个独立的
-        // `&mut dyn FnMut`，而它们都得往同一个回调里写——借用检查器不接受
-        // 两个闭包同时可变借用。运行期两者其实不重叠（解密跑完才轮到加密）
-        let sink = core::cell::RefCell::new(on_bytes);
-        let mut dec = |done: u64, total: u64| {
-            if let Ok(mut f) = sink.try_borrow_mut() {
-                f(done, total.saturating_mul(2));
-            }
-        };
-        let mut enc = |done: u64, total: u64| {
-            if let Ok(mut f) = sink.try_borrow_mut() {
-                f(total.saturating_add(done), total.saturating_mul(2));
-            }
-        };
-        let out = crate::reencrypt::rotate_fek_with_progress(
-            &data,
-            unlock,
-            keep,
-            &crate::file::RandomMaterial::generate(),
-            Some(&mut dec),
-            Some(&mut enc),
-        )
-        .map_err(|e| e.to_string())?;
-        (out.bytes, out.plaintext_size)
-    } else {
-        // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
-        // （典型是恢复码），只有 remove 用 Discard 清场
-        let out = crate::keyslot::rewrite_slots_as(&data, unlock, keep, others, newcomer)
+    if rotate {
+        let out = crate::reencrypt::rotate_file(path, unlock, keep, Some(on_bytes))
             .map_err(|e| e.to_string())?;
-        (out.bytes, 0)
-    };
-
-    // 写回前自证每个保留密码都能打开新字节。逐个验而不是只验第一个：
-    // add 最容易犯的错是新密码能开、原密码被挤掉，只验一个正好漏掉。
-    //
-    // 顺序不能反——先覆盖再发现打不开，用户就同时失去了文件和访问权
-    for k in keep {
-        crate::file::open(&bytes, &[k.duplicate()])
-            .map_err(|_| String::from("rewrite verify failed"))?;
+        return Ok(out.plaintext_size);
     }
-
-    crate::fsatomic::write_atomic(path, &bytes).map_err(|e| format!("write: {e}"))?;
-    Ok(written)
+    // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
+    // （典型是恢复码），只有 remove 用 Discard 清场
+    crate::keyslot::rewrite_slots_file(path, unlock, keep, others, newcomer)
+        .map(|_| 0)
+        .map_err(|e| e.to_string())
 }
 
 /// 16 字节转小写十六进制。
@@ -1968,7 +1929,7 @@ mod tests {
         // 目录名不该再变一次：改名在第一次就完成了
         let names_before: Vec<String> = walk_dirs(&rep.root);
 
-        let r2 = retry_files(&list, &[old.duplicate()], &[new.duplicate()], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        let r2 = retry_files(&list, &[old.duplicate()], &[new.duplicate()], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert!(r2.is_complete(), "重试应当成功：{:?}", r2.failed);
         assert_eq!(r2.changed, list.len(), "改写数应当等于清单长度");
 
@@ -2011,7 +1972,7 @@ mod tests {
             .collect();
         assert!(!others.is_empty(), "应当有清单外的文件");
 
-        let r2 = retry_files(&list, &[old], &[new], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        let r2 = retry_files(&list, &[old], &[new], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert!(r2.is_complete(), "{:?}", r2.failed);
         assert_eq!(r2.changed, list.len(), "改写数不该超过清单长度");
 
@@ -2029,8 +1990,8 @@ mod tests {
         let empty: Vec<PathBuf> = Vec::new();
         let salt = [7u8; 16];
         let k = kek_of(b"x", &salt);
-        assert!(retry_files(&empty, &[k.duplicate()], &[], false, crate::keyslot::OtherSlots::Carry, None).is_err());
-        let rep = retry_files(&empty, &[k.duplicate()], &[k], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        assert!(retry_files(&empty, &[k.duplicate()], &[], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).is_err());
+        let rep = retry_files(&empty, &[k.duplicate()], &[k], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert_eq!(rep.changed, 0);
         assert!(rep.is_complete());
     }
