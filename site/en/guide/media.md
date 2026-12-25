@@ -16,19 +16,21 @@ The GUI's player fetches data over the custom `omystream://` protocol, and the h
 
 Not every format plays directly in a WebView. omy probes media information at encryption time and writes the verdict into the header, so the listing can show a badge:
 
-| Tier | Meaning | How it plays |
+| Tier | Meaning | Does it play in the app? |
 |---|---|---|
-| **P1** ⚡ | Direct | Custom protocol plus Range, no extra processing |
-| **P2** 🔄 | Remux | FFmpeg changes the container without re-encoding → fMP4 → MSE |
-| **P3** 🐌 | Full decode | FFmpeg decodes and transcodes → MSE, slowest |
+| **P1** ⚡ | Direct | Yes |
+| **P2** 🔄 | Common codecs in a less common container | Depends on whether the system WebView accepts that container |
+| **P3** 🐌 | Uncommon codecs | Probably not |
 
-Roughly: H.264 + AAC in MP4 is P1; the same codecs inside MKV is P2 (only the container needs changing); HEVC, AV1 or DTS are usually P3.
+**The app does not convert anything while playing**: every tier is handed to the WebView as is. When a P2 or P3 file won't play, the safest fix is to convert it to MP4 with "Video processing…" (below) before encrypting. If it is already encrypted, restore it and open it in another player.
+
+Roughly: H.264 + AAC in MP4 is P1; the same codecs inside MKV is P2 (only the container needs changing, which takes seconds); HEVC, AV1 or DTS are usually P3.
 
 ::: tip Tiers carry a reason and an alternative
 A DTS + H.264 MKV lands in P3, but if it also has an AAC track, switching to it drops the file to P2. So the verdict includes the **reason** and the **alternative**, letting the interface guide you to another track instead of just saying "cannot play".
 :::
 
-The tiering is a **conservative cross-platform baseline**. Real capability is decided at runtime by `MediaSource.isTypeSupported()` — the same codec behaves differently across Chromium and WebKit and across versions, so hardcoding platform assumptions would rot with every browser release.
+The tiering is a **conservative cross-platform estimate**, not a test of your system: the same codec behaves differently across Chromium and WebKit and across versions, so a file marked P2 sometimes plays directly.
 
 ## Thumbnails
 
@@ -68,7 +70,7 @@ The same "Video processing…" dialog can also convert the video **before** it i
 | Remux | Seconds | Changes only the container (`-c copy`), never the video stream — no quality loss |
 | Compress | Slow | Reduce resolution or bitrate; re-encodes |
 
-Remuxing is mainly useful to turn MKV/MOV into MP4: most MP4s play directly (P1), which saves the on-the-fly remux at every playback.
+Remuxing is mainly useful to turn MKV/MOV into MP4: most MP4s play directly (P1), while MKV depends on the system.
 
 ::: warning Compression needs a full FFmpeg build
 The build shipped on Windows is trimmed to probing, frame extraction and remuxing, and carries **no video encoder at all**, so the compress option is greyed out and the dialog says why. It becomes available automatically once you switch to a full FFmpeg build — see "Using your own FFmpeg" on the [installation page](/en/guide/install#ffmpeg).

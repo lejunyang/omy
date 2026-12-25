@@ -344,8 +344,8 @@
     "size": "Size",
     "tier": "Playback tier",
     "tier_p1": "P1 · direct",
-    "tier_p2": "P2 · needs remux",
-    "tier_p3": "P3 · needs full decode",
+    "tier_p2": "P2 · may not play, remux recommended",
+    "tier_p3": "P3 · probably won't play, compress recommended",
     "how": "What to do",
     "none": "Leave it alone, just encrypt",
     "none_desc": "Encrypt as is; quality and size are untouched. Fastest and safest — nothing is re-encoded.",
@@ -417,12 +417,6 @@
     "compatibility_hint": "This WebView may not support the audio codec or container, or the file may be damaged. This version does not transcode in real time; convert to a compatible format before encrypting and try again."
   },
   "playback": {
-    "tier_p1": "Direct",
-    "tier_p2": "Remux",
-    "tier_p3": "Transcode",
-    "tier_p1_desc": "No processing, fastest seek",
-    "tier_p2_desc": "Container swap only, no re-encoding",
-    "tier_p3_desc": "Needs re-encoding, slower",
     "cannot_preview": "This format cannot be previewed in the app",
     "text_truncated": "Showing only the first {{shown}} of {{total}}",
     "loading": "Loading…",
@@ -460,8 +454,8 @@
   },
   "tier": {
     "p1": "Plays directly",
-    "p2": "Needs remuxing",
-    "p3": "Needs re-encoding"
+    "p2": "May not play; converting to MP4 before encrypting is safest",
+    "p3": "Probably won't play; compress it to a common format before encrypting"
   },
   "device": {
     "title": "Devices & sharing",

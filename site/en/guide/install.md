@@ -105,7 +105,7 @@ Without FFmpeg, encryption, decryption, sharding and sharing all work normally; 
 
 - Video thumbnails (image thumbnails need no FFmpeg — they go through the pure-Rust image crate)
 - Media metadata probing and playback tiering
-- P2 remux playback (rewrapping containers such as MKV into fMP4 for the player)
+- Converting videos before encryption (to MP4, or compressing them)
 
 ### Using your own FFmpeg
 
@@ -135,7 +135,7 @@ ARM64 devices or `android-x64.apk` for x86_64 devices and emulators. Each archiv
 contains one ABI; there are no 32-bit or universal APKs. Published APKs are
 unsigned: sign the APK yourself and allow installation from unknown sources.
 
-Note that Android has no FFmpeg, so video thumbnails and remux playback are unavailable, and there is no trash either — the `trash` crate provides no implementation on that platform, so "move to trash" is greyed out and only permanent deletion is available, after a confirmation.
+Note that Android has no FFmpeg, so video thumbnails and converting videos before encryption are unavailable, and there is no trash either — the `trash` crate provides no implementation on that platform, so "move to trash" is greyed out and only permanent deletion is available, after a confirmation.
 
 ## Next
 

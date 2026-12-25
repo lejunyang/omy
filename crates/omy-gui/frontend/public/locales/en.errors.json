@@ -101,7 +101,7 @@
   "media_error_1": "Loading aborted",
   "media_error_2": "Network error while reading data",
   "media_error_3": "Decoding failed; the file may be damaged",
-  "media_error_4": "This format cannot be played in the app",
+  "media_error_4": "This file can't be played in the app. The safest fix is to convert it to MP4 before encrypting; if it is already encrypted, restore it and open it in another player",
   "auth_expired": "Authorization for this device has expired; pair again.",
   "peer_not_found": "Device not found on the network. Make sure sharing is on.",
   "incompatible_version": "Incompatible version. Update both devices.",
