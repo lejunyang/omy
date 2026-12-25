@@ -160,8 +160,8 @@ impl RemoteStore for PlaceStore {
     fn cache_namespace(&self) -> String {
         match self { Self::WebDav(s) => s.cache_namespace(), Self::Telegram(s) => s.cache_namespace(), Self::Feishu(s) => s.cache_namespace() }
     }
-    fn reuse_header_cache(&self) -> bool {
-        match self { Self::WebDav(s) => s.reuse_header_cache(), Self::Telegram(s) => s.reuse_header_cache(), Self::Feishu(s) => s.reuse_header_cache() }
+    fn content_version(&self, id: &str) -> Option<String> {
+        match self { Self::WebDav(s) => s.content_version(id), Self::Telegram(s) => s.content_version(id), Self::Feishu(s) => s.content_version(id) }
     }
     async fn stat(&self, id: &str) -> Result<Option<Entry>> {
         match self { Self::WebDav(s) => s.stat(id).await, Self::Telegram(s) => s.stat(id).await, Self::Feishu(s) => RemoteStore::stat(s, id).await }

@@ -524,15 +524,15 @@ mod tests {
     #[test]
     fn header_keys_never_collide_with_payload_keys() {
         use omy_remote::header_cache_key as key;
-        let k = key("/a.omy", 4096);
+        let k = key("/a.omy", 4096, "");
         // 正文键的两种形态（见 RemoteSource）：`<id>\u{1}<hex哈希>` 与
         // `<id>\u{1}plain<size>`。头部键必须与它们都不同
         assert_ne!(k, "/a.omy\u{1}plain4096");
         assert!(k.contains("\u{1}hdr"), "头部键要有自己的前缀：{k}");
         // size 必须真的进键里，否则覆盖更新后旧头部不会失效
         assert_ne!(
-            key("/a.omy", 4096),
-            key("/a.omy", 8192),
+            key("/a.omy", 4096, ""),
+            key("/a.omy", 8192, ""),
             "长度不同必须得到不同的键"
         );
     }

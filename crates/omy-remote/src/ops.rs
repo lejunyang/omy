@@ -295,13 +295,13 @@ pub const HEADER_BLOCK: u64 = 0;
 
 /// 头部读取的缓存键。
 ///
-/// 键里含 size：远程同名文件被覆盖更新后长度多半会变，旧头部随之失效；
-/// 恰好等长的覆盖是已知取舍（见 `RemoteSource::new_plain` 的同类说明）。
+/// 键里含大小与存储给的版本（[`RemoteStore::content_version`]）：远程同名文件被
+/// 覆盖更新后，旧头部随之失效。
 #[must_use]
-pub fn header_cache_key(id: &str, size: u64) -> String {
+pub fn header_cache_key(id: &str, size: u64, version: &str) -> String {
     // 用控制字符分隔，正常 id（WebDAV 路径或 `tg:<对话>:<消息>`）里不会出现，
     // 与 RemoteSource::cache_key 的分隔符保持一致
-    format!("{id}\u{1}hdr{size}")
+    format!("{id}\u{1}hdr{size}{version}")
 }
 
 /// 读到足以 `open` 的完整文件头，优先走密文块缓存。
@@ -332,7 +332,7 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     place_id: &str,
     pinned_source: Option<&crate::virtuals::SourceRef>,
 ) -> Result<Vec<u8>> {
-    let key = header_cache_key(id, size);
+    let key = store.content_version(id).map(|v| header_cache_key(id, size, &v));
 
     let probe_len = size.min(omy_core::scan::MIN_PROBE_SIZE as u64);
     let pinned_probe = if probe_len > 0 {
@@ -346,9 +346,9 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     let from_pinned = pinned_probe.is_some();
     let mut buf = if let Some(hit) = pinned_probe {
         hit
-    } else if size > 0 && store.reuse_header_cache()
-        && let Some(c) = cache
-            && let Some(hit) = c.get(place_id, &key, HEADER_BLOCK)
+    } else if size > 0
+        && let (Some(c), Some(key)) = (cache, &key)
+        && let Some(hit) = c.get(place_id, key, HEADER_BLOCK)
     {
         return Ok(hit);
     } else if probe_len == 0 {
@@ -375,9 +375,9 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     }
 
     if size > 0
-        && let Some(c) = cache
+        && let (Some(c), Some(key)) = (cache, &key)
     {
-        c.put(place_id, &key, HEADER_BLOCK, &buf);
+        c.put(place_id, key, HEADER_BLOCK, &buf);
     }
     Ok(buf)
 }
@@ -852,13 +852,11 @@ mod tests {
     /// 头部缓存键要带 hdr 前缀与 size，且与正文键不撞。
     #[test]
     fn header_cache_key_is_namespaced() {
-        let k = header_cache_key("/a.omy", 4096);
+        let k = header_cache_key("/a.omy", 4096, "");
         assert!(k.contains("\u{1}hdr"), "头部键要有自己的前缀");
-        assert_ne!(
-            k,
-            header_cache_key("/a.omy", 8192),
-            "size 变了键必须变，否则覆盖更新后命中旧头部"
-        );
+        for other in [header_cache_key("/a.omy", 8192, ""), header_cache_key("/a.omy", 4096, "@2")] {
+            assert_ne!(k, other, "大小或版本变了键必须变，否则覆盖更新后命中旧头部");
+        }
         assert_ne!(k, "/a.omy\u{1}plain4096", "正文键与头部键不能撞");
     }
 

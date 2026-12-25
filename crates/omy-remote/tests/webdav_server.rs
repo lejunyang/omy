@@ -1139,3 +1139,44 @@ async fn upload_never_replaces_an_existing_file_unless_asked() {
     assert!(root.join("a.txt").exists(), "被拒绝的改名不能动源文件");
     server.shutdown().await;
 }
+
+/// 远端文件换成同样大小的新版本后，刷新一次目录就能看到新的。
+///
+/// 不这样会怎样：文件头按「路径加大小」缓存，大小没变就一直用旧的，解出来的始终
+/// 是旧内容，重启应用也一样，只有清空缓存才好。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_size_replacement_is_noticed_after_listing() {
+    let root = unique_dir("same-size");
+    let cache_dir = root.with_extension("cache");
+    std::fs::create_dir_all(&root).expect("建目录");
+    let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let kek = Kek::from_password(b"pw", &salt, Argon2Params::INTERACTIVE).expect("派生");
+    let write = |text: &[u8]| {
+        let opts = EncryptOptions::default();
+        let ct = encrypt(text, &[kek.duplicate()], &salt, &opts, &RandomMaterial::generate())
+            .expect("加密");
+        std::fs::write(root.join("a.omy"), &ct.bytes).expect("写文件");
+        ct.bytes.len() as u64
+    };
+    let server = spawn_server(root.clone(), None).await;
+    let store = store_for(&server.base_url(), "", "", true);
+    let cache = BlockCache::new(&cache_dir, 0).expect("建缓存");
+    let head = async |size| {
+        store.list("").await.expect("列目录");
+        omy_remote::fetch_header(&store, "/a.omy", size, Some(&cache), "nas").await.expect("读头")
+    };
+
+    let size = write(b"first version");
+    let gets = || server.snapshot().iter().filter(|r| r.method == "GET").count();
+    let old = head(size).await;
+    let first = gets();
+    assert_eq!(head(size).await, old);
+    assert_eq!(gets(), first, "没换过就该用缓存，刷新目录不能让每个文件头都重新下载");
+
+    // 有些服务端的修改时间只精确到秒
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(write(b"other version"), size, "两个版本要一样大");
+    assert_ne!(head(size).await, old);
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

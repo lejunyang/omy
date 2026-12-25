@@ -239,7 +239,7 @@ impl RemoteStore for FeishuStore {
     }
     fn describe(&self) -> String { "飞书普通云盘".into() }
     fn cache_namespace(&self) -> String { self.cache_generation() }
-    fn reuse_header_cache(&self) -> bool { false }
+    fn content_version(&self, _id: &str) -> Option<String> { None }
     async fn stat(&self, id: &str) -> Result<Option<Entry>> { FeishuStore::stat(self, id).await.map(Some) }
     async fn list(&self, dir: &str) -> Result<Vec<Entry>> {
         let token = self.directory(dir).await?;

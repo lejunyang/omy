@@ -23,6 +23,7 @@
 //! 我们用到的子集小得多（列目录 + Range 读 + 整文件写），但仍保留
 //! [`Vendor`]，把差异集中在一处而不是散落到调用点。
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -144,6 +145,9 @@ pub struct WebDavStore {
     /// 上传还没发完就会触发。由 [`WebDavStore::put`] 自己盯着进度。
     slow: reqwest::Client,
     dav: reqwest_dav::Client,
+    /// 最近一次列目录时各文件的版本（ETag 或修改时间），见
+    /// [`RemoteStore::content_version`]。键是 [`normalize`] 过的路径。
+    versions: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for WebDavStore {
@@ -223,7 +227,7 @@ impl WebDavStore {
         b = b.set_agent(http.clone());
         let dav = b.build().map_err(|e| Error::Network(e.to_string()))?;
 
-        Ok(Self { cfg, http, slow, dav })
+        Ok(Self { cfg, http, slow, dav, versions: Mutex::default() })
     }
 
     /// 把条目 id（相对路径）拼成绝对 URL。
@@ -389,6 +393,7 @@ impl WebDavStore {
         mut reader: Box<dyn AsyncRead + Unpin + Send>,
         precondition: Option<(reqwest::header::HeaderName, &str)>,
     ) -> Result<reqwest::Response> {
+        self.forget_version(id);
         if size == 0 {
             let mut byte = [0u8; 1];
             if reader.read(&mut byte).await? != 0 {
@@ -460,7 +465,7 @@ impl WebDavStore {
             .list(&encode_path(path), reqwest_dav::Depth::Number(i64::from(depth)))
             .await
             .map_err(map_dav_err)?;
-        items
+        let entries: Vec<Entry> = items
             .into_iter()
             .map(|it| {
                 let (href, is_dir, size, mtime, etag) = match it {
@@ -488,7 +493,25 @@ impl WebDavStore {
                     media_tab: None,
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        if let Ok(mut versions) = self.versions.lock() {
+            for e in entries.iter().filter(|e| !e.is_dir) {
+                let version = match (&e.etag, e.mtime) {
+                    (Some(tag), _) => format!("@{tag}"),
+                    (None, Some(at)) => format!("@{at}"),
+                    (None, None) => continue,
+                };
+                versions.insert(normalize(&e.id), version);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// 我们自己改了这个文件，之前记下的版本不再算数。
+    fn forget_version(&self, id: &str) {
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.remove(&normalize(id));
+        }
     }
 
     /// 目录里一个不存在的名字支持哪些方法。服务端没有说清时返回 `None`。
@@ -583,6 +606,10 @@ impl RemoteStore for WebDavStore {
 
     fn describe(&self) -> String {
         format!("webdav:{}", self.cfg.base_url)
+    }
+
+    fn content_version(&self, id: &str) -> Option<String> {
+        self.versions.lock().ok()?.get(&normalize(id)).cloned()
     }
 
     async fn list(&self, dir_id: &str) -> Result<Vec<Entry>> {
@@ -749,6 +776,8 @@ impl RemoteStore for WebDavStore {
             return Err(Error::Unsupported("rename"));
         }
         let target = join(&dirname(id), new_name);
+        self.forget_version(id);
+        self.forget_version(&target);
         // reqwest_dav 的 mv 不带 Overwrite，而协议规定没有这个头就是「覆盖」。
         // 上传前虽然问过，中间那段时间别的设备仍可能放上一个同名文件
         // 有些服务端的改名是整份复制，大文件要很久才答复

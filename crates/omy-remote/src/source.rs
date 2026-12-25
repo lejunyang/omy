@@ -198,10 +198,8 @@ impl<S: RemoteStore> RemoteSource<S> {
     ///
     /// # 缓存键
     ///
-    /// 普通文件没有头部可以哈希，改用 `id ‖ 总长度`。云端同名文件被覆盖后
-    /// 长度多半会变，旧块随之失效；长度恰好相同的覆盖会命中旧缓存，
-    /// 这是**已知取舍**——为此每次都重下整个文件代价过高，而 omy 文件
-    /// （真正在意完整性的那些）本来就有头部哈希兜底。
+    /// 普通文件没有头部可以哈希，用总长度加存储给的版本。存储也说不清版本时只剩
+    /// 长度，长度恰好相同的覆盖会命中旧缓存——为此每次都重下整个文件代价过高。
     #[must_use]
     pub fn new_plain(
         store: Arc<S>,
@@ -212,7 +210,8 @@ impl<S: RemoteStore> RemoteSource<S> {
         rt: tokio::runtime::Handle,
     ) -> Self {
         let id = id.into();
-        let cache_version = format!("plain{total_size}");
+        let version = store.content_version(&id).unwrap_or_default();
+        let cache_version = format!("plain{total_size}{version}");
         let cache_epoch = store.cache_namespace();
         Self {
             store,

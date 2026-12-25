@@ -192,5 +192,5 @@ async fn refresh_rotates_plain_cache_and_never_reuses_header_cache() {
     f.store.list("").await.expect("刷新");
     assert_ne!(before,first,"首列表要建立缓存世代");
     assert_ne!(first,f.store.cache_namespace(),"刷新必须作废旧普通块");
-    assert!(!f.store.reuse_header_cache(),"外壳必须透传不复用旧头部的策略");
+    assert!(f.store.content_version("a").is_none(),"外壳必须透传不复用旧头部的策略");
 }

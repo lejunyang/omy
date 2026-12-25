@@ -168,8 +168,14 @@ pub trait RemoteStore: Send + Sync {
     /// 远端缺少强版本时用会话世代隔离普通块缓存，不能把同长度当成未修改。
     fn cache_namespace(&self) -> String { String::new() }
 
-    /// 无强版本的驱动每次重新读取文件头，防等长覆盖命中旧认证头。
-    fn reuse_header_cache(&self) -> bool { true }
+    /// `id` 现在是哪个版本，本机缓存拿它区分新旧。内容换了它就要变。
+    ///
+    /// `None` 表示不知道，这时不能用以前存的文件头：换成同样大小的新文件后，
+    /// 旧文件头会一直解出旧内容，而且怎么刷新都不变。默认是空串，给内容不会就地
+    /// 改变的存储用（Telegram 改文件等于换一条消息）。
+    ///
+    /// 只看已经知道的，不发请求：列目录时每个文件都要问一次。
+    fn content_version(&self, id: &str) -> Option<String> { let _ = id; Some(String::new()) }
 
     /// 按需补齐未知大小等元信息；默认驱动继续使用列目录得到的元信息。
     async fn stat(&self, id: &str) -> Result<Option<Entry>> { let _ = id; Ok(None) }
