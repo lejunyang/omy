@@ -80,6 +80,7 @@
   "damaged": "内容已损坏",
   "symlink_no_target": "符号链接缺少目标",
   "symlink_escapes_root": "符号链接指向文件夹外面",
+  "bad_name": "名字里有冒号等存不进去的字符，改名后再加密",
   "too_deep": "目录层级太深",
   "trash_not_supported": "加密成功，但移到回收站尚未实现，原文件已保留",
   "internal": "内部错误",

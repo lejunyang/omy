@@ -808,6 +808,7 @@ fn skip_why(reason: SkipReason) -> &'static str {
         SkipReason::NotRegular => "非常规文件（设备/管道/套接字）",
         SkipReason::Unreadable => "读取失败（权限不足，或文件正被占用）",
         SkipReason::TooDeep => "目录层级超过上限",
+        SkipReason::BadName => "名字里有冒号等存不进去的字符，改名后再加密",
     }
 }
 

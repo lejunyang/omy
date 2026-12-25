@@ -80,6 +80,7 @@
   "damaged": "content is damaged",
   "symlink_no_target": "symbolic link has no target",
   "symlink_escapes_root": "symbolic link points outside the folder",
+  "bad_name": "the name contains a colon or another character that cannot be stored; rename it first",
   "too_deep": "nested too deeply",
   "trash_not_supported": "Encrypted, but moving to trash is not implemented; the original was kept",
   "internal": "Internal error",
