@@ -152,6 +152,7 @@
   "device_key_failed": "免密解锁失败",
   "rewrite_failed": "文件改写失败，没有任何改动。请检查文件是否只读或被别的程序占用",
   "device_key_store_failed": "交给系统生物识别保管失败",
+  "password_manager_timeout": "KeePassXC 一直没有回应，可能有一个等待确认的窗口没有处理。请切到 KeePassXC 看一下再重试",
   "password_manager_unavailable": "无法连接密码管理器，请确认 KeePassXC 已运行并启用了浏览器集成",
   "password_manager_locked": "密码管理器数据库尚未解锁，请解锁后重试",
   "password_manager_not_associated": "当前 KeePassXC 数据库尚未与 omy 关联",

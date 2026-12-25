@@ -152,6 +152,7 @@
   "device_key_failed": "Passwordless unlock failed",
   "rewrite_failed": "The files could not be rewritten and nothing was changed. Check whether they are read-only or in use by another program",
   "device_key_store_failed": "The system biometrics could not store the key",
+  "password_manager_timeout": "KeePassXC did not respond; it may have a confirmation window waiting. Switch to KeePassXC, then try again",
   "password_manager_unavailable": "Could not connect to the password manager. Make sure KeePassXC is running with Browser Integration enabled",
   "password_manager_locked": "The password manager database is locked; unlock it and try again",
   "password_manager_not_associated": "The current KeePassXC database has not been paired with omy",
