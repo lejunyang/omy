@@ -250,6 +250,10 @@
     "skipped_sep": ", ",
     "restored_one": "Restored 1 item to {{path}}",
     "restored_other": "Restored {{count}} items to {{path}}",
+    "restore_skipped_one": "{{count}} item could not be restored; keep the encrypted copy for now: {{names}}",
+    "restore_skipped_other": "{{count}} items could not be restored; keep the encrypted copy for now: {{names}}",
+    "restore_renamed_one": "{{count}} item was renamed because of a name clash or a system limit: {{names}}",
+    "restore_renamed_other": "{{count}} items were renamed because of a name clash or a system limit: {{names}}",
     "restore_partial": "{{ok}} restored, {{failed}} failed: {{reason}}"
   },
   "file": {

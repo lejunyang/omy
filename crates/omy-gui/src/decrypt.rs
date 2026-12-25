@@ -207,8 +207,15 @@ pub async fn decrypt_paths(
     tauri::async_runtime::spawn_blocking(move || {
         let mut items = Vec::new();
         let total_files = jobs.len();
+        // 清掉上次写到一半被杀掉的进程留下的临时文件，它们是明文的一部分。
+        // 每个目录只扫一次：选中同一目录里的一万个文件时，逐个扫就是一亿次
+        let mut swept = std::collections::HashSet::new();
         for (i, (id, path)) in jobs.iter().enumerate() {
             let pos = i.saturating_add(1);
+            let dir = req.target_dir.as_ref().map(PathBuf::from).or_else(|| path.parent().map(Path::to_path_buf));
+            if let Some(dir) = dir.filter(|d| swept.insert(d.clone())) {
+                omy_core::fsatomic::cleanup_stale(&dir);
+            }
             match restore_one(&handle, path, &req, Some((&app, pos, total_files))) {
                 Ok(item) => items.push(item),
                 Err(code) => failed.push((id.clone(), code)),
@@ -237,9 +244,14 @@ fn restore_tree(state: &Shared, src: &Path, req: &DecryptRequest) -> Result<Rest
     let mut size = 0u64;
     let mut progress = |_: &str, bytes: u64| { size = size.saturating_add(bytes); };
     let rep = omy_core::tree::decrypt_tree_with_keys(src, &target, &keks, &private, &salt, cipher, Some(&mut progress)).map_err(|_| String::from("decrypt_failed"))?;
+    // 坏掉的那几个文件必须带上去：其余的都还原了，不说的话界面上就是一次
+    // 完整的成功，用户可能接着就把密文删了
+    let skipped = rep.skipped.iter().map(|s| (s.path.clone(), s.reason.code().to_owned()))
+        .chain(rep.failed.iter().map(|(p, _)| (p.to_string_lossy().into_owned(), String::from(omy_core::unpack::DAMAGED))))
+        .collect();
     Ok(RestoredItem {
         source: src.to_string_lossy().into_owned(), output: rep.root.to_string_lossy().into_owned(), is_container: true, files: rep.files, dirs: rep.dirs, size,
-        adjusted: Vec::new(), skipped: rep.skipped.iter().map(|s| (s.path.clone(), s.reason.code().to_owned())).collect(),
+        adjusted: rep.adjusted, skipped,
         metadata: MetadataNote { unsupported: vec![(String::from("not_recorded"), rep.files)], ..Default::default() },
     })
 }
@@ -426,6 +438,16 @@ mod tests {
         assert!(restore_one(&state, &tree.root, &req, None).is_err(), "未允许覆盖时不能覆盖既有明文树");
         let rep = restore_one(&state, &empty_tree.root, &req, None).expect("空树不依赖样本");
         assert_eq!(rep.files, 0, "空树不能伪造成功文件");
+
+        // 坏掉的文件要报上去。不这样会怎样：界面说「已还原」，用户接着把密文删了
+        let bad = omy_core::tree::find_any_file(&tree.root).expect("树里的文件");
+        let mut raw = std::fs::read(&bad).expect("读密文");
+        if let Some(b) = raw.last_mut() { *b ^= 1; }
+        std::fs::write(&bad, raw).expect("写坏");
+        let req = DecryptRequest { overwrite: true, ..req };
+        let rep = restore_one(&state, &tree.root, &req, None).expect("坏一个文件不该让整棵树失败");
+        assert_eq!(rep.files, 0);
+        assert!(matches!(rep.skipped.as_slice(), [(_, why)] if why == omy_core::unpack::DAMAGED), "{:?}", rep.skipped);
         assert!(target.join("空目录").is_dir(), "否则空树会被误判为不是加密目录");
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -250,6 +250,10 @@
     "skipped_sep": "、",
     "restored_one": "已还原 1 项到 {{path}}",
     "restored_other": "已还原 {{count}} 项到 {{path}}",
+    "restore_skipped_one": "有 {{count}} 项没能还原，密文请先不要删：{{names}}",
+    "restore_skipped_other": "有 {{count}} 项没能还原，密文请先不要删：{{names}}",
+    "restore_renamed_one": "有 {{count}} 项因重名或系统限制改了名：{{names}}",
+    "restore_renamed_other": "有 {{count}} 项因重名或系统限制改了名：{{names}}",
     "restore_partial": "{{ok}} 项已还原，{{failed}} 项失败：{{reason}}"
   },
   "file": {

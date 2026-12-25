@@ -27,6 +27,9 @@ use crate::restore::RestoreReport;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+/// [`SkippedEntry::reason`]：内容没通过认证，或载荷缺了一段。
+pub const DAMAGED: &str = "damaged";
+
 /// 未能还原的条目及原因。
 #[derive(Debug, Clone)]
 pub struct SkippedEntry {
@@ -43,6 +46,14 @@ pub struct SkippedEntry {
 /// 报告里却算成功还原了两个文件。
 #[derive(Debug, Default)]
 pub(crate) struct Placer(HashSet<String>);
+
+impl ExtractReport {
+    /// 是否有文件因内容损坏而没能还原。
+    #[must_use]
+    pub fn has_damage(&self) -> bool {
+        self.skipped.iter().any(|s| s.reason == DAMAGED)
+    }
+}
 
 impl Placer {
     fn key(p: &Path) -> String {
@@ -105,9 +116,11 @@ pub struct ExtractReport {
 ///
 /// # Errors
 ///
-/// 目录创建失败、路径逃逸、载荷区间越界或逐文件哈希不匹配时返回错误。
-/// 单个符号链接无法还原**不算错误**，记进 `skipped` 继续——为一个链接
-/// 让整个解包失败，代价与收益不成比例。
+/// 目录创建失败、写盘失败、路径逃逸或载荷区间越界时返回错误。
+///
+/// 单个条目的问题**不算错误**，记进 `skipped` 继续：为一个链接、一个坏文件
+/// 让其余内容都拿不出来，代价与收益不成比例。内容损坏的记为 [`DAMAGED`]，
+/// 调用方应当检查 [`ExtractReport::has_damage`] 并如实告诉用户没有完整还原。
 pub fn extract_container(
     idx: &ContainerIndex,
     payload: &[u8],
@@ -197,9 +210,12 @@ pub fn extract_container_with(
                     // 父目录可能因为改名而与上面建的那个不同名，补一次
                     std::fs::create_dir_all(parent).ok();
                 }
-                write_entry(&p, e.offset, e.size, e.hash.as_ref(), read)?;
-                files = files.saturating_add(1);
-                placed.push((p, e));
+                if write_entry(&p, e.offset, e.size, e.hash.as_ref(), read)? {
+                    files = files.saturating_add(1);
+                    placed.push((p, e));
+                } else {
+                    skipped.push(SkippedEntry { path: e.display_path(), reason: DAMAGED });
+                }
             }
             EntryKind::Symlink | EntryKind::Dir => {}
         }
@@ -306,13 +322,16 @@ pub fn container_root(idx: &ContainerIndex, target: &Path) -> PathBuf {
 /// 保证了完整性，但它只能说「这个容器坏了」。流式写入时哈希要到最后才知道，
 /// 所以先写临时文件，对上了才换到目标位置：直接写目标的话，中途失败时用户
 /// 原来那份同名文件已经被截断，再删掉半成品就什么都不剩了。
+///
+/// 返回 `false` 表示这个条目的内容坏了、没有写出任何东西。写盘失败、索引本身
+/// 不合法才是错误——那些继续下去也没有意义。
 fn write_entry(
     path: &Path,
     offset: u64,
     size: u64,
     expect: Option<&[u8; 32]>,
     read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>,
-) -> Result<()> {
+) -> Result<bool> {
     use blake2::digest::{Digest, consts::U32};
 
     let mut out = crate::fsatomic::AtomicWriter::create(path)?;
@@ -320,7 +339,11 @@ fn write_entry(
     let mut done = 0u64;
     while done < size {
         let n = size.saturating_sub(done).min(STREAM_WINDOW);
-        let bytes = read(offset.saturating_add(done), n)?;
+        let bytes = match read(offset.saturating_add(done), n) {
+            Ok(b) => b,
+            Err(e @ Error::MalformedHeader { .. }) => return Err(e),
+            Err(_) => return Ok(false),
+        };
         if bytes.len() as u64 != n {
             return Err(Error::MalformedHeader {
                 reason: "container entry payload range out of bounds",
@@ -333,10 +356,11 @@ fn write_entry(
     if let Some(expect) = expect {
         let actual: [u8; 32] = hasher.finalize().into();
         if &actual != expect {
-            return Err(Error::ContentHashMismatch);
+            return Ok(false);
         }
     }
-    out.commit_restored()
+    out.commit_restored()?;
+    Ok(true)
 }
 
 /// 创建一个符号链接，`target` 是链接内容，`link` 是要创建的路径。
@@ -730,10 +754,10 @@ mod tests {
         b.add_file(vec!["a.txt".into()], 3, Some([0u8; 32]), EntryMeta::default())
             .unwrap();
         let idx = b.finish().unwrap();
-        assert!(
-            extract_container(&idx, b"aaa", &root).is_err(),
-            "哈希不匹配必须报错，不能静默写出坏内容"
-        );
+        let rep = extract_container(&idx, b"aaa", &root).unwrap();
+        assert!(rep.has_damage(), "哈希不匹配必须报告，不能静默写出坏内容");
+        assert_eq!((rep.files, rep.skipped[0].path.as_str()), (0, "a.txt"), "要指出是哪个");
+        assert!(!rep.root.join("a.txt").exists(), "坏内容不能落盘");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1036,7 +1060,7 @@ mod tests {
         std::fs::write(target.join("r/a.txt"), b"mine").unwrap();
         let mut b = ContainerBuilder::new("r");
         b.add_file(vec!["a.txt".into()], 3, Some([9u8; 32]), EntryMeta::default()).unwrap();
-        assert!(extract_container(&b.finish().unwrap(), b"bad", &target).is_err());
+        assert!(extract_container(&b.finish().unwrap(), b"bad", &target).unwrap().has_damage());
         assert_eq!(std::fs::read(target.join("r/a.txt")).unwrap(), b"mine");
         assert_eq!(std::fs::read_dir(target.join("r")).unwrap().count(), 1, "不能留下临时文件");
     }

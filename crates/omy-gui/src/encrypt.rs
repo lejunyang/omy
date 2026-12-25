@@ -368,6 +368,8 @@ fn run_encrypt(req: &EncryptRequest, app: Option<&tauri::AppHandle>) -> CmdResul
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    omy_core::fsatomic::cleanup_stale(&out_dir);
+
     // 同一个库必须共用 vault salt，否则同一密码派生出不同 KEK
     let (vault_salt, params) = match existing_vault(&out_dir) {
         Some(v) => v,

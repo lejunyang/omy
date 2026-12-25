@@ -65,6 +65,10 @@ pub struct TreeReport {
     pub long_names: usize,
     /// 被跳过的条目，需如实展示。
     pub skipped: Vec<SkippedEntry>,
+    /// 还原时失败的条目：密文路径与原因。非空表示这棵树**没有完整还原**。
+    pub failed: Vec<(PathBuf, String)>,
+    /// 因平台限制或重名而改了名的条目（原名）。
+    pub adjusted: Vec<String>,
 }
 
 impl TreeReport {
@@ -599,6 +603,12 @@ pub fn decrypt_tree(
 }
 
 /// 用密码或私钥还原树形目录，目录名与文件正文使用同一组实际凭据。
+///
+/// 单个文件坏了不中止：记进 [`TreeReport::failed`]，其余照常还原。一棵树可能
+/// 有几万个文件，为一个坏块让其它的都拿不出来，用户只会以为全坏了。
+///
+/// 同名目录已存在时会替换其中的同名文件，要不要允许由调用方先用
+/// [`decrypted_root`] 检查。
 #[allow(clippy::too_many_arguments)]
 pub fn decrypt_tree_with_keys(
     enc_root: &Path, out_parent: &Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey],
@@ -610,6 +620,80 @@ pub fn decrypt_tree_with_keys(
             "decrypt_tree expects a directory",
         )));
     }
+    let (dk, cipher, out_root) =
+        open_root(enc_root, out_parent, keks, private_keys, vault_salt, cipher)?;
+    std::fs::create_dir_all(&out_root)?;
+
+    let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
+    let mut out = RestoreCtx {
+        keks,
+        private_keys,
+        dk: &dk,
+        cipher,
+        rep: &mut rep,
+        placer: crate::unpack::Placer::default(),
+        write: true,
+    };
+    decrypt_into(enc_root, &out_root, &mut out, &mut progress)?;
+    Ok(rep)
+}
+
+/// 这棵密文树会还原到 `out_parent` 下的哪个目录。
+///
+/// # Errors
+///
+/// 手头的钥匙打不开边车，或目录名损坏时返回。
+pub fn decrypted_root(
+    enc_root: &Path,
+    out_parent: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<PathBuf> {
+    open_root(enc_root, out_parent, keks, private_keys, vault_salt, cipher).map(|(_, _, p)| p)
+}
+
+/// 校验整棵树能不能完整还原，**不写出任何明文**。
+///
+/// 原来的做法是真的解到密文旁边的临时目录再删掉。密文常放在网盘同步目录或
+/// U 盘上，明文哪怕只出现几秒也会被同步走，中途断电还会一直留着。
+///
+/// # Errors
+///
+/// 根目录打不开时返回；单个文件的问题记进 [`TreeReport::failed`]。
+pub fn verify_tree_with_keys(
+    enc_root: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<TreeReport> {
+    let (dk, cipher, _) =
+        open_root(enc_root, Path::new(""), keks, private_keys, vault_salt, cipher)?;
+    let mut rep = TreeReport { root: enc_root.to_path_buf(), dirs: 1, ..TreeReport::default() };
+    let mut ctx = RestoreCtx {
+        keks,
+        private_keys,
+        dk: &dk,
+        cipher,
+        rep: &mut rep,
+        placer: crate::unpack::Placer::default(),
+        write: false,
+    };
+    decrypt_into(enc_root, Path::new(""), &mut ctx, &mut None)?;
+    Ok(rep)
+}
+
+/// 打开根目录边车，给出 (目录密钥, 实际算法, 还原位置)。
+fn open_root(
+    enc_root: &Path,
+    out_parent: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<(crate::dirsidecar::DirKey, CipherId, PathBuf)> {
     // DK 从边车里取。任一把钥匙都能解开它——这正是改造的目的：
     // 不再只认 keks[0]
     let blob = std::fs::read(enc_root.join(crate::dirsidecar::KEYS_SIDECAR))?;
@@ -624,14 +708,28 @@ pub fn decrypt_tree_with_keys(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let plain_root = decrypt_dir_name_at(enc_root, &enc_name, &dk, cipher)?;
-
     // 目录名与文件名一样来自密文，`..` 或绝对路径会把整棵树写到别处
-    let out_root = out_parent.join(crate::unpack::sanitize_filename(&plain_root));
-    std::fs::create_dir_all(&out_root)?;
+    Ok((dk, cipher, out_parent.join(crate::unpack::sanitize_filename(&plain_root))))
+}
 
-    let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
-    decrypt_into(enc_root, &out_root, keks, private_keys, &dk, cipher, &mut rep, &mut progress)?;
-    Ok(rep)
+/// 还原一棵树时各层共用的东西。
+struct RestoreCtx<'a> {
+    keks: &'a [Kek],
+    private_keys: &'a [crate::asymmetric::PrivateKey],
+    dk: &'a crate::dirsidecar::DirKey,
+    cipher: CipherId,
+    rep: &'a mut TreeReport,
+    placer: crate::unpack::Placer,
+    /// `false` 表示只校验、不写出任何东西。
+    write: bool,
+}
+
+/// 目标磁盘写不下去了。继续试其余几万个文件只会得到几万条同样的错误。
+fn is_disk_full(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if matches!(
+        io.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ))
 }
 
 /// 递归还原一层。
@@ -639,20 +737,19 @@ pub fn decrypt_tree_with_keys(
 /// 用递归而不是显式栈：还原时的深度受**密文目录树**限制，而那棵树是我们
 /// 自己按 `MAX_DEPTH` 建出来的，不会超。打包侧面对的是用户给的任意目录，
 /// 才需要显式栈防爆栈。
-#[allow(clippy::too_many_arguments)]
 fn decrypt_into(
     enc_dir: &Path,
     out_dir: &Path,
-    keks: &[Kek],
-    private_keys: &[crate::asymmetric::PrivateKey],
-    dk: &crate::dirsidecar::DirKey,
-    cipher: CipherId,
-    rep: &mut TreeReport,
+    ctx: &mut RestoreCtx<'_>,
     progress: &mut Option<ProgressFn<'_>>,
 ) -> Result<()> {
     let rd = std::fs::read_dir(enc_dir)?;
     let mut items: Vec<_> = rd.flatten().collect();
     items.sort_by_key(std::fs::DirEntry::file_name);
+    if ctx.write {
+        // 上次还原到一半被强行结束，临时文件里是明文
+        crate::fsatomic::cleanup_stale(out_dir);
+    }
 
     for item in items {
         let name = item.file_name().to_string_lossy().into_owned();
@@ -663,54 +760,79 @@ fn decrypt_into(
         }
         let path = item.path();
         let Ok(md) = path.symlink_metadata() else {
-            rep.skipped.push(SkippedEntry {
-                path: name,
-                reason: SkipReason::Unreadable,
-            });
+            ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::Unreadable });
             continue;
         };
 
         if md.is_dir() {
-            let plain = decrypt_dir_name_at(&path, &name, dk, cipher)?;
-            let sub_out = out_dir.join(crate::unpack::sanitize_filename(&plain));
-            std::fs::create_dir_all(&sub_out)?;
-            rep.dirs = rep.dirs.saturating_add(1);
-            decrypt_into(&path, &sub_out, keks, private_keys, dk, cipher, rep, progress)?;
+            let result = decrypt_dir_name_at(&path, &name, ctx.dk, ctx.cipher).and_then(|plain| {
+                let sub_out = out_dir.join(crate::unpack::sanitize_filename(&plain));
+                if ctx.write {
+                    std::fs::create_dir_all(&sub_out)?;
+                    ctx.placer.dir(&sub_out);
+                }
+                ctx.rep.dirs = ctx.rep.dirs.saturating_add(1);
+                decrypt_into(&path, &sub_out, ctx, progress)
+            });
+            if let Err(e) = result {
+                if is_disk_full(&e) {
+                    return Err(e);
+                }
+                ctx.rep.failed.push((path, e.to_string()));
+            }
         } else if md.is_file() {
-            let Ok(bytes) = crate::scan::read_header_area(&path) else {
-                rep.skipped.push(SkippedEntry {
-                    path: name,
-                    reason: SkipReason::Unreadable,
-                });
+            let Ok(head) = crate::scan::read_header_area(&path) else {
+                ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::Unreadable });
                 continue;
             };
             // 不是 omy 文件就跳过：用户可能自己往密文目录里放了东西，
             // 拿它去解密只会得到一堆认证失败的噪音
-            if !crate::file::is_omy_file(&bytes) {
-                rep.skipped.push(SkippedEntry {
-                    path: name,
-                    reason: SkipReason::NotRegular,
-                });
+            if !crate::file::is_omy_file(&head) {
+                ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::NotRegular });
                 continue;
             }
-            let opened = crate::file::open_with_keys(&bytes, keks, private_keys)?;
-            let plain_name = opened.filename()?;
-            let size = opened.header.plaintext_size;
-
-            // 还原也只保留一个块窗口，不能因为入口变成整树就把大视频
-            // 整份密文与明文同时装进内存。认证与内容哈希通过才原子提交。
-            let safe = crate::unpack::sanitize_filename(&plain_name);
-            let source = crate::source::LocalFileSource::open(&path)?;
-            let mut writer = crate::fsatomic::AtomicWriter::create(&out_dir.join(&safe))?;
-            crate::source::decrypt_to_sink(&source, &opened, &mut |bytes| writer.write_all(bytes), None)?;
-            writer.commit()?;
-            rep.files = rep.files.saturating_add(1);
-            if let Some(cb) = progress.as_deref_mut() {
-                cb(&safe, size);
+            match restore_tree_file(&path, &head, out_dir, ctx) {
+                Ok((shown, size)) => {
+                    ctx.rep.files = ctx.rep.files.saturating_add(1);
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&shown, size);
+                    }
+                }
+                Err(e) if is_disk_full(&e) => return Err(e),
+                Err(e) => ctx.rep.failed.push((path, e.to_string())),
             }
         }
     }
     Ok(())
+}
+
+/// 还原（或只校验）树里的一个文件，返回 (显示名, 明文大小)。
+///
+/// 只保留一个块窗口，不能因为入口变成整树就把大视频整份密文与明文同时装进
+/// 内存。认证与内容哈希通过才原子提交。
+fn restore_tree_file(
+    path: &Path,
+    head: &[u8],
+    out_dir: &Path,
+    ctx: &mut RestoreCtx<'_>,
+) -> Result<(String, u64)> {
+    let opened = crate::file::open_with_keys(head, ctx.keks, ctx.private_keys)?;
+    let plain_name = opened.filename()?;
+    let size = opened.header.plaintext_size;
+    let source = crate::source::LocalFileSource::open(path)?;
+    if !ctx.write {
+        crate::source::decrypt_to_sink(&source, &opened, &mut |_| Ok(()), None)?;
+        return Ok((plain_name, size));
+    }
+    let safe = crate::unpack::sanitize_filename(&plain_name);
+    let (at, renamed) = ctx.placer.file(out_dir.join(&safe));
+    let mut writer = crate::fsatomic::AtomicWriter::create(&at)?;
+    crate::source::decrypt_to_sink(&source, &opened, &mut |b| writer.write_all(b), None)?;
+    writer.commit_restored()?;
+    if renamed || safe != plain_name {
+        ctx.rep.adjusted.push(plain_name);
+    }
+    Ok((safe, size))
 }
 
 /// 解密一个目录的名字，必要时读它内部的长名边车文件。
