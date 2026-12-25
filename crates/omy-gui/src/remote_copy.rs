@@ -171,14 +171,14 @@ pub(crate) async fn validate_request(reg: &PlaceRegistry, req: &RemoteCopyReques
     // 路径型目标不能静默覆盖同名对象。Telegram 允许同名消息，且列表分页无法
     // 证明“整个对话里不存在同名”，所以只对可预知 child_id 的存储做这项检查。
     if target.store.child_id(&req.target_dir, &req.target_name).is_some() {
-        let entries = target
-            .store
-            .list(&req.target_dir)
-            .await
-            .map_err(remote_cmd_error)?;
-        if entries.iter().any(|entry| entry.name == req.target_name) {
-            return Err(CmdError::code("target_exists"));
-        }
+        omy_remote::ensure_vacant(
+            target.store.as_ref(),
+            &req.target_dir,
+            &req.target_name,
+            omy_remote::OnExisting::Refuse,
+        )
+        .await
+        .map_err(remote_cmd_error)?;
     }
     Ok(())
 }
@@ -293,6 +293,7 @@ pub(crate) async fn execute_copy(
         total,
         Box::new(reader),
         media_hint.as_ref(),
+        omy_remote::OnExisting::Refuse,
     )
     .await;
     let producer_result = producer
@@ -330,7 +331,7 @@ fn remote_cmd_error(e: RemoteError) -> CmdError {
     crate::feishu_cmds::permission_error(&e).unwrap_or_else(|| CmdError::code(remote_code(&e)))
 }
 
-fn remote_code(e: &RemoteError) -> &'static str {
+pub(crate) fn remote_code(e: &RemoteError) -> &'static str {
     match e {
         RemoteError::FeishuPermission(_) => "feishu_permission_required",
         RemoteError::FeishuOAuth(_) => "feishu_oauth_failed",
@@ -341,6 +342,7 @@ fn remote_code(e: &RemoteError) -> &'static str {
         RemoteError::RateLimited => "remote_rate_limited",
         RemoteError::Unsupported(_) => "remote_unsupported",
         RemoteError::Network(_) => "remote_network",
+        RemoteError::AlreadyExists(_) => "target_exists",
         RemoteError::Conflict => "remote_conflict",
         RemoteError::Uncertain(_) => "feishu_uncertain",
         RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",

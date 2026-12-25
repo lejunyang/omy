@@ -87,6 +87,7 @@ import {
   openUploadToLocal,
   openUploadToRemote,
   confirmUploadTo,
+  failedNames,
   openTelegramForward,
   openTelegramForwardFiles,
   confirmTelegramForward,
@@ -1031,6 +1032,14 @@ describe('上传至远程位置', () => {
     );
     expect(vi.mocked(api.remoteCopy)).not.toHaveBeenCalled();
     expect(state.uploadTo).toBeNull();
+  });
+
+  it('没传成的文件要说清原因', () => {
+    // 只给文件名的话，用户不知道是撞名还是断网，只会整批重传
+    expect(failedNames([
+      { path: 'a', name: 'a.bin', ok: false, error: 'target_exists' },
+      { path: 'b', name: 'b.bin', ok: false },
+    ])).toBe('a.bin（target_exists）、b.bin');
   });
 });
 

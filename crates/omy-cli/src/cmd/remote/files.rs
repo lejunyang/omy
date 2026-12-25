@@ -147,6 +147,9 @@ pub struct MoveArgs {
     /// 目标远程路径（与源同目录时即改名；跨目录暂不支持）
     #[arg(value_name = "目标路径")]
     pub dest: String,
+    /// 允许覆盖已存在的同名文件
+    #[arg(long)]
+    pub force: bool,
     /// 位置密码通道（仅 per-place 加密的 Telegram 位置需要）
     #[command(flatten)]
     pub pw: PlacePasswordArgs,
@@ -238,6 +241,27 @@ fn remote_join(parent: &str, name: &str) -> String {
     }
 }
 
+/// 把 `--force` 换成上传时的策略，没给时先确认目标名字没被占用。
+///
+/// 上传本身只对路径型存储检查；Telegram 与飞书按「命令行默认不重名」的约定
+/// 在这里问一次。
+async fn refuse_unless(
+    store: &AnyStore,
+    dir: &str,
+    name: &str,
+    force: bool,
+) -> Result<omy_remote::OnExisting> {
+    if force {
+        return Ok(omy_remote::OnExisting::Replace);
+    }
+    let how = omy_remote::OnExisting::Refuse;
+    omy_remote::ensure_vacant(store, dir, name, how)
+        .await
+        .map_err(anyhow::Error::from)
+        .context("支持覆盖的位置可加 --force 确认，飞书不支持覆盖")?;
+    Ok(how)
+}
+
 /// 把单个本地文件提交到远程目录。
 ///
 /// 走共享 [`omy_remote::commit_upload`]：能改名的位置先写临时名再 MOVE，
@@ -250,22 +274,13 @@ async fn upload_one(
     size: u64,
     force: bool,
 ) -> Result<()> {
-    if !force {
-        let exists = store
-            .list(remote_dir)
-            .await?
-            .iter()
-            .any(|e: &omy_remote::Entry| !e.is_dir && e.name == name);
-        if exists {
-            bail!("远程已存在同名文件 {name:?}；仅支持覆盖的驱动可通过 --force 确认，飞书不支持覆盖");
-        }
-    }
+    let existing = refuse_unless(store, remote_dir, name, force).await?;
     let caps = store.effective_capabilities(remote_dir).await?;
     let f = tokio::fs::File::open(local)
         .await
         .with_context(|| format!("打开本地文件 {} 失败", local.display()))?;
     let reader = Box::new(f) as Box<dyn AsyncRead + Unpin + Send>;
-    omy_remote::commit_upload(store, caps, remote_dir, name, size, reader, None)
+    omy_remote::commit_upload(store, caps, remote_dir, name, size, reader, None, existing)
         .await
         .map_err(anyhow::Error::from)?;
     Ok(())
@@ -537,15 +552,7 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         .ok_or_else(|| anyhow!("源文件 {src_id} 大小未知"))?;
 
     // 覆盖守卫：目标已存在同名文件时必须显式 --force。
-    if !a.force {
-        let exists = rt
-            .block_on(dst.list(&dst_dir))?
-            .iter()
-            .any(|e: &omy_remote::Entry| !e.is_dir && e.name == dst_name);
-        if exists {
-            bail!("目标已存在 {dst_name:?}；仅支持覆盖的驱动可通过 --force 确认，飞书不支持覆盖");
-        }
-    }
+    let existing = rt.block_on(refuse_unless(&dst, &dst_dir, &dst_name, a.force))?;
 
     // 目标目录级有效能力：决定走临时名+rename 还是直写。
     let dst_caps = rt
@@ -553,7 +560,7 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         .context("查询目标位置能力失败")?;
 
     let entry = rt.block_on(copy_stream(
-        &src, &dst, &src_id, &dst_dir, &dst_name, total, dst_caps,
+        &src, &dst, &src_id, &dst_dir, &dst_name, total, dst_caps, existing,
     ))?;
 
     ctx.out.result(
@@ -564,6 +571,7 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
 }
 
 /// 下载错误也要等待上传侧完成失败清理，不能丢掉任务句柄再销毁 runtime。
+#[allow(clippy::too_many_arguments)]
 async fn copy_stream<S: RemoteStore, T: RemoteStore>(
     src: &S,
     dst: &T,
@@ -572,6 +580,7 @@ async fn copy_stream<S: RemoteStore, T: RemoteStore>(
     dst_name: &str,
     total: u64,
     dst_caps: omy_remote::Capabilities,
+    existing: omy_remote::OnExisting,
 ) -> Result<omy_remote::Entry> {
     let (pipe_read, mut pipe_write) = tokio::io::duplex(64 * 1024);
     let upload = omy_remote::commit_upload(
@@ -582,6 +591,7 @@ async fn copy_stream<S: RemoteStore, T: RemoteStore>(
         total,
         Box::new(pipe_read),
         None,
+        existing,
     );
     let produce = async move {
         let mut off = 0u64;
@@ -711,7 +721,8 @@ pub fn r#move(ctx: &Ctx, a: &MoveArgs) -> Result<()> {
         .map_err(anyhow::Error::from)?;
 
     let entry = rt.block_on(entry_by_path(&store, &src))?;
-    rt.block_on(store.rename(&entry.id, &dst_name))
+    let existing = rt.block_on(refuse_unless(&store, &dst_parent, &dst_name, a.force))?;
+    rt.block_on(store.rename(&entry.id, &dst_name, existing))
         .map_err(|e| anyhow!("移动失败: {e}"))?;
 
     ctx.out.result(
@@ -893,7 +904,12 @@ mod tests {
                 media_tab: None,
             })
         }
-        async fn rename(&self, id: &str, name: &str) -> omy_remote::Result<()> {
+        async fn rename(
+            &self,
+            id: &str,
+            name: &str,
+            _: omy_remote::OnExisting,
+        ) -> omy_remote::Result<()> {
             let mut objects = self.objects.lock().unwrap();
             objects.retain(|s| s != id);
             objects.push(format!("/target/{name}"));
@@ -923,7 +939,8 @@ mod tests {
                 "/target",
                 "final",
                 bytes.len() as u64,
-                dst.capabilities()
+                dst.capabilities(),
+                omy_remote::OnExisting::Refuse,
             )
             .await
             .is_err(),
@@ -957,6 +974,7 @@ mod tests {
                 "final",
                 src.bytes.len() as u64,
                 dst.capabilities(),
+                omy_remote::OnExisting::Refuse,
             ),
         )
         .await;
@@ -983,6 +1001,7 @@ mod tests {
             "final",
             3,
             dst.capabilities(),
+            omy_remote::OnExisting::Refuse,
         )
         .await
         .expect("正常复制");
@@ -1000,7 +1019,7 @@ mod tests {
     async fn empty_copy_commits_an_empty_object() {
         let src = CopyStore::new(Vec::new());
         let dst = CopyStore::new(Vec::new());
-        let entry = copy_stream(&src,&dst,"/empty","/target","empty",0,dst.capabilities()).await.expect("空文件复制");
+        let entry = copy_stream(&src,&dst,"/empty","/target","empty",0,dst.capabilities(),omy_remote::OnExisting::Refuse).await.expect("空文件复制");
         assert_eq!(entry.size,Some(0),"不能把空文件当未知长度");
         assert_eq!(entry.id,"/target/empty","空文件同样要提交最终身份");
     }

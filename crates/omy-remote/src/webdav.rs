@@ -39,7 +39,7 @@ use reqwest::header::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio_util::io::ReaderStream;
 
-use crate::store::{Entry, RemoteStore};
+use crate::store::{Entry, OnExisting, RemoteStore};
 use crate::{Capabilities, Error, Result};
 
 /// 路径**段**的百分号编码集合（段间的 `/` 在调用前已 split，不参与编码）。
@@ -373,6 +373,45 @@ impl WebDavStore {
         }
         self.revision(id).await
     }
+    /// 发一次 PROPFIND，原样返回服务端给的条目。`depth` 为 1 时含目录自身。
+    async fn propfind(&self, id: &str, depth: u32) -> Result<Vec<Entry>> {
+        let path = if id.is_empty() { "/" } else { id };
+        let items = self
+            .dav
+            .list(&encode_path(path), reqwest_dav::Depth::Number(i64::from(depth)))
+            .await
+            .map_err(map_dav_err)?;
+        items
+            .into_iter()
+            .map(|it| {
+                let (href, is_dir, size, mtime, etag) = match it {
+                    reqwest_dav::list_cmd::ListEntity::File(f) => (
+                        f.href,
+                        false,
+                        u64::try_from(f.content_length).ok(),
+                        f.last_modified.timestamp(),
+                        f.tag.filter(|s| !s.is_empty()),
+                    ),
+                    reqwest_dav::list_cmd::ListEntity::Folder(d) => {
+                        (d.href, true, None, d.last_modified.timestamp(), None)
+                    }
+                };
+                let id = self.id_from_href(&href)?;
+                Ok(Entry {
+                    name: basename(&id),
+                    id,
+                    is_dir,
+                    size,
+                    mtime: Some(mtime),
+                    etag,
+                    // WebDAV 没有「随目录列举一起送来的缩略图」这个概念
+                    thumb: None,
+                    media_tab: None,
+                })
+            })
+            .collect()
+    }
+
     /// 把 HTTP 状态映射为分类错误。
     ///
     /// 界面对不同原因的处理完全不同：401 要弹登录，429 要退避重试，
@@ -446,54 +485,11 @@ impl RemoteStore for WebDavStore {
     }
 
     async fn list(&self, dir_id: &str) -> Result<Vec<Entry>> {
-        let path = if dir_id.is_empty() { "/" } else { dir_id };
-        let items = self
-            .dav
-            .list(&encode_path(path), reqwest_dav::Depth::Number(1))
-            .await
-            .map_err(map_dav_err)?;
-
-        let base_norm = normalize(dir_id);
-        let mut out = Vec::new();
-        for it in items {
-            match it {
-                reqwest_dav::list_cmd::ListEntity::File(f) => {
-                    let href = self.id_from_href(&f.href)?;
-                    // PROPFIND Depth:1 会把目录自身也列出来，跳过它，
-                    // 否则每进一层目录都会多出一个指向自己的条目
-                    if normalize(&href) == base_norm {
-                        continue;
-                    }
-                    out.push(Entry {
-                        name: basename(&href),
-                        id: href,
-                        is_dir: false,
-                        size: u64::try_from(f.content_length).ok(),
-                        mtime: Some(f.last_modified.timestamp()),
-                        etag: Some(f.tag.unwrap_or_default()).filter(|s| !s.is_empty()),
-                        // WebDAV 没有「随目录列举一起送来的缩略图」这个概念
-                        thumb: None,
-                        media_tab: None,
-                    });
-                }
-                reqwest_dav::list_cmd::ListEntity::Folder(d) => {
-                    let href = self.id_from_href(&d.href)?;
-                    if normalize(&href) == base_norm {
-                        continue;
-                    }
-                    out.push(Entry {
-                        name: basename(&href),
-                        id: href,
-                        is_dir: true,
-                        size: None,
-                        mtime: Some(d.last_modified.timestamp()),
-                        etag: None,
-                        thumb: None,
-                        media_tab: None,
-                    });
-                }
-            }
-        }
+        let base = normalize(dir_id);
+        let mut out = self.propfind(dir_id, 1).await?;
+        // PROPFIND Depth:1 会把目录自身也列出来，跳过它，
+        // 否则每进一层目录都会多出一个指向自己的条目
+        out.retain(|e| normalize(&e.id) != base);
         // 顺序要稳定：目录在前，同类按名字。服务端返回顺序不保证，
         // 每次刷新都变的话网格视图会跳
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -686,16 +682,43 @@ impl RemoteStore for WebDavStore {
         self.dav.delete(&encode_path(id)).await.map_err(map_dav_err)
     }
 
-    async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
+    async fn lookup(&self, dir_id: &str, name: &str) -> Result<Option<Entry>> {
+        let id = join(dir_id, name);
+        match self.propfind(&id, 0).await {
+            // Depth 0 只返回它自己
+            Ok(found) => Ok(found.into_iter().next().map(|e| Entry { name: name.to_owned(), id, ..e })),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn rename(&self, id: &str, new_name: &str, existing: OnExisting) -> Result<()> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("rename"));
         }
-        let parent = dirname(id);
-        let target = join(&parent, new_name);
-        self.dav
-            .mv(&encode_path(id), &encode_path(&target))
-            .await
-            .map_err(map_dav_err)
+        let target = join(&dirname(id), new_name);
+        // reqwest_dav 的 mv 不带 Overwrite，而协议规定没有这个头就是「覆盖」。
+        // 上传前虽然问过，中间那段时间别的设备仍可能放上一个同名文件
+        let mut req = self
+            .http
+            .request(
+                reqwest::Method::from_bytes(b"MOVE")
+                    .map_err(|e| Error::Protocol(e.to_string()))?,
+                self.url_for(id),
+            )
+            .header("Destination", self.url_for(&target))
+            .header("Overwrite", if existing == OnExisting::Replace { "T" } else { "F" });
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(Error::AlreadyExists(new_name.to_owned()));
+        }
+        if !resp.status().is_success() {
+            return Err(Self::map_status(resp.status(), id));
+        }
+        Ok(())
     }
 
     async fn create_dir(&self, parent_id: &str, name: &str) -> Result<Entry> {
@@ -1069,7 +1092,7 @@ mod tests {
             Err(Error::Unsupported("write"))
         ));
         assert!(matches!(
-            rt.block_on(s.rename("/a", "b")),
+            rt.block_on(s.rename("/a", "b", OnExisting::Refuse)),
             Err(Error::Unsupported("rename"))
         ));
         assert!(matches!(

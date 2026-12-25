@@ -87,6 +87,7 @@ pub async fn remote_upload(
             let size = file.metadata().await.map_err(|e| omy_remote::CommitError { inner: e.into(), residue: false })?.len();
             omy_remote::commit_upload(
                 store.as_ref(), caps, &dir, &name, size, Box::new(file), None,
+                omy_remote::OnExisting::Refuse,
             )
             .await
         }
@@ -126,7 +127,12 @@ pub async fn remote_upload(
                     ok: false,
                     id: None,
                     permission_issue: if let RemoteError::FeishuPermission(issue) = &e.inner { Some((**issue).clone()) } else { None },
-                    error: Some(e.to_string()),
+                    // 残留比具体原因更要紧：用户得去远端把半截文件删掉
+                    error: Some(if e.residue {
+                        "remote_copy_residue"
+                    } else {
+                        crate::remote_copy::remote_code(&e.inner)
+                    }.to_owned()),
                 });
             }
         }
@@ -149,7 +155,7 @@ pub struct UploadOutcome {
     pub ok: bool,
     /// 成功时的远程条目 id。
     pub id: Option<String>,
-    /// 失败原因。
+    /// 失败原因的错误码，由前端翻译。
     pub error: Option<String>,
     /// 逐项上传失败也必须保留恢复信息，不能只剩自由字符串。
     #[serde(skip_serializing_if="Option::is_none")]

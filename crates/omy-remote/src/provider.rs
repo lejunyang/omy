@@ -30,7 +30,7 @@
 //! 漏掉第 1 处编译器会报错（`match` 不穷尽），漏掉第 2、3 处不会——所以那两处
 //! 各自的注释里也标了这条。
 
-use crate::store::{Entry, RemoteStore, UploadMediaHint};
+use crate::store::{Entry, OnExisting, RemoteStore, UploadMediaHint};
 use tokio::io::AsyncRead;
 use crate::feishu::FeishuStore;
 use crate::telegram::TelegramStore;
@@ -193,6 +193,14 @@ impl RemoteStore for PlaceStore {
         }
     }
 
+    async fn lookup(&self, dir_id: &str, name: &str) -> Result<Option<Entry>> {
+        match self {
+            Self::WebDav(s) => s.lookup(dir_id, name).await,
+            Self::Telegram(s) => s.lookup(dir_id, name).await,
+            Self::Feishu(s) => s.lookup(dir_id, name).await,
+        }
+    }
+
     async fn upload_media_hint(&self, id: &str) -> Result<Option<UploadMediaHint>> {
         match self {
             Self::WebDav(s) => s.upload_media_hint(id).await,
@@ -246,11 +254,11 @@ impl RemoteStore for PlaceStore {
         }
     }
 
-    async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
+    async fn rename(&self, id: &str, new_name: &str, existing: OnExisting) -> Result<()> {
         match self {
-            Self::WebDav(s) => s.rename(id, new_name).await,
-            Self::Telegram(s) => s.rename(id, new_name).await,
-            Self::Feishu(s) => s.rename(id, new_name).await,
+            Self::WebDav(s) => s.rename(id, new_name, existing).await,
+            Self::Telegram(s) => s.rename(id, new_name, existing).await,
+            Self::Feishu(s) => s.rename(id, new_name, existing).await,
         }
     }
 
@@ -366,7 +374,7 @@ mod tests {
         let r = rt();
         assert!(r.block_on(s.delete("/a")).is_err());
         assert!(r.block_on(s.write("/", "a", b"1")).is_err());
-        assert!(r.block_on(s.rename("/a", "b")).is_err());
+        assert!(r.block_on(s.rename("/a", "b", OnExisting::Refuse)).is_err());
         assert!(r.block_on(s.create_dir("/", "d")).is_err());
     }
 

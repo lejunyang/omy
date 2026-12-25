@@ -11,7 +11,7 @@ import { setNotice, state } from './state';
 import { tgMsgOfId } from './remote-view';
 import { leaveRemotePlace, openRemotePlace, reloadRemoteDir } from './remote-browse';
 import { openTransfers } from './places';
-import { submitTelegramAdvancedBatch } from './remote-files';
+import { failedNames, submitTelegramAdvancedBatch } from './remote-files';
 
 /** 刷新远程位置列表。 */
 export async function reloadRemotePlaces() {
@@ -437,7 +437,7 @@ export async function confirmUploadTo(targetPlaceId, targetDir, mode) {
       if (failed.length) {
         state.error = i18n.t('rplace.upload_partial', {
           ok: result.length - failed.length,
-          names: failed.map((row) => row.name).join('、'),
+          names: failedNames(failed),
         });
         return false;
       }

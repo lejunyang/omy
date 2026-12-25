@@ -417,7 +417,7 @@ Unless you pass `--anonymous`, the password is **required** (interactive hidden 
 | `copy <src-loc>:<file> <dst-loc>:<path>` | Copy a remote file verbatim (ciphertext bytes) between two locations |
 | `mkdir <location> <remote-dir>` | Create a remote directory, creating missing parents |
 | `delete <location> <remote-path>` | Delete a remote file or directory (directories recurse; irreversible; confirm by default, `--force` skips it) |
-| `move <location> <src> <dst>` | Rename/move within the same directory; cross-directory move is not supported and errors out |
+| `move <location> <src> <dst>` | Rename/move within the same directory; fails if the target exists unless `--force` is given; cross-directory move is not supported and errors out |
 | `decrypt <location> <remote.omy> <local-dir>` | Stream a single remote `.omy` down-and-decrypt into a local directory |
 
 These write operations take `--force`: they **refuse same-name overwrites by default**, and force only enables overwrites supported by the provider. Feishu always conflicts on same names; `download` / `decrypt` overwrite local files. For `delete`, `--force` skips the permanent-delete confirmation.

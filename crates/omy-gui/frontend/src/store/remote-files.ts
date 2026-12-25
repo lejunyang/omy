@@ -9,7 +9,18 @@ import * as i18n from '../i18n';
 import { setNotice, state } from './state';
 import { isTelegramDialog, reloadRemoteDir, remoteDirKey, remoteEntryBuffer } from './remote-browse';
 import { openTransfers } from './places';
-import type { TgAdvancedQuery, TgBatchAction, TgSelection, TgBatchTarget, TgPendingBatch } from '../types';
+import type { TgAdvancedQuery, TgBatchAction, TgSelection, TgBatchTarget, TgPendingBatch, UploadOutcome } from '../types';
+
+/** 没传上去的文件，带上各自的原因。
+ *
+ * 只列名字的话，用户分不清是「远端已有同名文件」（换个名字就行）还是网络断了
+ * （重试就行），只能整批再传一遍。
+ */
+export function failedNames(rows: UploadOutcome[]): string {
+  return rows
+    .map((r) => (r.error ? `${r.name}（${i18n.te(r.error, r.error)}）` : r.name))
+    .join('、');
+}
 
 /** 已加载过的目录列表：`位置\x01目录` -> 条目数组。
  *
@@ -209,12 +220,9 @@ export async function uploadToRemote() {
     if (bad.length && ok) {
       // 部分成功要说清哪些没成——只说「部分失败」的话，
       // 用户只能整批重传，于是产生重复文件
-      state.error = i18n.t('rplace.upload_partial', {
-        ok,
-        names: bad.map((b) => b.name).join('、'),
-      });
+      state.error = i18n.t('rplace.upload_partial', { ok, names: failedNames(bad) });
     } else if (bad.length) {
-      state.error = i18n.t('rplace.upload_failed');
+      state.error = `${i18n.t('rplace.upload_failed')}: ${failedNames(bad)}`;
     } else {
       setNotice(i18n.tn('rplace.upload_done', ok));
     }

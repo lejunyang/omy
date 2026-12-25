@@ -33,7 +33,7 @@ use omy_core::file::{encrypt, open, EncryptOptions, RandomMaterial};
 use omy_core::source::read_source_range;
 use omy_remote::cache::BlockCache;
 use omy_remote::source::RemoteSource;
-use omy_remote::store::RemoteStore;
+use omy_remote::store::{OnExisting, RemoteStore};
 use omy_remote::webdav::{Vendor, WebDavConfig, WebDavStore};
 use omy_remote::{
     DecryptStreamRequest, commit_upload, decrypt_stream_to_local, ensure_remote_dir,
@@ -531,7 +531,7 @@ async fn writable_roundtrip_and_readonly_refuses() {
     assert!(listed.iter().any(|e| e.name == "a.omy"), "列出刚上传的文件");
 
     // MOVE 改名
-    w.rename("/movies/a.omy", "b.omy").await.expect("改名");
+    w.rename("/movies/a.omy", "b.omy", OnExisting::Refuse).await.expect("改名");
     assert!(!root.join("movies").join("a.omy").exists(), "旧名应消失");
     assert!(root.join("movies").join("b.omy").exists(), "新名应存在");
 
@@ -557,7 +557,7 @@ async fn writable_roundtrip_and_readonly_refuses() {
         Err(RemoteError::Unsupported("write"))
     ));
     assert!(matches!(
-        ro.rename("/movies", "z").await,
+        ro.rename("/movies", "z", OnExisting::Refuse).await,
         Err(RemoteError::Unsupported("rename"))
     ));
     assert!(matches!(
@@ -787,7 +787,7 @@ async fn commit_upload_temp_name_then_renames_without_residue() {
     let payload = b"committed-bytes".to_vec();
     let reader = Box::new(std::io::Cursor::new(payload.clone()))
         as Box<dyn tokio::io::AsyncRead + Unpin + Send>;
-    let entry = commit_upload(&store, caps, "", "final.omy", payload.len() as u64, reader, None)
+    let entry = commit_upload(&store, caps, "", "final.omy", payload.len() as u64, reader, None, OnExisting::Refuse)
         .await
         .expect("commit_upload");
     assert_eq!(entry.name, "final.omy");
@@ -939,7 +939,7 @@ async fn failed_stream_length_keeps_source_and_cleans_temporary_upload() {
     let store = store_for(&server.base_url(), "", "", true);
     for declared in [3, bytes.len() as u64 + 1] {
         let reader = tokio::fs::File::open(&source).await.expect("打开本地源");
-        let error = commit_upload(&store, store.capabilities(), "", "final.txt", declared, Box::new(reader), None)
+        let error = commit_upload(&store, store.capabilities(), "", "final.txt", declared, Box::new(reader), None, OnExisting::Refuse)
             .await.expect_err("不匹配的源长度不能成功");
         assert!(!error.residue, "可精确删除的临时对象必须清理干净");
         assert!(!root.join("final.txt").exists(), "失败不能落最终名");
@@ -959,7 +959,7 @@ async fn exact_upload_handles_empty_and_one_byte_sources() {
     let store = store_for(&server.base_url(), "", "", true);
     for bytes in [b"".as_slice(), b"x".as_slice()] {
         let entry = commit_upload(&store, store.capabilities(), "", "small.txt", bytes.len() as u64,
-            Box::new(std::io::Cursor::new(bytes.to_vec())), None).await.expect("完整边界上传");
+            Box::new(std::io::Cursor::new(bytes.to_vec())), None, OnExisting::Replace).await.expect("完整边界上传");
         assert_eq!(entry.size, Some(bytes.len() as u64), "大小与源一致");
         assert_eq!(std::fs::read(root.join("small.txt")).expect("最终文件"), bytes, "不能丢最后一个字节");
     }
@@ -991,7 +991,7 @@ async fn chinese_reserved_paths_roundtrip_all_dav_verbs() {
     let dir = store.create_dir("", "中文 #%").await.expect("建特殊字符目录");
     let bytes = b"upload-complete";
     let entry = commit_upload(&store, store.capabilities(), &dir.id, "文件 #%.omy", bytes.len() as u64,
-        Box::new(std::io::Cursor::new(bytes.to_vec())), None).await.expect("临时名上传再 MOVE");
+        Box::new(std::io::Cursor::new(bytes.to_vec())), None, OnExisting::Refuse).await.expect("临时名上传再 MOVE");
     assert_eq!(store.read_range(&entry.id, 0, bytes.len() as u64).await.expect("读回"), bytes,
         "特殊字符必须保持原名，不能改变目标路径");
     let listed = store.list(&dir.id).await.expect("列中文目录");
@@ -999,7 +999,7 @@ async fn chinese_reserved_paths_roundtrip_all_dav_verbs() {
     assert_eq!(listed[0].id, entry.id, "列表与上传返回同一个稳定身份");
     store.write(&dir.id, "普通写 #%.txt", b"plain").await.expect("非流式 PUT 同样要编码");
     store.delete(&store.child_id(&dir.id, "普通写 #%.txt").expect("路径身份")).await.expect("DELETE 同样要编码");
-    store.rename(&entry.id, "改名 #%.omy").await.expect("MOVE 源目标都要编码");
+    store.rename(&entry.id, "改名 #%.omy", OnExisting::Refuse).await.expect("MOVE 源目标都要编码");
     let renamed = store.child_id(&dir.id, "改名 #%.omy").expect("改名身份");
     store.delete(&renamed).await.expect("删特殊字符文件");
     assert!(store.list(&dir.id).await.expect("清空目录").is_empty(), "删除必须命中同一个对象");
@@ -1047,7 +1047,7 @@ async fn interrupted_upload_stream_cleans_up_without_committing() {
         "final.txt",
         100,
         Box::new(reader),
-        None,
+        None, OnExisting::Refuse,
     )
     .await
     .expect_err("取消读流不能被当成完整上传");
@@ -1060,5 +1060,45 @@ async fn interrupted_upload_stream_cleans_up_without_committing() {
         store.list("").await.expect("取消后列目录").is_empty(),
         "取消不能留下临时对象或最终对象"
     );
+    server.shutdown().await;
+}
+
+/// 同名文件默认不动，明确同意才覆盖，文件夹则无论如何都不会被文件替换掉。
+///
+/// 不这样会怎样：WebDAV 的 PUT 与不带 Overwrite 的 MOVE 都会直接盖掉旧文件，
+/// 用户从图形界面传一个同名文件，远端原来那份就没了，而且没有任何提示。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_never_replaces_an_existing_file_unless_asked() {
+    let root = unique_dir("no_clobber");
+    std::fs::write(root.join("a.txt"), b"old").expect("旧文件");
+    std::fs::create_dir(root.join("folder")).expect("文件夹");
+    std::fs::write(root.join("folder").join("inner.txt"), b"keep me").expect("里面的文件");
+    let server = spawn_server(root.clone(), None).await;
+    let store = store_for(&server.base_url(), "", "", true);
+    let upload = async |name: &str, existing| {
+        commit_upload(&store, store.capabilities(), "", name, 3,
+            Box::new(std::io::Cursor::new(b"new".to_vec())), None, existing).await
+    };
+
+    let e = upload("a.txt", OnExisting::Refuse).await.expect_err("同名必须拒绝");
+    assert!(matches!(e.inner, RemoteError::AlreadyExists(_)) && !e.residue, "{e:?}");
+    assert_eq!(std::fs::read(root.join("a.txt")).expect("读"), b"old");
+    assert!(server.snapshot().iter().all(|r| r.method != "PUT"), "传之前就该发现，不能白传一遍");
+
+    for how in [OnExisting::Refuse, OnExisting::Replace] {
+        let e = upload("folder", how).await.expect_err("文件不能替换文件夹");
+        assert!(matches!(e.inner, RemoteError::AlreadyExists(_)), "{e:?}");
+    }
+    assert_eq!(std::fs::read(root.join("folder").join("inner.txt")).expect("读"), b"keep me");
+
+    upload("a.txt", OnExisting::Replace).await.expect("明确同意就覆盖");
+    assert_eq!(std::fs::read(root.join("a.txt")).expect("读"), b"new");
+
+    // 上传前没有、改名那一刻才冒出来的同名文件也不能盖掉
+    std::fs::write(root.join("late.txt"), b"from another device").expect("晚到的文件");
+    let e = store.rename("/a.txt", "late.txt", OnExisting::Refuse).await.expect_err("改名撞名");
+    assert!(matches!(e, RemoteError::AlreadyExists(_)), "{e:?}");
+    assert_eq!(std::fs::read(root.join("late.txt")).expect("读"), b"from another device");
+    assert!(root.join("a.txt").exists(), "被拒绝的改名不能动源文件");
     server.shutdown().await;
 }

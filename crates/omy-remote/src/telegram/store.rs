@@ -3201,7 +3201,7 @@ mod tests {
             .build()
             .expect("建运行时");
         assert!(matches!(
-            rt.block_on(s.rename("tg:1:2", "新名字")),
+            rt.block_on(s.rename("tg:1:2", "新名字", crate::store::OnExisting::Refuse)),
             Err(Error::Unsupported("rename"))
         ));
         assert!(matches!(

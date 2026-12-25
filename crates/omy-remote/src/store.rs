@@ -96,6 +96,18 @@ pub struct Entry {
     pub media_tab: Option<&'static str>,
 }
 
+/// 目标名字已经被占用时怎么办。
+///
+/// 做成必填参数而不是默认覆盖：WebDAV 的 PUT 与 MOVE 天生会盖掉旧文件，
+/// 哪个调用方忘了想这件事，用户的旧文件就没了，而且没有任何提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnExisting {
+    /// 报 [`crate::Error::AlreadyExists`]，不动原来的文件。
+    Refuse,
+    /// 用户明确同意覆盖。只对文件生效，文件夹永远不会被一个文件替换掉。
+    Replace,
+}
+
 /// 远程存储契约。
 ///
 /// 实现者只需做字节搬运与目录列举；识别 omy 文件、解密、播放全部由
@@ -210,6 +222,18 @@ pub trait RemoteStore: Send + Sync {
         None
     }
 
+    /// 目录里叫这个名字的条目，没有时返回 `None`。
+    ///
+    /// 默认列一遍目录；能按路径直接问的驱动应当覆盖，目录里有几万个文件时
+    /// 逐个上传会把同一份列表拉几万遍。
+    ///
+    /// # Errors
+    ///
+    /// 网络失败、认证失败或目录不存在时返回。
+    async fn lookup(&self, dir_id: &str, name: &str) -> Result<Option<Entry>> {
+        Ok(self.list(dir_id).await?.into_iter().find(|e| e.name == name))
+    }
+
     /// 查询一个源条目在“下载后重新上传”时应保留的媒体语义。
     ///
     /// 默认没有额外语义。Telegram 会从原消息的 document attributes 解析，
@@ -286,9 +310,10 @@ pub trait RemoteStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// 位置只读或目标不存在时返回。
-    async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
-        let _ = (id, new_name);
+    /// 位置只读或目标不存在时返回；新名字已被占用而 `existing` 要求拒绝时返回
+    /// [`crate::Error::AlreadyExists`]。
+    async fn rename(&self, id: &str, new_name: &str, existing: OnExisting) -> Result<()> {
+        let _ = (id, new_name, existing);
         Err(crate::Error::Unsupported("rename"))
     }
 
@@ -341,7 +366,7 @@ mod tests {
             Err(crate::Error::Unsupported("write"))
         ));
         assert!(matches!(
-            rt.block_on(s.rename("x", "y")),
+            rt.block_on(s.rename("x", "y", OnExisting::Refuse)),
             Err(crate::Error::Unsupported("rename"))
         ));
     }

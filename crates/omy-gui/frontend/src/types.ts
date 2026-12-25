@@ -289,3 +289,14 @@ export interface DeviceKeyEnrollResult {
   /** 可能顶掉了某个文件上的恢复码。 */
   recovery_at_risk: boolean;
 }
+
+/** 单个文件的上传结果。 */
+export interface UploadOutcome {
+  path: string;
+  name: string;
+  ok: boolean;
+  id?: string | null;
+  /** 失败原因的错误码，用 `i18n.te` 翻译。 */
+  error?: string | null;
+  permission_issue?: FeishuPermissionIssue;
+}

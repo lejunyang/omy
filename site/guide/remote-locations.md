@@ -113,7 +113,7 @@ Android 上打开 WebDAV 文件的预览面板提供两个明确入口：
 
 1. 目标同时支持写入、重命名和删除时，先写入随机临时名，成功后改成最终名；失败时可精确删除临时对象；
 2. 缺少重命名或删除任一能力时，直接写最终文件名；如果支持删除，失败时尽力清理；不支持删除或清理失败时，传输页会明确提示“目标可能保留不完整文件”，并停止提供重试按钮，要求先去目标位置处理；
-3. 对路径型目标（如 WebDAV），开始前发现同名文件会拒绝覆盖。
+3. 对路径型目标（如 WebDAV），开始前发现同名文件会拒绝覆盖。从本机上传也一样。
 
 两种远程复制任务都会立即进入**传输管理**页，可查看进度、已传字节与总量、速度和预计剩余时间，并能取消或对可重试的失败执行重试。
 
@@ -412,7 +412,7 @@ Telegram 对话里的文件和消息都可以原生转发：
 
 - **密码绝不进 argv**：WebDAV 密码、Telegram 两步验证、位置密码、虚拟收藏密码、自定义 `api_hash` 都只走交互隐藏输入 / `--password-stdin` / `--password-file` / `--password-env`（或各自的 `--code-*` / `--passcode-*` / `--hash-*`），没有 `--password`。匿名 WebDAV 要显式 `--anonymous`（与任何密码通道互斥），不再靠「密码留空」。
 - **文件命令的 `--password-*` 只在加密 Telegram 位置需要**：`ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin|unpin` 都带这组位置密码通道，但它是「解开 per-place 加密的 Telegram 位置 session」用的，与 `.omy` 文件密码两码事。WebDAV 位置、未加密位置、本机机器密钥能自动解开的位置都不需要——此时既不提示也不消费 stdin。`remote copy` 两端各用 `--source-password-*` / `--dest-password-*`；两端都要密码时不能两端都选 stdin（一条 stdin 只能读一次）。`remote decrypt` 的 `--password-*` 是文件密码、`--place-password-*` 才是位置 session 密码，别混。
-- **覆盖要显式 `--force`**：`upload` / `download` / `copy` / `decrypt` 默认拒绝覆盖同名目标，确认覆盖才加 `--force`；`delete` 的 `--force` 是跳过「永久删除」确认。
+- **覆盖要显式 `--force`**：`upload` / `download` / `copy` / `move` / `decrypt` 默认拒绝覆盖同名目标，确认覆盖才加 `--force`；同名的是文件夹时，加了也不会覆盖；`delete` 的 `--force` 是跳过「永久删除」确认。
 - **远程路径禁越权**：路径里的 `..` 段会在发请求前被拒。
 - **二维码在 stderr，且不进 `--json`**：真终端用半角块渲染，管道 / 重定向（非 TTY）时回落纯 ASCII，并始终打印可复制的 `tg://` 链接；但这行短时登录票据**只打 stderr，不进结构化 stdout**，避免被 `--json | tee` 之类写进日志。非交互下两步密码错了只试一次就退出。
 - **代理与应用身份全局同源**：`telegram proxy-set` 设的全局策略（`--url` 手动 / `--system` 跟随系统，互斥）对所有账号生效；`login` / `phone` / `tdata import` 的 `--proxy` 只是该次登录的一次性覆盖。`proxy-status` 看当前生效值，`proxy-reset` 回到跟随系统。扫码、手机号、tdata 导入与之后的重连/打开 session 用的是**同一份** api_id / api_hash 与代理；唯一例外是 tdata 导入强制用内置 api_id 2040（那份 key 出身 Telegram Desktop），代理仍同源。

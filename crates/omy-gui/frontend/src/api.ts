@@ -38,7 +38,9 @@ async function invoke<T = unknown>(command: string, args?: Record<string, unknow
 }
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import type { DeviceKeyEnrollResult,
+import type {
+  DeviceKeyEnrollResult,
+  UploadOutcome,
   FeishuAppPreflight,
   FeishuLoginRequest,
   FeishuPermissionReport,
@@ -673,7 +675,8 @@ export const remoteCopy = (req: {
  * 逐个返回成败：部分成功是常态，压成一个布尔的话用户不知道哪些传上去了，
  * 再传一次就产生重复文件。
  */
-export const remoteUpload = (placeId: any, dir: any, paths: any): Promise<any> => invoke('remote_upload', { placeId, dir, paths });
+export const remoteUpload = (placeId: string, dir: string, paths: string[]): Promise<UploadOutcome[]> =>
+  invoke('remote_upload', { placeId, dir, paths });
 
 /** 删除单个远程文件的本地密文块，返回 {freed_bytes}；只读位置也允许。 */
 export const remoteCacheRemoveFile = (placeId: any, path: any, size: any): Promise<any> => invoke('remote_cache_remove_file', {

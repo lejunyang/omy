@@ -29,7 +29,7 @@ pub mod webdav;
 pub use caps::Capabilities;
 pub use ops::{
     CommitError, DecryptLocalOutcome, DecryptStreamRequest, cleanup_remote, commit_upload,
-    decrypt_stream_to_local, ensure_remote_dir, ensure_safe_remote, fetch_header,
+    decrypt_stream_to_local, ensure_remote_dir, ensure_safe_remote, ensure_vacant, fetch_header,
     fetch_header_with_pinned, header_cache_key, require_capability,
 };
 pub use placebook::{
@@ -38,7 +38,7 @@ pub use placebook::{
 };
 pub use provider::PlaceStore;
 pub use source::RemoteSource;
-pub use store::{Entry, RemoteStore, UploadMediaHint};
+pub use store::{Entry, OnExisting, RemoteStore, UploadMediaHint};
 pub use transfer::{TaskState, TransferKind, TransferManager};
 
 /// 远程操作错误。
@@ -70,6 +70,9 @@ pub enum Error {
     /// 目标不存在。
     #[error("找不到: {0}")]
     NotFound(String),
+    /// 目标位置已有同名文件或文件夹，没有覆盖它。
+    #[error("已存在同名文件或文件夹: {0}")]
+    AlreadyExists(String),
     /// 服务端内容已在本地编辑期间变化，拒绝覆盖。
     #[error("远端文件已被其他位置修改")]
     Conflict,
