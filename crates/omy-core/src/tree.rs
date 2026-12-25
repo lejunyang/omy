@@ -374,7 +374,7 @@ fn rewrite_keys_sidecar(
 ///
 /// - 边车文件不存在或读不出来
 /// - [`Error::NoMatchingSlot`]：手头的钥匙都打不开它
-fn read_keys_sidecar(
+pub(crate) fn read_keys_sidecar(
     dir: &Path,
     keks: &[Kek],
     vault_salt: &[u8; 16],
@@ -625,7 +625,7 @@ fn decrypt_into(
 }
 
 /// 解密一个目录的名字，必要时读它内部的长名边车文件。
-fn decrypt_dir_name_at(
+pub(crate) fn decrypt_dir_name_at(
     dir: &Path,
     disk_name: &str,
     dk: &crate::dirsidecar::DirKey,

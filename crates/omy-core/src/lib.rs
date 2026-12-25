@@ -62,6 +62,7 @@ pub mod file;
 pub mod fsatomic;
 pub mod header;
 pub mod keyslot;
+pub mod original;
 pub mod pack;
 pub mod payload;
 pub mod recovery;
