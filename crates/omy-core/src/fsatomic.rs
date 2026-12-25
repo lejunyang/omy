@@ -261,6 +261,26 @@ impl AtomicWriter {
         sync_dir(&dir)
     }
 
+    /// 提交一份**还原出来的**内容：目标是新文件时不逐个 fsync。
+    ///
+    /// 密文还在，断电丢掉几个刚还原的文件可以再解一次；而逐个 fsync 会让还原
+    /// 上万个小文件慢上几十倍。覆盖已有文件时旧内容没有第二份，照常落盘。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::commit`]。
+    pub fn commit_restored(mut self) -> Result<()> {
+        if self.target.symlink_metadata().is_ok() {
+            return self.commit();
+        }
+        drop(self.file.take());
+        fs::rename(&self.tmp, &self.target).map_err(|e| {
+            let err = io_err(&self.tmp, "rename to target", &e);
+            let _ = fs::remove_file(&self.tmp);
+            err
+        })
+    }
+
     /// 主动放弃写入并删除临时文件。
     pub fn abort(mut self) {
         self.cleanup();
