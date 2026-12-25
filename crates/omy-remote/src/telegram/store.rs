@@ -1737,7 +1737,8 @@ impl TelegramStore {
             }
             None => (None, None),
         };
-        SearchHit { id, message: msg.id(), date: msg.date().timestamp(), text: msg.text().to_owned(), media: kind, file_name, file_size, thumb_token: None, thumb: media.as_ref().and_then(embedded_thumb), has_link }
+        SearchHit { id, message: msg.id(), date: msg.date().timestamp(), text: msg.text().to_owned(), media: kind, file_name, file_size, thumb_token: None, thumb: media.as_ref().and_then(embedded_thumb), has_link,
+            service: matches!(msg.raw, tl::enums::Message::Service(_)) }
     }
 
     /// 在批量任务创建前校验保护状态与目标能力，不等到首批发送才拒绝。

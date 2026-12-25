@@ -316,7 +316,7 @@ Matches are listed below as the chat is scanned; scrolling to the end keeps scan
 - **Add to virtual remote…**: create a reference to each file in a virtual remote;
 - **Upload to…**: copy to another remote location.
 
-A batch action appears in Transfers as a parent task that can be paused, resumed, cancelled and retried for failed items. File actions skip messages without downloadable files. Forwarding preserves chronological order in batches of up to 100. An uncertain forward result is not blindly retried; check the destination first.
+A batch action appears in Transfers as a parent task that can be paused, resumed, cancelled and retried for failed items. File actions skip messages without downloadable files. Forwarding preserves chronological order in batches of up to 100; service messages such as "X joined the group" never count as matches. An uncertain forward result is not blindly retried; check the destination first.
 
 ### Uploading
 

@@ -108,6 +108,10 @@ pub struct SearchHit {
     // 一条视频说明也可能含链接，不能因主媒体是视频就漏掉 link 条件。
     #[serde(skip)]
     pub has_link: bool,
+    /// 「某某加入了群组」这类系统消息。它们没有内容可看，也不能转发，混进一批里
+    /// Telegram 会拒绝整批，所以任何条件都不算命中。
+    #[serde(skip)]
+    pub service: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,7 +216,7 @@ impl Query {
     }
 
     pub fn matches(&self, hit: &SearchHit) -> bool {
-        evaluate(self.r#match, &self.conditions, hit)
+        !hit.service && evaluate(self.r#match, &self.conditions, hit)
     }
 
     // 只能下推整棵树必需的根条件；OR 或子组条件被下推会漏掉其他分支的命中。
@@ -412,8 +416,21 @@ mod tests {
             thumb_token: None,
             thumb: None,
             has_link: false,
+            service: false,
         }
     }
+
+    /// 系统消息不算命中，取反条件和空条件也一样。
+    ///
+    /// 不这样会怎样：全选转发一个群时混进「某某加入了群组」，Telegram 拒绝整批
+    /// 100 条，后面的批次也跟着停掉。
+    #[test]
+    fn service_messages_never_match() {
+        let not_photo = query(vec![Condition::Media { types: vec![MediaKind::Photo], negate: true }]);
+        assert!(not_photo.matches(&hit()));
+        assert!(!not_photo.matches(&SearchHit { service: true, ..hit() }));
+    }
+
     fn query(nodes: Vec<Condition>) -> Query {
         Query {
             r#match: Match::All,
