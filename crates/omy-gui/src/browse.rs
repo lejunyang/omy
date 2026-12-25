@@ -241,7 +241,7 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
         let (preview, mime) = if encrypted {
             (None, None)
         } else {
-            let (k, m) = crate::mime::by_extension(&name);
+            let (k, m) = crate::mime::by_name(&name, Some(md.len()));
             (Some(k.to_owned()), Some(m))
         };
 
@@ -385,7 +385,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             if let Some(real) = real_name_of(Path::new(&e.path), state) {
                 e.unlocked = true;
                 // 真名的后缀才是有意义的那个：磁盘上一律是 .omy
-                let (kind, mime) = crate::mime::by_extension(&real);
+                let (kind, mime) = crate::mime::by_name(&real, e.size);
                 e.preview = Some(kind.to_owned());
                 e.mime = Some(mime);
                 e.ext = std::path::Path::new(&real)

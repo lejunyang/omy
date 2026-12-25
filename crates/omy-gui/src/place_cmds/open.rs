@@ -213,7 +213,7 @@ pub async fn remote_place_open(
             // `tg:<对话>:<消息>`，里面根本没有扩展名，光靠它每个文件都会被判成
             // application/octet-stream，于是图片视频统统不预览。
             let label = name.clone().unwrap_or_else(|| path.clone());
-            let (kind, mime) = crate::mime::by_extension(&label);
+            let (kind, mime) = crate::mime::by_name(&label, Some(size));
             let rt = tokio::runtime::Handle::current();
             let source = RemoteSource::new_plain(
                 Arc::clone(&store),
@@ -286,7 +286,7 @@ pub async fn remote_place_open(
     let plaintext_size = opened.header.plaintext_size;
     let (kind, mime) = match &real_name {
         Some(n) => {
-            let (k, m) = crate::mime::by_extension(n);
+            let (k, m) = crate::mime::by_name(n, Some(plaintext_size));
             (k.to_owned(), m)
         }
         None => (

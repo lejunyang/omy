@@ -448,7 +448,7 @@ fn serve_plain(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (_, mime) = crate::mime::by_extension(&name);
+    let (_, mime) = crate::mime::by_name(&name, Some(total));
     let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&mime)) else {
         return unsatisfiable(total);
     };

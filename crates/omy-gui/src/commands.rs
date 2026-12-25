@@ -464,7 +464,7 @@ fn apply_media_extras(
     } else {
         // 没有媒体元信息：按文件名后缀兜底判断，
         // 文本和 SVG 这类不走 ffprobe 的类型全靠它
-        let (kind, mime) = crate::mime::by_extension(name);
+        let (kind, mime) = crate::mime::by_name(name, e.size);
         e.kind = Some(kind.to_owned());
         e.mime = Some(mime);
     }
@@ -714,7 +714,7 @@ pub(crate) fn items_from_index(idx: &omy_core::container::ContainerIndex) -> Vec
             let (kind, mime) = if is_dir {
                 (String::from("folder"), String::new())
             } else {
-                let (k, m) = crate::mime::by_extension(&name);
+                let (k, m) = crate::mime::by_name(&name, range.map(|(_, len)| len));
                 (k.to_owned(), m)
             };
             ContainerItem {

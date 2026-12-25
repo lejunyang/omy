@@ -445,7 +445,7 @@ fn describe(e: &Entry, state: &crate::state::AppState) -> RemoteFile {
         }
         None => {
             // 没有媒体元信息：按后缀兜底，文本和 SVG 这类全靠它
-            let (kind, mime) = crate::mime::by_extension(&name);
+            let (kind, mime) = crate::mime::by_name(&name, Some(opened.header.plaintext_size));
             f.kind = Some(kind.to_owned());
             f.mime = Some(mime);
         }
