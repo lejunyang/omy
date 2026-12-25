@@ -372,7 +372,30 @@ pub fn from_video_bytes(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result
         data
     };
 
-    extract_frame(prepared, at_seconds, max_edge)
+    extract_frame(&FrameInput::Piped(&prepared), at_seconds, max_edge)
+}
+
+/// 从本地视频文件抽取指定时间点的帧，不读进内存。
+///
+/// 只用于大到不能整份读进内存的文件：文件可以跳转，几十 GB 也能直接定位到
+/// 用户选的那一帧。
+///
+/// # Errors
+///
+/// 与 [`from_video_bytes`] 一致。
+pub fn from_video_file(path: &std::path::Path, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
+    if !at_seconds.is_finite() || at_seconds < 0.0 {
+        return Err(MediaError::InvalidInput { reason: format!("时间点 {at_seconds} 非法") });
+    }
+    extract_frame(&FrameInput::File(path), at_seconds, max_edge)
+}
+
+/// 抽帧的来源。
+enum FrameInput<'a> {
+    /// 内存里的内容，经管道喂过去，不能跳转。
+    Piped(&'a [u8]),
+    /// 磁盘上的文件。
+    File(&'a std::path::Path),
 }
 
 /// 实际执行抽帧。
@@ -393,14 +416,14 @@ pub fn from_video_bytes(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result
 /// 所以先试快的，失败再退到输出级 seek（`-ss` 放 `-i` 之后，解码到
 /// 目标时间点再输出，慢但不需要 seek）。最后退到「不 seek 取第一帧」：
 /// 有画面总比没有好。
-fn extract_frame(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
+fn extract_frame(input: &FrameInput<'_>, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
     // 三种策略依次尝试。快的在前，兜底的在后。
     //
     // 时间点为 0 时输入级与输出级 seek 等价，但仍走同一条链，
     // 避免为「零」单独写一个分支——那种特例后来总会被漏掉。
     let mut last_err = None;
     for seek in [SeekMode::Input, SeekMode::Output, SeekMode::None] {
-        match try_extract(&data, at_seconds, max_edge, seek) {
+        match try_extract(input, at_seconds, max_edge, seek) {
             Ok(t) => return Ok(t),
             Err(e) => last_err = Some(e),
         }
@@ -421,7 +444,7 @@ enum SeekMode {
 
 /// 按指定的 seek 策略跑一次 FFmpeg。
 fn try_extract(
-    data: &[u8],
+    input: &FrameInput<'_>,
     at_seconds: f64,
     max_edge: u32,
     seek: SeekMode,
@@ -430,15 +453,19 @@ fn try_extract(
     let scale = format!("scale='min({max_edge},iw)':-2");
     let q = format!("{DEFAULT_QUALITY}");
 
-    let mut args: Vec<&str> = vec!["-v", "error"];
+    let mut args: Vec<&std::ffi::OsStr> = vec!["-v".as_ref(), "error".as_ref()];
     if seek == SeekMode::Input {
-        args.extend_from_slice(&["-ss", ss.as_str()]);
+        args.extend(["-ss".as_ref(), std::ffi::OsStr::new(&ss)]);
     }
-    args.extend_from_slice(&["-i", "-"]);
+    let source = match input {
+        FrameInput::Piped(_) => std::ffi::OsStr::new("-"),
+        FrameInput::File(path) => path.as_os_str(),
+    };
+    args.extend(["-i".as_ref(), source]);
     if seek == SeekMode::Output {
-        args.extend_from_slice(&["-ss", ss.as_str()]);
+        args.extend(["-ss".as_ref(), std::ffi::OsStr::new(&ss)]);
     }
-    args.extend_from_slice(&[
+    args.extend([
         "-frames:v", "1",
         "-vf", scale.as_str(),
         // 不要音频，省解码开销
@@ -453,9 +480,15 @@ fn try_extract(
         // 输出到 stdout 必须显式指定格式
         "-f", "webp",
         "-",
-    ]);
+    ].map(std::ffi::OsStr::new));
 
-    let out = ffprobe::run_piped(Tool::Ffmpeg, &args, data.to_vec())?;
+    let out = match input {
+        FrameInput::Piped(data) => ffprobe::run_piped(Tool::Ffmpeg, &args, data.to_vec())?,
+        FrameInput::File(_) => {
+            let args: Vec<_> = args.into_iter().map(std::ffi::OsStr::to_owned).collect();
+            ffprobe::run_with_timeout(Tool::Ffmpeg, &args, Some(ffprobe::FRAME_TIMEOUT))?
+        }
+    };
 
     // 判据是**产物能否解码**，不是退出码。
     // FFmpeg 对某些输入会带警告地成功，也会以 0 退出码产出垃圾。

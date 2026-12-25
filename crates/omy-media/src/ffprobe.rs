@@ -28,9 +28,9 @@ const DIAG_LIMIT: usize = 2048;
 /// （`docs/research/04-media-playback.md` §14 要求「超时强杀」）。
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 经管道喂数据给 ffmpeg 的时限。管道不能跳转，抽中间某一帧要从头解码到那里，
+/// 抽一帧的时限。经管道喂数据时不能跳转，抽中间某一帧要从头解码到那里，
 /// 长视频几十秒都正常，不能用探测的时限。
-const PIPED_FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// 诊断输出最多留多少字节，其余读掉丢弃。损坏的录像每一帧都报错，几小时下来
 /// 能有几百 MB。
@@ -312,13 +312,13 @@ fn truncate_diag(bytes: &[u8]) -> String {
 /// # Errors
 ///
 /// 工具不存在、进程启动失败或超时时返回错误。
-pub fn run_piped(tool: Tool, args: &[&str], input: Vec<u8>) -> Result<Output> {
+pub fn run_piped<A: AsRef<std::ffi::OsStr>>(tool: Tool, args: &[A], input: Vec<u8>) -> Result<Output> {
     let exe = tool_path(tool).ok_or_else(|| unavailable(tool))?;
     let mut cmd = command_for(exe);
     cmd.args(args);
     let limit = match tool {
         Tool::Ffprobe => DEFAULT_TIMEOUT,
-        Tool::Ffmpeg => PIPED_FFMPEG_TIMEOUT,
+        Tool::Ffmpeg => FRAME_TIMEOUT,
     };
     supervise(cmd, Some(input), limit, None)
 }

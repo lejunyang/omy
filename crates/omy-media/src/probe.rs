@@ -481,7 +481,15 @@ pub fn probe(source: Source<'_>) -> Result<MediaInfo> {
 
             // 只喂头部：整个文件可能几 GB，全喂进管道是浪费，
             // 而探测只需要头部信息。
-            let head = src.get(..src.len().min(PROBE_HEAD_BYTES)).unwrap_or(src);
+            //
+            // MP4 的索引要给全：几十小时的监控录像光索引就超过 8 MiB，切断了的话
+            // 时长、分级和缩略图一样都拿不到。
+            let index_end = crate::mp4::find_moov(src).ok().flatten().map_or(0, |m| {
+                usize::try_from(m.offset.saturating_add(m.size)).unwrap_or(usize::MAX)
+            });
+            let head = src
+                .get(..src.len().min(PROBE_HEAD_BYTES.max(index_end)))
+                .unwrap_or(src);
             let mut args: Vec<&str> = PROBE_ARGS.to_vec();
             args.push("-");
             ffprobe::run_piped(Tool::Ffprobe, &args, head.to_vec())?
