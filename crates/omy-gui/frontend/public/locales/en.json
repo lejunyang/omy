@@ -789,7 +789,7 @@
     "original_action_desc": "Kept by default. Deleting originals is irreversible and should not be the default.",
     "device_name": "This device's name",
     "share_autostart": "LAN sharing",
-    "share_autostart_desc": "Start automatically on launch",
+    "share_autostart_desc": "Resume sharing the last folder when the device store is opened",
     "paired_devices": "Paired devices",
     "manage_devices": "Manage…",
     "manage_devices_desc": "Pair, list and revoke trusted devices (requires unlocking the device store).",

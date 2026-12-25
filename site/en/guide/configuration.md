@@ -110,7 +110,7 @@ max_depth = 5
 [serve]
 device_name = "Study desktop"
 default_expire = "24h"
-# Auto-start LAN sharing on launch (GUI only)
+# Resume sharing the last folder once the device store is opened (GUI only)
 autostart = false
 
 [ui]
@@ -172,7 +172,7 @@ scan_omy_only = true
 | `scan.paths` | `[]` | Default paths for `scan` |
 | `scan.max_depth` | `8` | Maximum recursion depth |
 | `serve.device_name` | none | LAN advertised name |
-| `serve.autostart` | `false` | Auto-start LAN sharing on launch (GUI only) |
+| `serve.autostart` | `false` | Resume sharing the last folder once the device store is opened (GUI only) |
 | `serve.default_expire` | none | Default authorization lifetime |
 | `ui.language` | `"auto"` | Interface language; `auto` follows the system locale |
 | `ui.theme` | `"auto"` | Interface theme; `auto` follows the system (GUI only) |

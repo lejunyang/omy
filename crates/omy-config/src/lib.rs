@@ -214,8 +214,13 @@ pub struct Serve {
     pub device_name: Option<String>,
     /// 默认有效期，如 `24h`。
     pub default_expire: Option<String>,
-    /// 启动时自动开启共享。
+    /// 设备库打开后自动继续上次的共享。
+    ///
+    /// 不是应用一启动就开：共享要用本机身份握手，而身份在设备库里加密存着，
+    /// 用户输入设备库密码之前谁也拿不到。
     pub autostart: bool,
+    /// 上次共享的目录，`autostart` 用它。
+    pub last_dir: Option<String>,
 }
 
 /// 界面配置。

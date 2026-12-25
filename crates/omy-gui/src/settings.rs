@@ -91,6 +91,7 @@ pub fn config_set(
     places: tauri::State<'_, std::sync::Arc<crate::places::PlaceRegistry>>,
     place_files: tauri::State<'_, std::sync::Arc<crate::place_files::PlaceFiles>>,
     place_containers: tauri::State<'_, std::sync::Arc<crate::place_files::PlaceContainers>>,
+    devices: tauri::State<'_, crate::device_cmds::SharedDevices>,
 ) -> CmdResult<()> {
     // 代理校验在进锁前做：错误码独立，且不占着锁。
     match config.remote.telegram_proxy_mode.as_str() {
@@ -118,14 +119,23 @@ pub fn config_set(
         let disk_api_hash = fresh.remote.telegram_api_hash.clone();
         let disk_associations = fresh.password_managers.keepassxc.associations.clone();
         let disk_file_keys = fresh.file_keys.clone();
+        let disk_share_dir = fresh.serve.last_dir.clone();
         *fresh = config.clone();
         fresh.file_keys = disk_file_keys;
+        fresh.serve.last_dir = disk_share_dir;
         fresh.remote.places = disk_places;
         fresh.remote.telegram_api_id = disk_api_id;
         fresh.remote.telegram_api_hash = disk_api_hash;
         fresh.password_managers.keepassxc.associations = disk_associations;
         Ok::<(), omy_config::Error>(())
     })?;
+
+    // 本机名称存在设备库里，库没打开就等下次打开时再写
+    if let Some(name) = config.serve.device_name.as_deref().filter(|n| !n.trim().is_empty())
+        && devices.is_open()
+    {
+        crate::device_cmds::apply_device_name(&devices, name)?;
+    }
 
     if changed {
         places.disconnect_all_telegram();

@@ -789,7 +789,7 @@
     "original_action_desc": "默认保留。删除原文件不可逆，不应是默认值。",
     "device_name": "本机名称",
     "share_autostart": "局域网共享",
-    "share_autostart_desc": "启动时自动开启",
+    "share_autostart_desc": "打开设备库后，自动继续共享上次的文件夹",
     "paired_devices": "已配对设备",
     "manage_devices": "管理…",
     "manage_devices_desc": "配对、查看与撤销已信任的设备（需要先解锁设备库）。",

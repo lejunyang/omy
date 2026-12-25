@@ -110,7 +110,7 @@ max_depth = 5
 [serve]
 device_name = "书房台式机"
 default_expire = "24h"
-# 启动时自动开启局域网共享（仅 GUI）
+# 打开设备库后自动继续共享上次的文件夹（仅 GUI）
 autostart = false
 
 [ui]
@@ -172,7 +172,7 @@ scan_omy_only = true
 | `scan.paths` | `[]` | `scan` 的默认扫描路径 |
 | `scan.max_depth` | `8` | 最大递归深度 |
 | `serve.device_name` | 无 | 局域网广播名 |
-| `serve.autostart` | `false` | 是否开机自动开启局域网共享（仅 GUI）|
+| `serve.autostart` | `false` | 打开设备库后自动继续共享上次的文件夹（仅 GUI）|
 | `serve.default_expire` | 无 | 默认授权有效期 |
 | `ui.language` | `"auto"` | 界面语言，`auto` 跟随系统 locale |
 | `ui.theme` | `"auto"` | 界面主题，`auto` 跟随系统（仅 GUI）|
