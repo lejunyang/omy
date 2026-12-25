@@ -1282,10 +1282,13 @@ fn place_decrypt(ctx: &Ctx, a: &PlacePwArgs) -> Result<()> {
 /// 密码通道未指定时不主动提示：未加密位置用不到密码，加密位置会由 connect 报
 /// `[tg_locked]` 并提示加 `--password-*`。这样脚本里不会因为位置本来就不要密码
 /// 而卡在交互提示上。
+///
+/// 运行时随连接一起返回，调用方要用**这一个**来发请求。连接由跑在它上面的后台
+/// 任务驱动，丢掉它、另建一个的话，第一个请求就会失败。
 fn connect_tg(
     ctx: &Ctx,
     conn: &TgConnArgs,
-) -> Result<(omy_config::SavedPlace, omy_remote::telegram::TelegramStore)> {
+) -> Result<(tokio::runtime::Runtime, omy_remote::telegram::TelegramStore)> {
     let sp = require_telegram(ctx, &conn.place)?;
     let src = conn.source();
     let pw = if src.is_interactive() {
@@ -1297,7 +1300,7 @@ fn connect_tg(
     let store = rt
         .block_on(super::connect_store(&sp, pw.as_deref(), ctx.config_path))?;
     match store {
-        super::stores::AnyStore::Telegram(tg) => Ok((sp, tg)),
+        super::stores::AnyStore::Telegram(tg) => Ok((rt, tg)),
         _ => bail!("位置 {} 不是 Telegram，这些是 Telegram 专属操作", sp.id),
     }
 }
@@ -1351,8 +1354,7 @@ fn collect_entries(entries: &[String], json: &Option<PathBuf>) -> Result<(String
 
 /// `omy remote telegram targets`。
 fn targets(ctx: &Ctx, a: &TgConnArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, a)?;
-    let rt = rt()?;
+    let (rt, tg) = connect_tg(ctx, a)?;
     let targets = rt
         .block_on(tg.forward_targets())
         .map_err(|e| anyhow!("[tg_targets] 拉取转发目标失败: {e}"))?;
@@ -1369,9 +1371,8 @@ fn targets(ctx: &Ctx, a: &TgConnArgs) -> Result<()> {
 
 /// `omy remote telegram forward`。
 fn forward(ctx: &Ctx, a: &ForwardArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let (source_dir, ids) = collect_entries(&a.entries, &a.entries_json)?;
-    let rt = rt()?;
     let n = rt
         .block_on(tg.forward_messages(&source_dir, &a.target, &ids))
         .map_err(|e| anyhow!("[tg_forward] 转发失败: {e}"))?;
@@ -1384,9 +1385,8 @@ fn forward(ctx: &Ctx, a: &ForwardArgs) -> Result<()> {
 
 /// `omy remote telegram search`。
 fn search(ctx: &Ctx, a: &SearchArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let dir = a.dir.clone().unwrap_or_default();
-    let rt = rt()?;
     use omy_remote::RemoteStore as _;
     let rows = rt
         .block_on(tg.search(&dir, &a.query, a.limit as usize))
@@ -1410,13 +1410,12 @@ fn advanced_search(ctx: &Ctx, a: &AdvancedSearchArgs) -> Result<()> {
     let query: omy_remote::telegram::advanced::Query = serde_json::from_slice(&bytes).context("高级搜索条件不是有效 JSON")?;
     query.validate()?;
     omy_remote::telegram::Conversation::parse_dir_id(&a.dir)?;
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
-    let runtime = rt()?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let mut cursor = None;
     let mut hits = Vec::new();
     let scanned = loop {
         let want = (a.limit as usize - hits.len()).min(100);
-        let page = runtime.block_on(tg.advanced_search(&a.dir, &query, cursor.as_deref(), want))?;
+        let page = rt.block_on(tg.advanced_search(&a.dir, &query, cursor.as_deref(), want))?;
         hits.extend(page.hits);
         cursor = page.cursor;
         if hits.len() >= a.limit as usize || cursor.is_none() { break page.scanned; }
@@ -1427,8 +1426,7 @@ fn advanced_search(ctx: &Ctx, a: &AdvancedSearchArgs) -> Result<()> {
 
 /// `omy remote telegram group`。
 fn create_group(ctx: &Ctx, a: &GroupArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
-    let rt = rt()?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let target = rt
         .block_on(tg.create_self_group(&a.title))
         .map_err(|e| anyhow!("[tg_group] 创建私密群失败: {e}"))?;

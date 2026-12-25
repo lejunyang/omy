@@ -2400,6 +2400,17 @@ impl TelegramStore {
     /// 里面，从收藏打开旧文件就会报「找不到」。
     async fn relocate(&self, id: &TelegramId) -> Result<CachedMedia> {
         let key = id.encode();
+        self.message_file(id).await?;
+        self.media
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).cloned())
+            .ok_or_else(|| Error::NotFound(format!("找不到消息：{key}")))
+    }
+
+    /// 按消息号取那条消息里的文件，并更新下载位置缓存。
+    async fn message_file(&self, id: &TelegramId) -> Result<Entry> {
+        let key = id.encode();
         let peer = self.peer_ref(id.chat).await?;
         let msgs = self
             .client()?
@@ -2410,11 +2421,8 @@ impl TelegramStore {
         if let Ok(mut m) = self.media.lock() {
             m.remove(&key);
         }
-        self.collect_media(msgs.into_iter().flatten().collect(), id.chat);
-        self.media
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&key).cloned())
+        self.collect_media(msgs.into_iter().flatten().collect(), id.chat)
+            .pop()
             .ok_or_else(|| Error::NotFound(format!("找不到消息：{key}")))
     }
 
@@ -2533,6 +2541,14 @@ impl RemoteStore for TelegramStore {
 
     fn describe(&self) -> String {
         String::from("Telegram")
+    }
+
+    async fn stat(&self, id: &str) -> Result<Option<Entry>> {
+        match TelegramId::decode(id) {
+            Ok(id) => self.message_file(&id).await.map(Some),
+            // 是对话而不是文件，交给调用方按目录处理
+            Err(_) => Ok(None),
+        }
     }
 
     /// 列目录。

@@ -385,13 +385,29 @@ pub(crate) fn abs(path: &str) -> String {
     }
 }
 
-/// 拆成 (父目录, 文件名)。根目录下的文件父目录为 ""。
-pub(crate) fn parent_name(path: &str) -> (String, String) {
-    let p = abs(path);
-    match p.rfind('/') {
-        Some(0) => (String::new(), p[1..].to_string()),
-        Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
-        None => (String::new(), p),
+/// 把用户给的远程地址换成驱动认识的写法。
+///
+/// Telegram 的条目用 id 指代（`tg:<对话>`、`tg:<对话>:<消息>`），不是路径。按路径
+/// 补一个斜杠的话，后面怎么解析都是错的。飞书的 `fs:` id 由驱动自己去掉斜杠。
+pub(crate) fn remote_id(kind: &str, path: &str) -> String {
+    match path.trim() {
+        t if kind != "telegram" => abs(t),
+        "/" => String::new(),
+        t => t.to_owned(),
+    }
+}
+
+/// 拆成 (父目录, 文件名)，`id` 先经 [`remote_id`] 规整。根目录下的文件父目录为 ""。
+///
+/// Telegram 的文件 id 不含文件名，此时文件名为空，要用的话向位置去问。
+pub(crate) fn parent_name(id: &str) -> (String, String) {
+    if let Ok(tg) = omy_remote::telegram::TelegramId::decode(id) {
+        return (format!("tg:{}", tg.chat), String::new());
+    }
+    match id.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+        // 只给了一个对话，没有说文件叫什么
+        None => (id.to_owned(), String::new()),
     }
 }
 

@@ -9,8 +9,8 @@ use serde_json::json;
 use tokio::io::AsyncRead;
 
 use super::{
-    Ctx, PlacePasswordArgs, abs, connect_store, find_place, parent_name, place_needs_password,
-    resolve_place_password, resolve_place_password_if, rt,
+    Ctx, PlacePasswordArgs, connect_store, find_place, parent_name, place_needs_password,
+    remote_id, resolve_place_password, resolve_place_password_if, rt,
 };
 use super::stores::AnyStore;
 use crate::output::human_bytes;
@@ -61,7 +61,7 @@ pub struct UploadArgs {
 pub struct DownloadArgs {
     /// 位置 id（如 p1）或显示名
     pub place: String,
-    /// 远程文件路径（WebDAV 路径，如 /backup/a.omy）
+    /// 远程文件：WebDAV 写路径（/backup/a.omy），Telegram 写 id（tg:<对话>:<消息>）
     #[arg(value_name = "远程文件")]
     pub remote: String,
     /// 本地保存路径
@@ -78,10 +78,10 @@ pub struct DownloadArgs {
 /// `omy remote copy <源位置>:<源文件> <目标位置>:<目标路径>`。
 #[derive(Debug, Args)]
 pub struct CopyArgs {
-    /// 源位置与文件，形如 p1:/a.omy
+    /// 源位置与文件，形如 p1:/a.omy 或 p1:tg:<对话>:<消息>
     #[arg(value_name = "源位置:文件")]
     pub source: String,
-    /// 目标位置与文件，形如 p2:/b.omy
+    /// 目标位置与文件，形如 p2:/b.omy 或 p2:tg:<对话>/新名字
     #[arg(value_name = "目标位置:路径")]
     pub dest: String,
     /// 允许覆盖已存在的目标远程文件
@@ -193,7 +193,7 @@ pub struct DecryptArgs {
 /// `omy remote ls`。
 pub fn ls(ctx: &Ctx, a: &LsArgs) -> Result<()> {
     let sp = find_place(ctx.cfg, &a.place)?;
-    let dir = a.path.as_deref().map(abs).unwrap_or_default();
+    let dir = a.path.as_deref().map(|p| remote_id(&sp.kind, p)).unwrap_or_default();
     ensure_safe_remote(&dir)?;
 
     let pw = resolve_place_password(&sp, &a.pw)?;
@@ -223,7 +223,9 @@ pub fn ls(ctx: &Ctx, a: &LsArgs) -> Result<()> {
         .map(|e| {
             let kind = if e.is_dir { "d" } else { "-" };
             let size = e.size.map(human_bytes).unwrap_or_default();
-            format!("{kind} {:>10}  {}", size, e.name)
+            // 名字不能用来指代条目的位置要把 id 也列出来，不然下一条命令没法写
+            let id = if sp.kind == "webdav" { String::new() } else { format!("{}  ", e.id) };
+            format!("{kind} {size:>10}  {id}{}", e.name)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -386,7 +388,7 @@ pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
 
     let meta = std::fs::metadata(&a.local)
         .with_context(|| format!("读取本地路径 {} 失败", a.local.display()))?;
-    let dir = abs(&a.remote_dir);
+    let dir = remote_id(&sp.kind, &a.remote_dir);
     ensure_safe_remote(&dir)?;
     let dir = if dir == "/" { String::new() } else { dir };
 
@@ -442,7 +444,7 @@ pub fn upload(ctx: &Ctx, a: &UploadArgs) -> Result<()> {
 /// 必须先知道总大小：WebDAV 的 `read_range` 在 offset 越过文件尾时返回
 /// `416 Range Not Satisfiable` 错误，而不是空响应。若靠「读到空就停」循环，
 /// 最后一次必然发越界 Range 而崩——这正是端到端测试抓到的真缺陷。
-async fn entry_by_path(store: &AnyStore, path: &str) -> Result<omy_remote::Entry> {
+pub(super) async fn entry_by_path(store: &AnyStore, path: &str) -> Result<omy_remote::Entry> {
     if let Some(entry) = store.stat(path).await? { return Ok(entry); }
     let (parent, name) = parent_name(path);
     let entries = store
@@ -451,14 +453,14 @@ async fn entry_by_path(store: &AnyStore, path: &str) -> Result<omy_remote::Entry
         .with_context(|| format!("列目录 {parent:?} 失败"))?;
     entries
         .into_iter()
-        .find(|e| e.id == path || (!e.is_dir && e.name == name))
+        .find(|e| e.id == path || (!e.is_dir && !name.is_empty() && e.name == name))
         .ok_or_else(|| anyhow!("远程文件 {path} 不存在"))
 }
 
 /// `omy remote download`：分块流式写本地。
 pub fn download(ctx: &Ctx, a: &DownloadArgs) -> Result<()> {
     let sp = find_place(ctx.cfg, &a.place)?;
-    let id = abs(&a.remote);
+    let id = remote_id(&sp.kind, &a.remote);
     ensure_safe_remote(&id)?;
 
     // 覆盖守卫：本地文件已存在时必须显式 --force，避免静默覆盖本地文件。
@@ -562,16 +564,19 @@ pub fn copy(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         bail!("目标位置 {} 是只读的，不能复制过去", dst_sp.id);
     }
 
-    let src_id = abs(&src_path);
+    let src_id = remote_id(&src_sp.kind, &src_path);
     ensure_safe_remote(&src_id)?;
-    let (dst_dir, dst_name) = parent_name(&dst_path);
-    ensure_safe_remote(&dst_path)?;
+    let dst_id = remote_id(&dst_sp.kind, &dst_path);
+    ensure_safe_remote(&dst_id)?;
+    let (dst_dir, mut dst_name) = parent_name(&dst_id);
 
     // 按已知大小分块，避免读越界 Range 触发 416。
-    let total = rt
-        .block_on(entry_by_path(&src, &src_id))?
-        .size
-        .ok_or_else(|| anyhow!("源文件 {src_id} 大小未知"))?;
+    let source = rt.block_on(entry_by_path(&src, &src_id))?;
+    let total = source.size.ok_or_else(|| anyhow!("源文件 {src_id} 大小未知"))?;
+    // 目标只写了对话，没说叫什么：沿用源文件的名字
+    if dst_name.is_empty() {
+        dst_name = source.name;
+    }
 
     // 覆盖守卫：目标已存在同名文件时必须显式 --force。
     let existing = rt.block_on(refuse_unless(&dst, &dst_dir, &dst_name, a.force))?;
@@ -664,9 +669,9 @@ fn connect_with_caps(
 
 /// `omy remote mkdir`：递归建远程目录（缺失的中间层级一并创建）。
 pub fn mkdir(ctx: &Ctx, a: &MkdirArgs) -> Result<()> {
-    let path = abs(&a.path);
-    ensure_safe_remote(&path)?;
     let sp = find_place(ctx.cfg, &a.place)?;
+    let path = remote_id(&sp.kind, &a.path);
+    ensure_safe_remote(&path)?;
     let pw = resolve_place_password(&sp, &a.pw)?;
     // 待创建目录尚不存在，不能先解析它查询权限；各级创建仍由驱动按真实父目录校验。
     let (rt, store, caps) = connect_with_caps(ctx, &a.place, "", pw.as_deref())?;
@@ -685,11 +690,11 @@ pub fn mkdir(ctx: &Ctx, a: &MkdirArgs) -> Result<()> {
 
 /// `omy remote delete`：删除远程文件或目录（目录递归删除，不可恢复）。
 pub fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<()> {
-    let path = abs(&a.path);
+    let sp = find_place(ctx.cfg, &a.place)?;
+    let path = remote_id(&sp.kind, &a.path);
     ensure_safe_remote(&path)?;
     let (parent, _name) = parent_name(&path);
 
-    let sp = find_place(ctx.cfg, &a.place)?;
     let pw = resolve_place_password(&sp, &a.pw)?;
     let (rt, store, caps) = connect_with_caps(ctx, &a.place, &parent, pw.as_deref())?;
     omy_remote::require_capability("delete", caps.delete)
@@ -721,9 +726,10 @@ pub fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<()> {
 /// 本地显示名）区分开。跨目录移动受限于当前 store 抽象只暴露同目录 rename，
 /// 暂不支持，会明确报错。
 pub fn r#move(ctx: &Ctx, a: &MoveArgs) -> Result<()> {
-    let src = abs(&a.source);
+    let sp = find_place(ctx.cfg, &a.place)?;
+    let src = remote_id(&sp.kind, &a.source);
     ensure_safe_remote(&src)?;
-    let dst = abs(&a.dest);
+    let dst = remote_id(&sp.kind, &a.dest);
     ensure_safe_remote(&dst)?;
     let (src_parent, src_name) = parent_name(&src);
     let (dst_parent, dst_name) = parent_name(&dst);
@@ -735,7 +741,6 @@ pub fn r#move(ctx: &Ctx, a: &MoveArgs) -> Result<()> {
         bail!("源与目标同名，无需移动");
     }
 
-    let sp = find_place(ctx.cfg, &a.place)?;
     let pw = resolve_place_password(&sp, &a.pw)?;
     let (rt, store, caps) =
         connect_with_caps(ctx, &a.place, &src_parent, pw.as_deref())?;
@@ -760,12 +765,12 @@ pub fn r#move(ctx: &Ctx, a: &MoveArgs) -> Result<()> {
 /// `remote_decrypt_to_local` 走同一份 `omy_remote::decrypt_stream_to_local`：
 /// `.part` 临时写、改名前二次查存在性、失败清理都在共享层里。
 pub fn decrypt(ctx: &Ctx, a: &DecryptArgs) -> Result<()> {
-    let id = abs(&a.remote);
+    let sp = find_place(ctx.cfg, &a.place)?;
+    let id = remote_id(&sp.kind, &a.remote);
     ensure_safe_remote(&id)?;
     std::fs::create_dir_all(&a.dest_dir)
         .with_context(|| format!("创建本地目录 {} 失败", a.dest_dir.display()))?;
 
-    let sp = find_place(ctx.cfg, &a.place)?;
     // 位置密码（解锁加密 Telegram session）与 .omy 文件密码是两码事。
     let place_pw_args = PlacePasswordArgs {
         password_env: a.place_password_env.clone(),
@@ -855,6 +860,7 @@ pub fn decrypt(ctx: &Ctx, a: &DecryptArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::remote::abs;
 
     struct CopyStore {
         bytes: Vec<u8>,
@@ -1068,7 +1074,25 @@ mod tests {
         assert_eq!(abs("/foo/bar.txt"), "/foo/bar.txt");
         assert_eq!(parent_name("/a/b/c.txt"), ("/a/b".to_string(), "c.txt".to_string()));
         assert_eq!(parent_name("/top.txt"), (String::new(), "top.txt".to_string()));
-        assert_eq!(parent_name("rel.txt"), (String::new(), "rel.txt".to_string()));
+        assert_eq!(parent_name(&abs("rel.txt")), (String::new(), "rel.txt".to_string()));
+    }
+
+    /// Telegram 用 id 指代条目，不能当路径改写；别的位置照旧按路径处理。
+    ///
+    /// 不这样会怎样：`tg:1:2` 前面被加上斜杠，之后必然报「不是 Telegram 的目录
+    /// id」，下载、上传、删除没有一个能用。
+    #[test]
+    fn telegram_ids_are_not_rewritten_as_paths() {
+        let tg = "telegram";
+        assert_eq!(remote_id(tg, " tg:-1001:42 "), "tg:-1001:42");
+        assert_eq!(remote_id(tg, "/"), "", "根目录是对话列表");
+        let split = |s: &str| parent_name(&remote_id(tg, s));
+        assert_eq!(split("tg:-1001:42"), ("tg:-1001".into(), String::new()));
+        assert_eq!(split("tg:-1001/新名字.mp4"), ("tg:-1001".into(), "新名字.mp4".into()));
+        assert_eq!(split("tg:-1001"), ("tg:-1001".into(), String::new()));
+        // WebDAV 上真有叫这个名字的文件时，它就是一个普通路径
+        assert_eq!(remote_id("webdav", "tg:1:2"), "/tg:1:2");
+        assert_eq!(remote_id("feishu", "fs:file:x"), "/fs:file:x");
     }
 
     /// `位置:路径` 必须有冒号，否则报错。

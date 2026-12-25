@@ -14,7 +14,7 @@ use omy_remote::source::RemoteSource;
 use serde_json::json;
 
 use super::{
-    Ctx, PlacePasswordArgs, abs, cache_root, connect_store, find_place, parent_name,
+    Ctx, PlacePasswordArgs, cache_root, connect_store, find_place, remote_id,
     resolve_place_password, rt,
 };
 use crate::output::human_bytes;
@@ -37,7 +37,7 @@ pub enum Cmd {
 pub struct PinArgs {
     /// 位置 id（如 p1）或显示名
     pub place: String,
-    /// 远程文件路径（WebDAV 路径，如 /backup/a.omy）
+    /// 远程文件：WebDAV 写路径（/backup/a.omy），Telegram 写 id（tg:<对话>:<消息>）
     #[arg(value_name = "远程文件")]
     pub path: String,
     /// 位置密码通道（仅 per-place 加密的 Telegram 位置需要）
@@ -154,27 +154,8 @@ fn pin(ctx: &Ctx, a: &PinArgs, do_pin: bool) -> Result<()> {
             .with_context(|| format!("连接位置 {} 失败", sp.id))?,
     );
 
-    let id = if sp.kind == "webdav" {
-        abs(&a.path)
-    } else {
-        a.path.trim().to_string()
-    };
-    // 列出父目录拿到文件大小和服务端原名。WebDAV 从路径拆父目录；Telegram
-    // 的 id 自带 chat，按 `tg:<chat>` 列消息。
-    let (parent, name) = if sp.kind == "telegram" {
-        let tg = omy_remote::telegram::TelegramId::decode(&id)
-            .map_err(|e| anyhow!("Telegram 条目 id 无效: {e}"))?;
-        (format!("tg:{}", tg.chat), String::new())
-    } else {
-        parent_name(&id)
-    };
-    let entries = rt
-        .block_on(store.list(&parent))
-        .map_err(|e| anyhow!("列目录失败: {e}"))?;
-    let ent = entries
-        .iter()
-        .find(|e| e.id == id || (!e.is_dir && e.name == name))
-        .ok_or_else(|| anyhow!("远程文件 {} 不存在", id))?;
+    let id = remote_id(&sp.kind, &a.path);
+    let ent = rt.block_on(super::files::entry_by_path(&store, &id))?;
     let total = ent.size.unwrap_or(0);
     if total == 0 {
         bail!("远程文件 {} 大小未知或为空，无法缓存", id);
