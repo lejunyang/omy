@@ -440,6 +440,21 @@ impl VirtualCryptoError {
     }
 }
 
+/// 收藏存在哪里。
+#[derive(Debug, Default)]
+enum Store {
+    /// 默认数据目录，每次用到时才解析。
+    ///
+    /// 不能在构造时算好：Android 要等应用私有目录就绪才知道它在哪，而注册表在那
+    /// 之前就建好了。早先存下的是「没有路径」，之后每次保存都什么也不写、直接
+    /// 返回成功，重启后收藏全没了。
+    Later(fn() -> Option<PathBuf>),
+    At(PathBuf),
+    /// 永不读写磁盘。
+    #[default]
+    Memory,
+}
+
 /// 所有虚拟位置的注册表 + 磁盘持久化。
 ///
 /// 落盘位置默认复用便携目录体系（`data_dir()`，与 session/config 同源），文件名
@@ -465,8 +480,7 @@ pub struct VirtualRegistry {
     /// 上次载入读不懂现有文件。此时内存是空表，下一次保存前必须先把原文件挪开，
     /// 否则一次新建就会用空表覆盖掉用户全部收藏。
     unreadable: std::sync::atomic::AtomicBool,
-    /// 落盘路径。`None` 表示纯内存、永不读写磁盘（测试用）。
-    store: Option<PathBuf>,
+    store: Store,
     /// 必须在取快照前拿锁并持有到提交，单独串行化 write_atomic 仍会写回旧快照。
     save_serial: std::sync::Mutex<()>,
     #[cfg(test)]
@@ -488,14 +502,13 @@ impl VirtualRegistry {
     /// 空注册表，落盘路径取默认数据目录下的 `virtual-places.json`。
     #[must_use]
     pub fn new() -> Self {
-        let store = omy_config::data_dir().map(|d| d.join("virtual-places.json"));
         Self {
             places: std::sync::Mutex::new(Vec::new()),
             next_seq: std::sync::Mutex::new(0),
             unlock: std::sync::Mutex::new(std::collections::HashMap::new()),
             sealed: std::sync::Mutex::new(std::collections::HashMap::new()),
             unreadable: std::sync::atomic::AtomicBool::new(false),
-            store,
+            store: Store::Later(omy_config::data_dir),
             save_serial: std::sync::Mutex::new(()),
             #[cfg(test)]
             save_probe: std::sync::Mutex::new(None),
@@ -506,7 +519,7 @@ impl VirtualRegistry {
     #[must_use]
     pub fn with_path(path: PathBuf) -> Self {
         let mut s = Self::new();
-        s.store = Some(path);
+        s.store = Store::At(path);
         s
     }
 
@@ -514,14 +527,23 @@ impl VirtualRegistry {
     #[must_use]
     pub fn new_in_memory() -> Self {
         let mut s = Self::new();
-        s.store = None;
+        s.store = Store::Memory;
         s
     }
 
-    /// 落盘路径。
-    #[must_use]
-    fn store_path(&self) -> Option<&Path> {
-        self.store.as_deref()
+    /// 落盘路径，纯内存时为 `None`。
+    ///
+    /// # Errors
+    ///
+    /// 默认数据目录此刻还拿不到时返回：当成「不用存」会让用户以为已经存好了。
+    fn store_path(&self) -> std::io::Result<Option<PathBuf>> {
+        match &self.store {
+            Store::Memory => Ok(None),
+            Store::At(p) => Ok(Some(p.clone())),
+            Store::Later(data_dir) => data_dir()
+                .map(|d| Some(d.join("virtual-places.json")))
+                .ok_or_else(|| std::io::Error::other("应用数据目录还不可用")),
+        }
     }
 
     #[cfg(test)]
@@ -546,7 +568,7 @@ impl VirtualRegistry {
     }
 
     fn load_inner(&self) -> std::io::Result<()> {
-        let Some(path) = self.store_path() else { return Ok(()) };
+        let Some(path) = self.store_path()? else { return Ok(()) };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -617,7 +639,7 @@ impl VirtualRegistry {
     /// 序列化或写盘失败时返回。锁定的加密位置找不到磁盘原记录时也返回错误、
     /// 不写盘：少写一项等于永久删除它。
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = self.store_path() else { return Ok(()) };
+        let Some(path) = self.store_path()? else { return Ok(()) };
         let _saving = match self.save_serial.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -687,9 +709,9 @@ impl VirtualRegistry {
         let text = serde_json::to_string_pretty(&stored)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if self.unreadable.load(std::sync::atomic::Ordering::Acquire) {
-            set_aside_unreadable(path)?;
+            set_aside_unreadable(&path)?;
         }
-        omy_core::fsatomic::write_atomic(path, text.as_bytes())
+        omy_core::fsatomic::write_atomic(&path, text.as_bytes())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.unreadable.store(false, std::sync::atomic::Ordering::Release);
         // 写盘成功后才更新：写失败时磁盘上仍是旧记录，锁定后要写回的也该是旧的
@@ -897,6 +919,7 @@ impl VirtualRegistry {
         // 信封来自磁盘：直接读 StoredPlace.blob
         let path = self
             .store_path()
+            .map_err(|e| VirtualCryptoError::Other(e.to_string()))?
             .ok_or_else(|| VirtualCryptoError::Other("no data dir".into()))?;
         let text = std::fs::read_to_string(path)
             .map_err(|e| VirtualCryptoError::Other(e.to_string()))?;
@@ -986,7 +1009,7 @@ impl VirtualRegistry {
             },
             Err(_) => return false,
         };
-        let Some(path) = self.store_path() else { return false };
+        let Ok(Some(path)) = self.store_path() else { return false };
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(stored) = serde_json::from_str::<Vec<StoredPlace>>(&text) else { return false };
         let Some(sp) = stored.into_iter().find(|p| p.id == id) else { return false };
@@ -1314,7 +1337,7 @@ mod tests {
     #[test]
     fn saving_while_locked_keeps_the_sealed_place() {
         let (reg, _dir) = test_reg();
-        let path = reg.store_path().expect("路径").to_path_buf();
+        let path = reg.store_path().expect("可用").expect("路径");
         let secret = reg.create("私密".into());
         reg.with_place_mut(&secret, |vp| vp.root.refs.push(make_ref("r1")));
         reg.encrypt(&secret, b"pw", Vec::new(), |_, _, _| {}).expect("加密");
@@ -1344,7 +1367,7 @@ mod tests {
     #[test]
     fn relocking_keeps_edits_made_while_unlocked() {
         let (reg, _dir) = test_reg();
-        let path = reg.store_path().expect("路径").to_path_buf();
+        let path = reg.store_path().expect("可用").expect("路径");
         let a = reg.create("甲".into());
         reg.encrypt(&a, b"pw", Vec::new(), |_, _, _| {}).expect("加密");
         reg.with_place_mut(&a, |vp| vp.root.refs.push(make_ref("late")));
@@ -1364,7 +1387,7 @@ mod tests {
     #[test]
     fn unreadable_file_is_set_aside_not_overwritten() {
         let (reg, dir) = test_reg();
-        let path = reg.store_path().expect("路径").to_path_buf();
+        let path = reg.store_path().expect("可用").expect("路径");
         std::fs::write(&path, b"[ broken").expect("写坏文件");
         assert!(reg.load().is_err());
         reg.create("新的".into());
@@ -1561,6 +1584,30 @@ mod tests {
         }
         let total = reg.with_place(&id, |vp| vp.root.refs.len()).unwrap();
         assert_eq!(total, 8, "8 线程各加一条引用必须都在树里");
+    }
+
+    /// 数据目录还没就绪时保存必须失败，就绪之后同一个注册表能正常存取。
+    ///
+    /// 不这样会怎样：Android 上注册表比应用私有目录先建好，路径若在构造时就定死，
+    /// 之后每次保存都直接返回成功而什么也没写，重启后收藏全没了。
+    #[test]
+    fn a_store_that_is_not_ready_yet_is_an_error_not_a_success() {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let mut reg = VirtualRegistry::new();
+        reg.store = Store::Later(|| DIR.get().cloned());
+        assert!(reg.load().is_err());
+        assert!(reg.save().is_err(), "没地方可存就要报错");
+
+        let dir = std::env::temp_dir().join(format!("omy-virt-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        DIR.set(dir.clone()).expect("只设一次");
+        reg.load().expect("就绪后按空表载入");
+        reg.create("收藏".into());
+        reg.save().expect("保存");
+        let again = VirtualRegistry::with_path(dir.join("virtual-places.json"));
+        again.load().expect("重启后载入");
+        assert_eq!(again.list().len(), 1);
+        std::fs::remove_dir_all(&dir).expect("清理");
     }
 
     /// 加密位置重命名不破坏加密态与落盘。

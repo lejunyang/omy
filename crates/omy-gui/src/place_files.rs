@@ -39,25 +39,12 @@ pub struct RemoteCache {
 }
 
 impl RemoteCache {
-    /// 按当前配置建立缓存根。
-    #[must_use]
-    pub fn from_config() -> Self {
-        let cfg = omy_config::Config::load().unwrap_or_default();
-        Self::from_root(Self::resolve_root(cfg.remote.cache_dir.clone()), cfg.remote.cache_limit)
-    }
-
-    /// 指定根目录与上限（测试与设置更新用）。
+    /// 指定根目录与上限。
+    #[cfg(test)]
     fn from_root(root: Option<PathBuf>, limit: u64) -> Self {
-        let cache = root.and_then(|r| match BlockCache::new(&r, limit) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("[omy] 远程缓存目录 {r:?} 无法建立，本次不缓存: {e}");
-                None
-            }
-        });
-        Self {
-            inner: Mutex::new(cache),
-        }
+        let me = Self::default();
+        me.reload(root, limit);
+        me
     }
 
     /// 取一份缓存句柄的克隆传给新建的 `RemoteSource`。
@@ -132,13 +119,19 @@ impl RemoteCache {
         0
     }
 
-    /// 设置变更后重建：换根目录或调整上限。
+    /// 建立缓存，或在设置变更后重建：换根目录、调整上限。
     ///
     /// 换目录不搬运旧块——它们是密文，按新键也读不到，留着只会占空间，
     /// 但这里不主动删用户指定过的旧目录，交给「立即清理」处理。
     pub fn reload(&self, root: Option<PathBuf>, limit: u64) {
         if let Ok(mut g) = self.inner.lock() {
-            *g = root.and_then(|r| BlockCache::new(&r, limit).ok());
+            *g = root.and_then(|r| match BlockCache::new(&r, limit) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("[omy] 远程缓存目录 {r:?} 无法建立，本次不缓存: {e}");
+                    None
+                }
+            });
         }
     }
 
@@ -381,27 +374,35 @@ pub struct PlaceThumbs {
     /// 清晰缩略图（用户报的「重启全部重新加载」）。这里把清晰图落盘、按媒体 id
     /// 命名，重启后直接读盘出清晰图、不再从零重拉。`None` 表示拿不到缓存目录
     /// （降级为纯内存，不报错）。
-    disk: Option<PathBuf>,
+    disk: Mutex<Option<PathBuf>>,
 }
 
 impl PlaceThumbs {
     /// 带磁盘缩略图缓存目录的表（`None` = 纯内存，无磁盘持久）。
-    /// 目录不存在会尝试创建；创建失败则降级为纯内存。
-    #[must_use]
-    pub fn with_disk_dir(dir: Option<PathBuf>) -> Self {
+    #[cfg(test)]
+    fn with_disk_dir(dir: Option<PathBuf>) -> Self {
+        let me = Self::default();
+        me.set_disk_dir(dir);
+        me
+    }
+
+    /// 设置磁盘缓存目录。不存在会尝试创建，创建失败则写入时静默失败、
+    /// 等同于纯内存。
+    ///
+    /// 与构造分开：Android 要等应用私有目录就绪才知道它在哪。
+    pub fn set_disk_dir(&self, dir: Option<PathBuf>) {
         if let Some(d) = &dir {
             let _ = std::fs::create_dir_all(d);
         }
-        Self {
-            disk: dir,
-            ..Self::default()
+        if let Ok(mut g) = self.disk.lock() {
+            *g = dir;
         }
     }
 
     /// 把媒体 id 映射成磁盘文件名。id 形如 `tg:-100123:456`，含 `:` 等不能直接
     /// 当文件名的字符，用内容哈希命名，避免路径注入也避免超长。
     fn disk_path(&self, media_id: &str) -> Option<PathBuf> {
-        let dir = self.disk.as_ref()?;
+        let dir = self.disk.lock().ok()?.clone()?;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for b in media_id.as_bytes() {
             hash ^= u64::from(*b);
