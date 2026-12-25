@@ -419,7 +419,7 @@
 **播放与预览**
 
 - **HEIC 和 TIFF：** 打开是空白或裂图，没有提示。`fe/components/PreviewOverlay.vue:289`，小
-- **缩略图：** 竖拍照片是横的，透明图片丢失透明。`media/thumbnail.rs:136`，小
+- **缩略图：** 竖拍照片是横的，透明图片丢失透明。`media/thumbnail.rs:136`，小 **状态：** 已修复，按照片的方向信息转正，透明保留（没装 FFmpeg 时垫白底）。
 - **自选封面：** 超过 256 MiB 的视频会被换成第一帧。`media/prepare.rs:321`，小到中
 - **`.ts` 视频：** 被当成文本打开。`gui/mime.rs:65`，小
 - **中文老文本：** GBK 和 UTF-16 显示乱码。`fe/components/PreviewOverlay.vue:205`，小

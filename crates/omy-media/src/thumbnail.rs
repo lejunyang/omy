@@ -133,8 +133,7 @@ pub fn from_image_bytes_with_quality(
 ) -> Result<Thumbnail> {
     // 显式限定格式猜测：不依赖扩展名，只看实际内容。
     // 扩展名可以撒谎，而我们要把这些字节喂给解码器。
-    let img = image::load_from_memory(data)
-        .map_err(|e| MediaError::Image(format!("解码失败：{e}")))?;
+    let img = decode_upright(data).map_err(|e| MediaError::Image(format!("解码失败：{e}")))?;
 
     let (w, h) = (img.width(), img.height());
     let (tw, th) = fit_within(w, h, max_edge);
@@ -157,6 +156,23 @@ pub fn from_image_bytes_with_quality(
         height: th,
         format,
     })
+}
+
+/// 解码并按照片自带的方向信息转正。
+///
+/// 手机竖拍时存的是横的像素，另记一个「显示时转 90 度」。缩略图里没有地方放这个
+/// 标记，不在这里转正就永远是横的，而点开的大图是正的。
+fn decode_upright(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()?
+        .into_decoder()?;
+    // 读不出方向就当没有，图片本身还是好的
+    let orientation =
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// 编码并确保结果落在 [`SIZE_LIMIT`] 内，必要时逐步降质量重试。
@@ -227,7 +243,7 @@ fn encode(img: &image::DynamicImage, format: ThumbFormat, quality: u8) -> Result
 /// 用 `image` crate 编码 JPEG（纯 Rust，不需要外部工具）。
 fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
-    let rgb = img.to_rgb8();
+    let rgb = if img.color().has_alpha() { over_white(img) } else { img.to_rgb8() };
     // 用带质量参数的编码器，而不是 write_to：后者用固定的默认质量，
     // 无法配合 SIZE_LIMIT 做取舍
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -241,19 +257,39 @@ fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// JPEG 没有透明，把图叠在白底上。
+///
+/// 直接丢掉透明通道的话，透明处露出的是它底下没人在意的颜色，多半是黑的，
+/// 黑线条的图标就整个看不见了。
+fn over_white(img: &image::DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let image::Rgba([r, g, b, a]) = *rgba.get_pixel(x, y);
+        let blend = |c: u8| {
+            let (c, a) = (u32::from(c), u32::from(a));
+            u8::try_from((c * a + 255 * (255 - a)) / 255).unwrap_or(u8::MAX)
+        };
+        image::Rgb([blend(r), blend(g), blend(b)])
+    })
+}
+
 /// 用 FFmpeg 的 libwebp 编码有损 WebP。
 ///
-/// 走 rawvideo 管道输入：把 RGB 裸数据喂进去，避免先编成 PNG 再解一遍。
+/// 走 rawvideo 管道输入：把裸像素喂进去，避免先编成 PNG 再解一遍。
 fn encode_webp_lossy(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = img.to_rgb8();
-    let (w, h) = (rgb.width(), rgb.height());
+    let (w, h) = (img.width(), img.height());
+    let (pix_fmt, pixels) = if img.color().has_alpha() {
+        ("rgba", img.to_rgba8().into_raw())
+    } else {
+        ("rgb24", img.to_rgb8().into_raw())
+    };
     let size = format!("{w}x{h}");
     let q = format!("{quality}");
     let args = [
         "-v", "error",
-        // 输入是裸 RGB，必须显式告知尺寸与像素格式，FFmpeg 无从推断
+        // 输入是裸像素，必须显式告知尺寸与像素格式，FFmpeg 无从推断
         "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
+        "-pix_fmt", pix_fmt,
         "-s", size.as_str(),
         "-i", "-",
         "-frames:v", "1",
@@ -271,7 +307,7 @@ fn encode_webp_lossy(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> 
         "-",
     ];
 
-    let out = crate::ffprobe::run_piped(Tool::Ffmpeg, &args, rgb.into_raw())?;
+    let out = crate::ffprobe::run_piped(Tool::Ffmpeg, &args, pixels)?;
     if out.stdout.is_empty() {
         return Err(MediaError::ProbeFailed {
             code: out.code,
@@ -469,6 +505,55 @@ fn try_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 给 JPEG 插一段只含方向标记的 EXIF。
+    fn with_orientation(jpeg: &[u8], value: u8) -> Vec<u8> {
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+        exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0, 0, 0, 0, 0]);
+        let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        [&jpeg[..2], &[0xFF, 0xE1], &len, &exif, &jpeg[2..]].concat()
+    }
+
+    /// 竖拍的照片，缩略图也是竖的，内容跟着转。
+    ///
+    /// 不这样会怎样：相册里竖拍的照片全是横躺的，点开大图却是正的。
+    #[test]
+    fn portrait_photos_get_upright_thumbnails() {
+        // 左红右蓝的横图，标记为「顺时针转 90 度显示」→ 上红下蓝的竖图
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(80, 40, |x, _| {
+            image::Rgb(if x < 40 { [230, 20, 20] } else { [20, 20, 230] })
+        }));
+        let jpeg = with_orientation(&encode_jpeg(&img, 95).unwrap(), 6);
+        let t = from_image_bytes(&jpeg, 320, ThumbFormat::Jpeg).unwrap();
+        assert_eq!((t.width, t.height), (40, 80));
+        let back = image::load_from_memory(&t.bytes).unwrap().to_rgb8();
+        assert!(back.get_pixel(20, 10)[0] > 150, "上半应当是红的");
+        assert!(back.get_pixel(20, 70)[2] > 150, "下半应当是蓝的");
+    }
+
+    /// 透明的地方不能变黑：有 FFmpeg 时保留透明，没有时垫白底。
+    ///
+    /// 不这样会怎样：黑线条的透明图标，缩略图是一整块黑。
+    #[test]
+    fn transparent_images_do_not_turn_black() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 64, |x, _| {
+            image::Rgba([0, 0, 0, if x < 32 { 255 } else { 0 }])
+        }));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+
+        let jpeg = from_image_bytes(png.get_ref(), 320, ThumbFormat::Jpeg).unwrap();
+        let back = image::load_from_memory(&jpeg.bytes).unwrap().to_rgb8();
+        assert!(back.get_pixel(50, 32)[0] > 240, "透明处应当是白的");
+        assert!(back.get_pixel(10, 32)[0] < 20, "不透明处不受影响");
+
+        if ffprobe::has_ffmpeg() {
+            let webp = from_image_bytes(png.get_ref(), 320, ThumbFormat::WebP).unwrap();
+            let back = image::load_from_memory(&webp.bytes).unwrap().to_rgba8();
+            assert!(back.get_pixel(50, 32)[3] < 20, "透明要保留");
+            assert!(back.get_pixel(10, 32)[3] > 240);
+        }
+    }
 
     #[test]
     fn fit_preserves_aspect_ratio() {
