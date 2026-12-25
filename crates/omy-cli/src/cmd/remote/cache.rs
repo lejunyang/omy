@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use omy_remote::RemoteStore;
 use omy_remote::cache::BlockCache;
 use omy_remote::source::RemoteSource;
 use serde_json::json;
@@ -161,11 +160,9 @@ fn pin(ctx: &Ctx, a: &PinArgs, do_pin: bool) -> Result<()> {
         bail!("远程文件 {} 大小未知或为空，无法缓存", id);
     }
 
-    // 读足够多的头部判断是不是 omy 加密文件。peek_header 要看到完整头部
-    // （固定头 + TLV），只读 48 字节可能解析失败，多读一截是一次 Range 请求的事。
-    let head_len = total.min(8192) as usize;
+    // 必须是完整的头部：带缩略图时它有几十 KB，只读开头一段的话解析必定失败
     let head = rt
-        .block_on(store.read_range(&id, 0, head_len as u64))
+        .block_on(omy_remote::ops::fetch_header(store.as_ref(), &id, total, Some(&cache), &sp.id))
         .map_err(|e| anyhow!("读取文件头失败: {e}"))?;
 
     let source_ref = omy_remote::saved_source_ref(&sp)
