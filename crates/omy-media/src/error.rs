@@ -54,6 +54,11 @@ pub enum MediaError {
     /// 子进程 I/O 失败。
     Io(std::io::Error),
 
+    /// 调用方中途取消。
+    ///
+    /// 与失败分开：这是用户或锁定造成的，不该提示「转换失败」。
+    Cancelled,
+
     /// 图像处理失败（缩略图生成）。
     Image(String),
 
@@ -95,6 +100,7 @@ impl fmt::Display for MediaError {
                 write!(f, "ffprobe 输出不符合预期：{reason}")
             }
             Self::Io(e) => write!(f, "子进程 I/O 失败：{e}"),
+            Self::Cancelled => write!(f, "已取消"),
             Self::Image(m) => write!(f, "图像处理失败：{m}"),
             Self::InvalidInput { reason } => write!(f, "输入数据不合法：{reason}"),
         }
@@ -138,6 +144,7 @@ impl MediaError {
             Self::ProbeFailed { .. } => "PROBE_FAILED",
             Self::MalformedOutput { .. } => "MALFORMED_OUTPUT",
             Self::Io(_) => "IO_ERROR",
+            Self::Cancelled => "CANCELLED",
             Self::Image(_) => "IMAGE_ERROR",
             Self::InvalidInput { .. } => "INVALID_INPUT",
         }

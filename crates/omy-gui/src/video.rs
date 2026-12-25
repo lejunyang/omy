@@ -16,12 +16,15 @@
 //! 不放系统临时目录：那里可能在另一个磁盘上，几 GB 的视频跨盘写完再由
 //! 加密流程读一遍，白白多一次全量拷贝。放在源文件同目录则通常同盘。
 //!
-//! 产物是**中间文件**，加密完成后由调用方删除。命名带 `.omytmp-` 前缀
+//! 产物是**中间文件**，由 [`ConvertedFiles`] 记账并负责清理。命名带 `.omytmp-` 前缀
 //! 以便识别，万一进程崩溃留下残留，用户也能看出这是什么。
 
 use crate::commands::{CmdError, CmdResult, Shared};
 use omy_media::convert::{AudioPlan, Container, ConvertOptions, VideoEncode};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 返回给前端的能力集。
 ///
@@ -359,6 +362,8 @@ pub async fn convert_video(
         };
 
         let out = temp_output(&src, container.extension());
+        // 开工前就登记：转到一半锁定或退出时，半成品也是明文，要能找到它
+        let pending = handle.converted.begin(&out);
 
         let opts = ConvertOptions {
             container,
@@ -373,8 +378,15 @@ pub async fn convert_video(
             }),
         };
 
-        let r = omy_media::convert::convert(&src, &out, &opts)
-            .map_err(|_| CmdError::code("convert_failed"))?;
+        let r = omy_media::convert::convert_cancellable(&src, &out, &opts, Some(pending.flag()))
+            .map_err(|e| match e {
+                omy_media::MediaError::Cancelled => CmdError::code("convert_cancelled"),
+                _ => CmdError::code("convert_failed"),
+            })?;
+        // 取消可能正好落在转换结束的那一刻，此时产物完整但没人要了
+        if !pending.finish() {
+            return Err(CmdError::code("convert_cancelled"));
+        }
 
         // 产物要登记进 token 表，否则前端无法预览它，加密流程也拿不到。
         // 不登记的话这个文件对前端等于不存在
@@ -410,43 +422,215 @@ fn temp_output(src: &std::path::Path, ext: &str) -> PathBuf {
     dir.join(format!(".omytmp-{stem}-{ts}.{ext}"))
 }
 
-/// 删除转换产生的中间文件。
+/// 本次运行产生、还没清掉的转换中间文件。
 ///
-/// 加密完成或用户取消后调用。只接受 token，且只删我们自己生成的
-/// `.omytmp-` 文件——否则这就成了一个「删除任意文件」的接口。
+/// 这些是完整的明文视频，放在用户自己的目录里，而 macOS 与 Linux 默认不显示
+/// 点开头的文件——漏删一个，用户以为已经加密并删掉的片子就还在原处。
+/// 所以由后端记账，在加密成功、取消、锁定、退出四处清理，不指望前端每条
+/// 关闭路径都记得调用。
+///
+/// 删除只认这张表里的路径，不认文件名前缀：表里只可能有我们自己建的文件，
+/// 前端递什么过来都删不到别的东西。
+#[derive(Default)]
+pub struct ConvertedFiles {
+    /// 路径 → 正在转换时的取消标志；转完后为 `None`。
+    inner: Mutex<HashMap<PathBuf, Option<Arc<AtomicBool>>>>,
+}
+
+/// 一次正在进行的转换。没有调用 [`Pending::finish`] 就被丢弃时视为失败，
+/// 登记随之撤销（半成品由 omy-media 负责删）。
+pub struct Pending<'a> {
+    owner: &'a ConvertedFiles,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Pending<'_> {
+    fn flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
+    /// 转换成功结束。返回假表示期间已被取消，产物已删。
+    fn finish(self) -> bool {
+        // 先改登记再看标志：反过来的话，取消落在两步之间就两头都不删
+        self.owner.with(|m| m.insert(self.path.clone(), None));
+        if self.cancel.load(Ordering::SeqCst) {
+            self.owner.discard(&self.path);
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.owner.with(|m| {
+            if m.get(&self.path).is_some_and(Option::is_some) {
+                m.remove(&self.path);
+            }
+        });
+    }
+}
+
+impl ConvertedFiles {
+    fn with<T>(&self, f: impl FnOnce(&mut HashMap<PathBuf, Option<Arc<AtomicBool>>>) -> T) -> T {
+        // 锁中毒也照样清理：表里只有路径，不存在「状态不一致」，不清才危险
+        f(&mut self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn begin(&self, path: &Path) -> Pending<'_> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.with(|m| m.insert(path.to_path_buf(), Some(Arc::clone(&cancel))));
+        Pending { owner: self, path: path.to_path_buf(), cancel }
+    }
+
+    /// 删掉一个已转完的中间文件。返回它是否已经不在盘上。
+    ///
+    /// 不在表里的路径一律不碰，返回假。删不掉时留在表里，锁定或退出时再试。
+    pub fn discard(&self, path: &Path) -> bool {
+        if !self.with(|m| m.get(path).is_some_and(Option::is_none)) {
+            return false;
+        }
+        let gone = match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone {
+            self.with(|m| m.remove(path));
+        }
+        gone
+    }
+
+    /// 中止正在进行的转换。半成品由转换线程删，这里不等它。
+    pub fn cancel_running(&self) {
+        self.with(|m| {
+            for flag in m.values().flatten() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// 全部清理：中止正在进行的，删掉已转完的。
+    pub fn discard_all(&self) {
+        self.cancel_running();
+        let ready: Vec<PathBuf> =
+            self.with(|m| m.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect());
+        for p in ready {
+            self.discard(&p);
+        }
+    }
+
+    /// 退出前调用：清理，并等正在进行的转换真正停下。
+    ///
+    /// 不等的话进程先没了，FFmpeg 作为子进程继续把明文写完，也没人删。
+    /// 转换线程每 20 毫秒看一次标志，两秒足够；超时也照常退出。
+    pub fn discard_all_and_wait(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            self.discard_all();
+            if self.with(|m| m.values().all(Option::is_none)) || std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// 丢弃转换产物；不给 token 则中止正在进行的转换。
+///
+/// 中途取消时前端手里还没有产物的 token，只能用后一种。
 ///
 /// # Errors
 ///
 /// - `unknown_file`：token 未登记
-/// - `not_temp_file`：不是我们生成的中间文件
+/// - `converted_not_removed`：不是我们生成的中间文件，或删不掉
 #[tauri::command]
 pub async fn discard_converted(
     state: tauri::State<'_, Shared>,
-    token: String,
+    token: Option<String>,
 ) -> CmdResult<()> {
+    let Some(token) = token else {
+        state.converted.cancel_running();
+        return Ok(());
+    };
     let Some(path) = state.plain.resolve(&token) else {
         return Err(CmdError::code("unknown_file"));
     };
-    // 前缀校验是这个命令的全部安全性所在。
-    //
-    // 没有它，任何拿得到 token 的脚本都能删掉用户浏览过的任意文件——
-    // 而 token 在浏览目录时就已经发给前端了
-    let is_temp = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(".omytmp-"));
-    if !is_temp {
-        return Err(CmdError::code("not_temp_file"));
+    if state.converted.discard(&path) {
+        Ok(())
+    } else {
+        Err(CmdError::code("converted_not_removed"))
     }
-    let _ = std::fs::remove_file(&path);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 临时文件名必须带 `.omytmp-` 前缀，否则 `discard_converted` 拒绝删它。
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("omy-conv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 转完的产物在清理时要被删掉。
+    ///
+    /// 不这样会怎样：用户目录里留下一份完整的明文视频，而且默认看不见。
+    #[test]
+    fn finished_conversions_are_removed_on_cleanup() {
+        let d = scratch("ready");
+        let out = d.join(".omytmp-a-1.mp4");
+        let reg = ConvertedFiles::default();
+        let p = reg.begin(&out);
+        std::fs::write(&out, b"plain").unwrap();
+        assert!(p.finish());
+        assert!(out.exists(), "转完还没加密，这时不能删");
+        reg.discard_all();
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 只删登记过的路径，名字像中间文件也不行。
+    ///
+    /// 不这样会怎样：路径来自前端，一段注入的脚本就能拿它删用户的文件。
+    #[test]
+    fn unregistered_paths_are_never_deleted() {
+        let d = scratch("foreign");
+        let f = d.join(".omytmp-lookalike.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(!ConvertedFiles::default().discard(&f));
+        assert!(f.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 转换期间锁定或关闭对话框：标志要立起来，产物不能算数。
+    ///
+    /// 不这样会怎样：清理发生时产物还没登记完，转换线程随后把它交给一个
+    /// 已经关掉的对话框，从此没人删。
+    #[test]
+    fn cancelling_a_running_conversion_discards_its_output() {
+        let d = scratch("running");
+        let out = d.join(".omytmp-a-1.mp4");
+        let reg = ConvertedFiles::default();
+        let p = reg.begin(&out);
+        std::fs::write(&out, b"plain").unwrap();
+        reg.discard_all();
+        assert!(p.flag().load(Ordering::SeqCst), "FFmpeg 靠这个标志停下");
+        assert!(!p.finish(), "取消后不能再把产物交给前端");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 转换失败后登记要撤销，否则退出时会白等两秒。
+    #[test]
+    fn failed_conversion_leaves_no_record() {
+        let reg = ConvertedFiles::default();
+        drop(reg.begin(Path::new("/nonexistent/.omytmp-a-1.mp4")));
+        assert!(reg.with(|m| m.is_empty()));
+    }
+
+    /// 临时文件名必须带 `.omytmp-` 前缀，残留时用户才认得出这是什么。
     ///
     /// 不这样断言会怎样：两处对「什么是中间文件」的定义会悄悄分叉，
     /// 结果是转换产物删不掉，在用户的视频目录里越积越多。

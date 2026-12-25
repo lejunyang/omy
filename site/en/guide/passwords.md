@@ -115,8 +115,15 @@ omy key list <encrypted folder> --password-env PW
 ```
 
 The whole tree shares one slot table, and every encrypted subdirectory keeps a copy of
-it (inside `.omy-keys`). Removing a key updates every copy — miss one and that
-subdirectory, if copied out on its own, would still open with the key you removed.
+it (inside `.omy-keys`). Removing a key updates every copy of the table and every file, so
+its holder can neither read the folder names nor open the files inside. Copies or backups
+made earlier are not affected; they are separate ciphertext.
+
+::: warning Folders where a password was removed with an older version
+Older versions only changed `.omy-keys`, so the removed password still opens the files. If you
+removed one before, re-encrypt the folder once, or use "keep only the current password" and
+then add back the ones you need.
+:::
 
 ## Changing passwords
 
@@ -125,7 +132,7 @@ omy key change file.omy      # invalidate the old password, set a new one
 omy key remove file.omy      # keep only the current password, void all others
 ```
 
-`change` only re-wraps the FEK and **does not re-encrypt the payload**, so it completes instantly regardless of file size.
+`change` replaces the old password you typed and leaves the file's other passwords and recovery code alone. It only re-wraps the FEK and **does not re-encrypt the payload**, so it completes instantly regardless of file size.
 
 That also means **the file key has not changed**. If you fear an old password already leaked and the holder may have extracted the FEK, changing the password is not enough — replace the FEK:
 
@@ -212,6 +219,17 @@ copied out on its own still opens.
 
 It is a fixed 408 bytes regardless of how many passwords you have, so it
 does not reveal that count to anyone.
+
+### Changing the password leaves the recovery code alone
+
+When you change the password, every file and every `.omy-keys` in the folder drops only the
+old password you typed. The recovery code, device keys and other people's passwords keep working.
+
+::: warning "Manageable" folders whose password was changed with an older version
+Older versions lost the recovery code when changing the password of such a folder: it no
+longer opens the folder names and is reported as wrong. If you have changed the password
+before, generate a new recovery code.
+:::
 
 ### Changing the password does not rename the folder
 

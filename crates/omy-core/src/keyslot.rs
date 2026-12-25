@@ -63,12 +63,13 @@
 //! 重新加密载荷，属于另一个操作。这一点必须对用户讲清楚，否则会给人错误的
 //! 安全感。
 
-use crate::crypto::{CipherId, Fek, Kek, ZERO_NONCE, header_mac};
+use crate::crypto::{Kek, ZERO_NONCE, header_mac};
 use crate::error::{Error, Result};
 use crate::header::{
     FIXED_HEADER_LEN, FixedHeader, HEADER_MAC_LEN, SLOT_AREA_LEN, SLOT_AREA_OFFSET, SLOT_COUNT,
     SLOT_LEN, TLV_AREA_OFFSET,
 };
+use crate::slotdir::{SlotDirectory, SlotEntry, SlotKind};
 use crate::util::Writer;
 
 /// slot 区改写的结果。
@@ -91,16 +92,15 @@ pub struct RewriteOutcome {
     pub carried_opaque: usize,
     /// 本次操作是否可能顶掉了原先占着这些下标的槽。
     ///
-    /// `keep` 里的 KEK 占据 slot 0..n，搬运只能从 n 开始。所以当 `keep`
-    /// 比文件原有的密码数更多时（典型是 `add`），原本在 slot n 上的槽会被
-    /// 新密码盖掉——**而我们无法知道那里原来是真密码还是随机填充**。
+    /// 新钥匙没有腾出来的槽可用时（典型是 `add`），只能写进一个来历不明的
+    /// 槽——**而我们无法知道那里原来是真密码还是随机填充**。
     ///
     /// 为 true 时调用方应提醒用户：这次新增可能作废了此文件上的某个
     /// 其它密码（如恢复码）。不能断言「一定作废了」，那同样是我们不知道
     /// 的事；只能如实说「可能」。
     ///
-    /// 判据是 `keep.len() > 1`：只保留一个密码时（`change` / `remove`）
-    /// 不存在增长，slot 0 本来就会被重写。
+    /// `change` 不会：新密码就写在旧密码腾出来的槽上。可管理模式也不会：
+    /// 槽位目录说得清哪个是空的。
     pub may_have_evicted: bool,
 }
 
@@ -130,17 +130,24 @@ pub enum OtherSlots {
     /// 想清掉特定密码，本模式做不到（格式上分不清谁是谁），只能整体
     /// [`OtherSlots::Discard`] 或换 FEK 重新加密。
     ///
-    /// # 边界：`keep` 增长时仍会顶掉靠前的槽
+    /// # 边界：钥匙变多时仍可能顶掉一个槽
     ///
-    /// `keep` 占据 slot 0..n，搬运只能从 n 开始。所以 `add` 一个新密码时，
-    /// 原本在 slot n 上的槽会被新密码盖掉。实测：slot0=主密码、
+    /// `add` 的新密码写在当前密码的下一个槽。实测：slot0=主密码、
     /// slot1=恢复码的文件，`add` 一个新密码后恢复码没了。
     ///
-    /// 这个边界**绕不开**：包裹密钥绑定 `slot_index`，新密码必须写在它
-    /// 自己的下标上；而我们又分不清哪个下标是空的，没有「找个真空位」
-    /// 这种操作可用。调用方应根据 [`RewriteOutcome::may_have_evicted`]
-    /// 提醒用户。
+    /// 这个边界在可否认模式下**绕不开**：我们分不清哪个下标是空的，没有
+    /// 「找个真空位」这种操作可用。调用方应根据
+    /// [`RewriteOutcome::may_have_evicted`] 提醒用户。
     Carry,
+    /// 用恢复码重设密码：新密码顶替日常密码，恢复码留下。
+    ///
+    /// 可管理模式按槽位目录清掉恢复码以外的全部；可否认模式分不清谁是谁，
+    /// 只能写在 slot 0（加密时第一个密码的位置），其余照 [`OtherSlots::Carry`]
+    /// 搬运。
+    ///
+    /// 不能用 `Carry` 代替：那样新密码会写进一个新的槽，忘掉的（或泄露的）
+    /// 旧密码原封不动还能用。
+    KeepRecovery,
     /// 全部丢弃，填随机字节——即「只留下 `keep` 里这些」。
     ///
     /// 用于 `remove`。UI 文案必须点明这会作废**包括恢复码在内**的其它
@@ -148,28 +155,77 @@ pub enum OtherSlots {
     Discard,
 }
 
-/// 用一组新的 KEK 重建 slot 区，保留原 FEK 与全部载荷。
+/// 新加进来的钥匙怎么记、写在哪。
+#[derive(Debug, Clone, Copy)]
+pub struct Newcomer {
+    /// 记进槽位目录的类型。可否认模式没有目录，用不上它。
+    pub kind: SlotKind,
+    /// 可管理模式下指定写到哪个槽。整棵树的文件与边车必须写在同一个下标上，
+    /// 否则之后按下标删除时会删到别的钥匙。`None` 表示自己找空槽。
+    pub slot: Option<usize>,
+}
+
+impl Newcomer {
+    /// 一个日常密码，位置自选。
+    pub const PASSWORD: Self = Self { kind: SlotKind::Vault, slot: None };
+}
+
+/// 一个槽位要怎么处理。
 ///
-/// `unlock` 用于解开现有文件（只需其中一个能命中）；`keep` 是改写后应当能打开
-/// 该文件的 KEK，按顺序占用 slot 0..n。其余槽按 `others` 处理。
+/// 不 derive Clone：`Kek` 刻意没有 Clone（密钥不该被随手复制），调用方
+/// 按引用传这个切片即可。
+#[derive(Debug)]
+pub enum SlotPlan {
+    /// 保留这个槽位的原有字节。
+    ///
+    /// 原样搬运，不需要知道它属于谁——「保住某个槽」与「知道某个槽是
+    /// 什么」是两件事，前者不需要后者。
+    Keep,
+    /// 把这个槽位换成给定的 KEK。
+    Write(Kek),
+    /// 清空这个槽位（填随机，目录里应相应记成 Empty）。
+    Clear,
+}
+
+/// 每个下标的处置方案。文件的 slot 区与树形模式的边车共用同一套判断——
+/// 两处各写一份的话，迟早出现「恢复码开得了文件、开不了目录名」。
+#[derive(Debug)]
+pub(crate) struct Layout {
+    pub plans: Vec<SlotPlan>,
+    /// 改写后的槽位目录。可否认模式为 `None`。
+    pub directory: Option<SlotDirectory>,
+    /// 见 [`RewriteOutcome::may_have_evicted`]。
+    pub may_have_evicted: bool,
+    /// `keep` 里有几把钥匙留在了原来的槽上。
+    pub seated: usize,
+}
+
+/// 把「改写后哪些钥匙能打开」落实成每个下标怎么处理。
 ///
-/// # 为什么 `keep` 为空要报错而不是「清空所有密码」
+/// 三条规则，缺一条就是一个实际发生过的缺陷：
 ///
-/// 没有任何 slot 的文件永远无法再打开，等同于销毁数据。这种操作如果真的需要，
-/// 应该由调用方明确地删除文件，而不是通过一次「移除密码」意外达成。
+/// 1. `keep` 里已经在用的钥匙**留在原来的槽**。原来的实现总把 `keep` 写到
+///    slot 0..n：同事用 slot 1 的密码 B 去 `add`，会把 slot 0 上主人的密码盖掉。
+/// 2. 解锁用的钥匙不在 `keep` 里，说明它要作废：它占的**每一个**槽都清掉，
+///    新钥匙写进腾出来的位置。原来的实现写 slot 0，于是用 B 改密码毁掉的是
+///    A，而 B 还能用。
+/// 3. 没有腾出来的槽时，可管理模式按目录找空槽；可否认模式从当前钥匙往后
+///    找，最后才轮到前面——slot 0 几乎总是主密码。
+///
+/// `unlocked` 是解锁命中的那把，`holds(k, i)` 回答「k 能不能解开现有的 slot i」。
 ///
 /// # Errors
 ///
-/// - [`Error::TooManySlots`]：`keep` 超过 8 个
-/// - [`Error::NoMatchingSlot`]：`unlock` 里没有能解开该文件的 KEK
-/// - [`Error::HeaderMacMismatch`]：原文件头部已被篡改
-/// - [`Error::MalformedHeader`]：`keep` 为空，或文件头部字段非法
-pub fn rewrite_slots(
-    data: &[u8],
-    unlock: &[Kek],
+/// - `keep` 为空或超过 8 个
+/// - 可管理模式下没有空槽了
+pub(crate) fn plan_slots(
     keep: &[Kek],
+    unlocked: Option<&Kek>,
+    holds: &dyn Fn(&Kek, usize) -> bool,
+    directory: Option<&SlotDirectory>,
     others: OtherSlots,
-) -> Result<RewriteOutcome> {
+    newcomer: Newcomer,
+) -> Result<Layout> {
     if keep.is_empty() {
         return Err(Error::MalformedHeader {
             reason: "refusing to leave a file with zero key slots; it could never be opened again",
@@ -179,30 +235,264 @@ pub fn rewrite_slots(
         return Err(Error::TooManySlots { got: keep.len(), max: SLOT_COUNT });
     }
 
+    let mut dir = directory.cloned();
+    let kind_at = |d: &Option<SlotDirectory>, i: usize| {
+        d.as_ref().and_then(|d| d.get(i)).map_or(SlotKind::Empty, |e| e.kind)
+    };
+    let mut plans: Vec<SlotPlan> = (0..SLOT_COUNT)
+        .map(|i| match others {
+            OtherSlots::Carry => SlotPlan::Keep,
+            OtherSlots::Discard => SlotPlan::Clear,
+            OtherSlots::KeepRecovery => {
+                if dir.is_none() || kind_at(&dir, i) == SlotKind::Recovery {
+                    SlotPlan::Keep
+                } else {
+                    SlotPlan::Clear
+                }
+            }
+        })
+        .collect();
+    let slots_of = |k: &Kek| (0..SLOT_COUNT).filter(|i| holds(k, *i)).collect::<Vec<_>>();
+    let put = |plans: &mut Vec<SlotPlan>, i: usize, p: SlotPlan| {
+        if let Some(slot) = plans.get_mut(i) {
+            *slot = p;
+        }
+    };
+
+    let current = unlocked.map(slots_of).unwrap_or_default();
+    // 规则 1：已经在用的留在原位
+    let mut taken = [false; SLOT_COUNT];
+    let mut fresh: Vec<&Kek> = Vec::new();
+    for k in keep {
+        let Some(i) = slots_of(k).into_iter().next() else {
+            fresh.push(k);
+            continue;
+        };
+        put(&mut plans, i, SlotPlan::Keep);
+        if let Some(t) = taken.get_mut(i) {
+            *t = true;
+        }
+        if let Some(d) = dir.as_mut() {
+            // 旧版本改写树里的文件时没有同步目录，这里顺手纠正：手上这把
+            // 钥匙确实占着这个槽，目录不能说它是空的
+            if others == OtherSlots::KeepRecovery && current.contains(&i) {
+                d.set(i, SlotEntry::of(SlotKind::Recovery))?;
+            } else if !d.get(i).is_some_and(|e| e.kind.is_occupied()) {
+                d.set(i, SlotEntry::of(SlotKind::Vault))?;
+            }
+        }
+    }
+
+    let seated = taken.iter().filter(|t| **t).count();
+
+    // 规则 2：要作废的钥匙，占的每个槽都清掉
+    let is_taken = |taken: &[bool; SLOT_COUNT], i: usize| taken.get(i).copied().unwrap_or(true);
+    let mut freed: Vec<usize> = Vec::new();
+    if !current.iter().any(|i| is_taken(&taken, *i)) {
+        for i in &current {
+            put(&mut plans, *i, SlotPlan::Clear);
+            freed.push(*i);
+        }
+    }
+
+    // 目录跟着清场走，这样下面「目录说是空的」就等于「真的可以写」
+    if let Some(d) = dir.as_mut() {
+        for (i, p) in plans.iter().enumerate() {
+            if matches!(p, SlotPlan::Clear) {
+                d.set(i, SlotEntry::empty())?;
+            }
+        }
+    }
+
+    // 规则 3：新来的钥匙写在哪
+    let from = current.first().copied().unwrap_or(0);
+    let mut may_have_evicted = false;
+    let mut freed = freed.into_iter();
+    for k in fresh {
+        let vacant = |taken: &[bool; SLOT_COUNT], i: usize| {
+            !is_taken(taken, i) && !kind_at(&dir, i).is_occupied()
+        };
+        let at = if let Some(i) = freed.next() {
+            i
+        } else if dir.is_some() {
+            newcomer
+                .slot
+                .filter(|i| vacant(&taken, *i))
+                .or_else(|| (0..SLOT_COUNT).find(|i| vacant(&taken, *i)))
+                .ok_or(Error::TooManySlots { got: SLOT_COUNT.saturating_add(1), max: SLOT_COUNT })?
+        } else {
+            let first = (others == OtherSlots::KeepRecovery).then_some(0);
+            let i = first
+                .into_iter()
+                .chain(from.saturating_add(1)..SLOT_COUNT)
+                .chain((0..from).rev())
+                .find(|i| !is_taken(&taken, *i))
+                .ok_or(Error::TooManySlots { got: SLOT_COUNT.saturating_add(1), max: SLOT_COUNT })?;
+            // 清场本来就要作废其它全部，谈不上「意外顶掉」
+            may_have_evicted |= others != OtherSlots::Discard;
+            i
+        };
+        put(&mut plans, at, SlotPlan::Write(k.duplicate()));
+        if let Some(t) = taken.get_mut(at) {
+            *t = true;
+        }
+        if let Some(d) = dir.as_mut() {
+            d.set(at, SlotEntry::of(newcomer.kind))?;
+        }
+    }
+
+    Ok(Layout { plans, directory: dir, may_have_evicted, seated })
+}
+
+/// 改写「谁能打开这个文件」，保留原 FEK 与全部载荷。
+///
+/// `unlock` 用于解开现有文件（只需其中一个能命中）；`keep` 是改写后应当能打开
+/// 该文件的 KEK。解锁命中的那把若不在 `keep` 里就会作废。其余槽按 `others`
+/// 处理，每把钥匙落在哪个槽见 [`plan_slots`]。
+///
+/// 可管理模式的文件会同步更新槽位目录，新加的钥匙记成日常密码；要记成别的
+/// 类型用 [`rewrite_slots_as`]。
+///
+/// # 为什么 `keep` 为空要报错而不是「清空所有密码」
+///
+/// 没有任何 slot 的文件永远无法再打开，等同于销毁数据。这种操作如果真的需要，
+/// 应该由调用方明确地删除文件，而不是通过一次「移除密码」意外达成。
+///
+/// # Errors
+///
+/// - [`Error::TooManySlots`]：`keep` 超过 8 个，或可管理模式下没有空槽
+/// - [`Error::NoMatchingSlot`]：`unlock` 里没有能解开该文件的 KEK
+/// - [`Error::HeaderMacMismatch`]：原文件头部已被篡改
+/// - [`Error::MalformedHeader`]：`keep` 为空，或文件头部字段非法
+pub fn rewrite_slots(
+    data: &[u8],
+    unlock: &[Kek],
+    keep: &[Kek],
+    others: OtherSlots,
+) -> Result<RewriteOutcome> {
+    rewrite_slots_as(data, unlock, keep, others, Newcomer::PASSWORD)
+}
+
+/// 同 [`rewrite_slots`]，另外指定新钥匙的类型与位置。
+///
+/// # Errors
+///
+/// 同 [`rewrite_slots`]。
+pub fn rewrite_slots_as(
+    data: &[u8],
+    unlock: &[Kek],
+    keep: &[Kek],
+    others: OtherSlots,
+    newcomer: Newcomer,
+) -> Result<RewriteOutcome> {
     // 完整走一遍 open：它会验证头部 MAC。绝不能跳过——若头部已被篡改，
     // 我们会把篡改后的字段连同新 MAC 一起签进去，等于替攻击者背书。
     let opened = crate::file::open(data, unlock)?;
     let header = FixedHeader::parse(data)?;
+    let old_area = slot_area_of(data)?;
 
-    let old_area = data.get(SLOT_AREA_OFFSET..SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN))
-        .ok_or(Error::Truncated {
-            context: "key slot area",
-            need: SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN),
-            got: data.len(),
-        })?;
-    let (slot_area, carried_opaque) = build_area(
-        keep,
-        opened.fek(),
-        &header.file_uuid,
-        header.cipher_id,
-        old_area,
-        others,
-    )?;
+    let holds = |k: &Kek, i: usize| {
+        let start = i.saturating_mul(SLOT_LEN);
+        let Some(slot) = old_area.get(start..start.saturating_add(SLOT_LEN)) else { return false };
+        let Ok(idx) = u16::try_from(i) else { return false };
+        let key = k.derive_slot_key(&header.file_uuid, idx);
+        matches!(header.cipher_id.decrypt(&key, &ZERO_NONCE, slot, &[]), Ok(Some(_)))
+    };
+    let unlocked = unlock.get(opened.kek_index);
+    let directory =
+        if opened.is_slot_managed() { Some(opened.slot_directory()?) } else { None };
+    let layout = plan_slots(keep, unlocked, &holds, directory.as_ref(), others, newcomer)?;
 
-    // TLV 区与载荷原样搬运。这里刻意不做任何「顺手整理」：
-    // 本操作的可验证性质就是「除 slot 区和 MAC 外一字节不变」
+    let mut out = match &layout.directory {
+        Some(dir) => rewrite_slots_managed(data, unlock, &layout.plans, dir)?,
+        None => write_plans(data, &opened, &header, &layout.plans, None)?,
+    };
+    out.slot_used = keep.len();
+    out.may_have_evicted = layout.may_have_evicted;
+    // 留在原位的保留钥匙不算「来历不明」
+    out.carried_opaque = out.carried_opaque.saturating_sub(layout.seated);
+
+    // 解锁用的钥匙要作废时，写盘之前确认它真的打不开了。界面接下来会告诉用户
+    // 「原密码已失效」，这句话必须是查过的
+    if let Some(k) = unlocked
+        && !keep.iter().any(|x| holds(x, usize::from(opened.slot_index)))
+        && crate::file::open(&out.bytes, &[k.duplicate()]).is_ok()
+    {
+        return Err(Error::MalformedHeader {
+            reason: "the replaced key still opens the rewritten file",
+        });
+    }
+    Ok(out)
+}
+
+fn slot_area_of(data: &[u8]) -> Result<&[u8]> {
+    let end = SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN);
+    data.get(SLOT_AREA_OFFSET..end).ok_or(Error::Truncated {
+        context: "key slot area",
+        need: end,
+        got: data.len(),
+    })
+}
+
+/// 按方案写出新文件：重建 slot 区、可选地换掉 TLV 区、重算头部 MAC。
+///
+/// 载荷原样搬运，不做任何「顺手整理」：本操作的可验证性质就是「除 slot 区、
+/// 槽位目录和 MAC 外一字节不变」。
+fn write_plans(
+    data: &[u8],
+    opened: &crate::file::OpenedFile,
+    header: &FixedHeader,
+    plans: &[SlotPlan],
+    new_tlv: Option<Vec<u8>>,
+) -> Result<RewriteOutcome> {
+    let old_area = slot_area_of(data)?;
+    let mut w = Writer::with_capacity(SLOT_AREA_LEN);
+    let mut carried = 0usize;
+    let mut used = 0usize;
+    for (i, plan) in plans.iter().enumerate() {
+        match plan {
+            // **下标必须对齐**：slot 的包裹密钥含 slot_index，搬到别的下标上
+            // 就再也解不开了。所以按 i 对 i 复制，绝不能「压缩到前面」
+            SlotPlan::Keep => {
+                let start = i.saturating_mul(SLOT_LEN);
+                match old_area.get(start..start.saturating_add(SLOT_LEN)) {
+                    Some(slot) => {
+                        w.bytes(slot);
+                        carried = carried.saturating_add(1);
+                        used = used.saturating_add(1);
+                    }
+                    // 旧区短于预期（理论上不可能）。退回随机而不是报错：
+                    // 宁可多丢一个来历不明的槽也不要整个操作失败
+                    None => {
+                        w.random(SLOT_LEN);
+                    }
+                }
+            }
+            SlotPlan::Write(kek) => {
+                let idx = u16::try_from(i)
+                    .map_err(|_| Error::TooManySlots { got: i, max: SLOT_COUNT })?;
+                let wrap_key = kek.derive_slot_key(&header.file_uuid, idx);
+                let wrapped = header.cipher_id.encrypt(
+                    &wrap_key,
+                    &ZERO_NONCE,
+                    opened.fek().as_key().as_bytes(),
+                    &[],
+                )?;
+                w.bytes(&wrapped);
+                used = used.saturating_add(1);
+            }
+            // 空槽必须是随机而非零。可管理模式下同样成立：目录是加密的，
+            // 但 slot 区不是——填零照样能被数出用了几个槽
+            SlotPlan::Clear => {
+                w.random(SLOT_LEN);
+            }
+        }
+    }
+    let slot_area = w.into_vec();
+    debug_assert_eq!(slot_area.len(), SLOT_AREA_LEN, "slot 区必须恰好 384 字节");
+
     let tlv_end = TLV_AREA_OFFSET.saturating_add(header.tlv_len as usize);
-    let tlv_blob = data.get(TLV_AREA_OFFSET..tlv_end).ok_or(Error::Truncated {
+    let old_tlv = data.get(TLV_AREA_OFFSET..tlv_end).ok_or(Error::Truncated {
         context: "tlv area",
         need: tlv_end,
         got: data.len(),
@@ -220,7 +510,7 @@ pub fn rewrite_slots(
     })?;
 
     let mut covered = Writer::with_capacity(header.header_len as usize);
-    covered.bytes(fixed).bytes(&slot_area).bytes(tlv_blob);
+    covered.bytes(fixed).bytes(&slot_area).bytes(new_tlv.as_deref().unwrap_or(old_tlv));
     let mac_key = opened.fek().derive_header_mac_key(&header.file_uuid);
     let mac = header_mac(&mac_key, covered.as_slice());
 
@@ -233,114 +523,18 @@ pub fn rewrite_slots(
     Ok(RewriteOutcome {
         bytes,
         opened_slot: opened.slot_index,
-        slot_used: keep.len(),
-        carried_opaque,
-        // keep 占 slot 0..n，搬运从 n 起。n > 1 就意味着 slot 1..n 这几个
-        // 下标被新写入覆盖了，而那里原来是什么我们不知道
-        may_have_evicted: others == OtherSlots::Carry && keep.len() > 1,
+        slot_used: used,
+        carried_opaque: carried,
+        may_have_evicted: false,
     })
-}
-
-/// 构建 slot 区：前 n 个槽包裹同一个 FEK，其余按 `others` 处理。
-///
-/// 返回 `(slot 区字节, 原样搬运的槽数)`。
-///
-/// 与 [`crate::slot::build_slot_area`] 的区别：那个用于**新建**文件，没有
-/// 「旧槽」可搬，所以只有填随机一种行为。逻辑重叠的部分（前 n 槽的包裹方式、
-/// 空槽必须随机）两处都要改。
-fn build_area(
-    keks: &[Kek],
-    fek: &Fek,
-    file_uuid: &[u8; 16],
-    cipher: CipherId,
-    old_area: &[u8],
-    others: OtherSlots,
-) -> Result<(Vec<u8>, usize)> {
-    let mut w = Writer::with_capacity(SLOT_AREA_LEN);
-    for (i, kek) in keks.iter().enumerate() {
-        let idx = u16::try_from(i)
-            .map_err(|_| Error::TooManySlots { got: keks.len(), max: SLOT_COUNT })?;
-        let wrap_key = kek.derive_slot_key(file_uuid, idx);
-        let wrapped = cipher.encrypt(&wrap_key, &ZERO_NONCE, fek.as_key().as_bytes(), &[])?;
-        w.bytes(&wrapped);
-    }
-
-    let mut carried = 0usize;
-    match others {
-        // 原样搬运：逐槽从旧区复制。
-        //
-        // **下标必须对齐**：slot 的包裹密钥含 slot_index，搬到别的下标上
-        // 就再也解不开了。所以这里按 i 对 i 复制，绝不能「压缩到前面」——
-        // 那会让被搬运的密码静默失效，而文件看起来完全正常。
-        //
-        // # 一个实测暴露的边界：keep 增长时会踩掉靠前的旧槽
-        //
-        // keep 里的 KEK 占据 slot 0..n，搬运只能从 n 开始。所以当 keep 比
-        // 上次多一个时，原本在 slot n 上的那个「不认识的槽」会被新密码盖掉。
-        //
-        // 实测：文件是 slot0=主密码、slot1=恢复码，再 add 一个新密码
-        // （keep=[主, 新]）→ 新密码写进 slot1，恢复码没了。
-        //
-        // 这不是可以靠「换个下标写」绕开的：包裹密钥绑定 slot_index，
-        // 新密码必须写在它自己那个下标上；而我们又分不清 slot1 上原来是
-        // 真密码还是随机填充（可否认性），没有「找个真空位」这种操作。
-        //
-        // 所以这里如实统计**实际保住了几个**，由调用方决定要不要提醒用户。
-        // 掩盖它才是错的：用户以为 add 是纯增量，而它可能悄悄顶掉一个槽。
-        OtherSlots::Carry => {
-            for i in keks.len()..SLOT_COUNT {
-                let start = i.saturating_mul(SLOT_LEN);
-                let end = start.saturating_add(SLOT_LEN);
-                match old_area.get(start..end) {
-                    Some(slot) => {
-                        w.bytes(slot);
-                        carried = carried.saturating_add(1);
-                    }
-                    // 旧区短于预期（理论上不可能，调用方已按 SLOT_AREA_LEN
-                    // 取过切片）。退回随机而不是报错：宁可多丢一个来历不明
-                    // 的槽，也不要让整个改密码操作失败
-                    None => {
-                        w.random(SLOT_LEN);
-                    }
-                }
-            }
-        }
-        // 空槽必须是随机而非零：填零会让「用了几个密码」直接可见
-        OtherSlots::Discard => {
-            let used = keks.len().saturating_mul(SLOT_LEN);
-            w.random(SLOT_AREA_LEN.saturating_sub(used));
-        }
-    }
-
-    let out = w.into_vec();
-    debug_assert_eq!(out.len(), SLOT_AREA_LEN, "slot 区必须恰好 384 字节");
-    Ok((out, carried))
-}
-
-/// 可管理模式下，一个槽位要怎么处理。
-///
-/// 不 derive Clone：`Kek` 刻意没有 Clone（密钥不该被随手复制），调用方
-/// 按引用传这个切片即可。
-#[derive(Debug)]
-pub enum SlotPlan {
-    /// 保留这个槽位的原有字节。
-    ///
-    /// 原样搬运，不需要知道它属于谁——「保住某个槽」与「知道某个槽是
-    /// 什么」是两件事，前者不需要后者。
-    Keep,
-    /// 把这个槽位换成给定的 KEK。
-    Write(Kek),
-    /// 清空这个槽位（填随机，目录里应相应记成 Empty）。
-    Clear,
 }
 
 /// 按槽位目录精确改写 slot 区（可管理模式，规范 §3.5）。
 ///
 /// # 与 [`rewrite_slots`] 的区别
 ///
-/// 那个是可否认模式的路径：`keep` 里的钥匙依次占 slot 0..n，其余槽位
-/// 只能**无差别**地整体搬运或整体丢弃。它做不到「删掉协作者 B 而保住
-/// 恢复码」，因为它根本分不清哪个槽是谁的。
+/// 那个只问「改写后哪些钥匙能打开」，其余槽位**无差别**地整体搬运或整体
+/// 丢弃。它做不到「删掉协作者 B 而保住恢复码」。
 ///
 /// 这里要求调用方给出**每个下标**的处置方案，所以能精确管理。前提是
 /// 文件处于可管理模式、有一份槽位目录告诉调用方谁在哪个下标上。
@@ -418,58 +612,6 @@ pub fn rewrite_slots_managed(
         return Err(Error::MissingTlv { tlv_type: crate::tlv::types::SLOT_DIRECTORY });
     }
 
-    let old_area = data
-        .get(SLOT_AREA_OFFSET..SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN))
-        .ok_or(Error::Truncated {
-            context: "key slot area",
-            need: SLOT_AREA_OFFSET.saturating_add(SLOT_AREA_LEN),
-            got: data.len(),
-        })?;
-
-    let mut w = Writer::with_capacity(SLOT_AREA_LEN);
-    let mut carried = 0usize;
-    let mut used = 0usize;
-    for (i, plan) in plans.iter().enumerate() {
-        match plan {
-            SlotPlan::Keep => {
-                let start = i.saturating_mul(SLOT_LEN);
-                let end = start.saturating_add(SLOT_LEN);
-                match old_area.get(start..end) {
-                    Some(slot) => {
-                        w.bytes(slot);
-                        carried = carried.saturating_add(1);
-                        used = used.saturating_add(1);
-                    }
-                    // 旧区短于预期（理论上不可能）。退回随机而不是报错，
-                    // 理由同可否认路径：宁可多丢一个槽也不要整个操作失败
-                    None => {
-                        w.random(SLOT_LEN);
-                    }
-                }
-            }
-            SlotPlan::Write(kek) => {
-                let idx = u16::try_from(i)
-                    .map_err(|_| Error::TooManySlots { got: i, max: SLOT_COUNT })?;
-                let wrap_key = kek.derive_slot_key(&header.file_uuid, idx);
-                let wrapped = header.cipher_id.encrypt(
-                    &wrap_key,
-                    &ZERO_NONCE,
-                    opened.fek().as_key().as_bytes(),
-                    &[],
-                )?;
-                w.bytes(&wrapped);
-                used = used.saturating_add(1);
-            }
-            // 空槽必须是随机而非零。这一条在可管理模式下同样成立：目录是
-            // 加密的，但 slot 区不是——填零照样能被数出用了几个槽
-            SlotPlan::Clear => {
-                w.random(SLOT_LEN);
-            }
-        }
-    }
-    let slot_area = w.into_vec();
-    debug_assert_eq!(slot_area.len(), SLOT_AREA_LEN, "slot 区必须恰好 384 字节");
-
     // TLV 区：换掉槽位目录那一条的密文，其余字节原样。
     //
     // 直接替换密文段而不是重建整个 TLV 区：后者会重排条目顺序、改变
@@ -491,38 +633,7 @@ pub fn rewrite_slots_managed(
     .value;
     let new_tlv = replace_tlv_value(tlv_blob, crate::tlv::types::SLOT_DIRECTORY, &new_value)?;
 
-    let fixed = data.get(..FIXED_HEADER_LEN).ok_or(Error::Truncated {
-        context: "fixed header",
-        need: FIXED_HEADER_LEN,
-        got: data.len(),
-    })?;
-    let payload_start = tlv_end.saturating_add(HEADER_MAC_LEN);
-    let payload = data.get(payload_start..).ok_or(Error::Truncated {
-        context: "payload",
-        need: payload_start,
-        got: data.len(),
-    })?;
-
-    let mut covered = Writer::with_capacity(header.header_len as usize);
-    covered.bytes(fixed).bytes(&slot_area).bytes(&new_tlv);
-    let mac_key = opened.fek().derive_header_mac_key(&header.file_uuid);
-    let mac = header_mac(&mac_key, covered.as_slice());
-
-    let mut out =
-        Writer::with_capacity((header.header_len as usize).saturating_add(payload.len()));
-    out.bytes(covered.as_slice()).bytes(&mac).bytes(payload);
-    let bytes = out.into_vec();
-
-    debug_assert_eq!(bytes.len(), data.len(), "slot 改写不得改变文件长度");
-    Ok(RewriteOutcome {
-        bytes,
-        opened_slot: opened.slot_index,
-        slot_used: used,
-        carried_opaque: carried,
-        // 可管理模式不会「可能顶掉」：调用方明确指定了每个下标怎么处理。
-        // 这是这个模式最实在的收益——add 不再需要赌
-        may_have_evicted: false,
-    })
+    write_plans(data, &opened, &header, plans, Some(new_tlv))
 }
 
 /// 就地替换某个 TLV 条目的 value，其余字节原样保留。
@@ -940,7 +1051,7 @@ mod tests {
         let extra = kek(0x53);
         let data = sample(&[main.duplicate(), reco.duplicate()]);
 
-        // add：keep 有两个，会占 slot 0/1，slot1 上的恢复码被顶掉
+        // add：新密码写在当前密码的下一个槽，正好是恢复码所在的 slot 1
         let grown = rewrite_slots(
             &data,
             &[main.duplicate()],
@@ -954,7 +1065,7 @@ mod tests {
             "确认这个边界真实存在——若哪天能保住了，本断言会提醒来更新文档"
         );
 
-        // change：keep 只有一个，不存在增长，slot 0 本来就会被重写
+        // change：新密码写在旧密码腾出来的槽上
         let same = rewrite_slots(&data, &[main.duplicate()], &[kek(0x54)], OtherSlots::Carry)
             .unwrap();
         assert!(!same.may_have_evicted, "只保留一个密码时不该报告顶掉");
@@ -962,6 +1073,136 @@ mod tests {
             crate::file::open(&same.bytes, &[reco]).is_ok(),
             "change 必须保住 slot 1 上的恢复码"
         );
+    }
+
+    /// 用第二个密码改密码：换掉的必须是它自己，不能是第一个。
+    ///
+    /// 不这样会怎样：新密码总写到 slot 0，主人的密码 A 被盖掉，而本该作废的
+    /// B 原封不动还能用——与界面说的正好相反，用户收不到任何提示。
+    #[test]
+    fn change_with_the_second_password_replaces_only_itself() {
+        let (a, b, c) = (kek(0x61), kek(0x62), kek(0x63));
+        let data = sample(&[a.duplicate(), b.duplicate()]);
+        let out =
+            rewrite_slots(&data, &[b.duplicate()], &[c.duplicate()], OtherSlots::Carry).unwrap();
+        assert!(crate::file::open(&out.bytes, &[a]).is_ok(), "第一个密码不该受影响");
+        assert!(crate::file::open(&out.bytes, &[b]).is_err(), "被换掉的密码必须打不开");
+        assert_eq!(crate::file::open(&out.bytes, &[c]).unwrap().slot_index, 1, "就地替换");
+        assert!(!out.may_have_evicted, "写在自己腾出来的槽上，没有顶掉谁");
+    }
+
+    /// 用第二个密码添加密码：两个旧密码都要留下。
+    ///
+    /// 不这样会怎样：保留的钥匙按顺序写到 slot 0、1，B 被搬到 slot 0 盖掉 A。
+    #[test]
+    fn add_with_the_second_password_keeps_the_first() {
+        let (a, b, c) = (kek(0x64), kek(0x65), kek(0x66));
+        let data = sample(&[a.duplicate(), b.duplicate()]);
+        let out = rewrite_slots(
+            &data,
+            &[b.duplicate()],
+            &[b.duplicate(), c.duplicate()],
+            OtherSlots::Carry,
+        )
+        .unwrap();
+        for (name, k) in [("a", a), ("b", b), ("c", c)] {
+            assert!(crate::file::open(&out.bytes, &[k]).is_ok(), "{name} 应当还能打开");
+        }
+        assert!(out.may_have_evicted, "slot 2 上原来是什么我们不知道，要如实说");
+    }
+
+    /// 最后一个槽上的密码添加新密码时要往前找，而且先不动 slot 0。
+    ///
+    /// 不这样会怎样：往后没有位置就报「槽满了」；或者绕回 slot 0，把几乎
+    /// 肯定存在的主密码盖掉。
+    #[test]
+    fn add_from_the_last_slot_searches_backwards() {
+        let keys: Vec<Kek> = (0..8).map(|i| kek(0x70 + i)).collect();
+        let data = sample(&keys);
+        let last = &keys[7];
+        let out = rewrite_slots(
+            &data,
+            &[last.duplicate()],
+            &[last.duplicate(), kek(0x7F)],
+            OtherSlots::Carry,
+        )
+        .unwrap();
+        assert_eq!(crate::file::open(&out.bytes, &[kek(0x7F)]).unwrap().slot_index, 6);
+        assert!(crate::file::open(&out.bytes, &[keys[0].duplicate()]).is_ok());
+    }
+
+    /// 用恢复码重设密码：忘掉的旧密码要作废，恢复码要留下。
+    ///
+    /// 不这样会怎样：新密码若只是写进一个新槽，用户以为旧密码已经换掉了，
+    /// 而它（可能正是因为泄露才重设的）还能用。
+    #[test]
+    fn keep_recovery_replaces_the_forgotten_password() {
+        let (old, reco, new) = (kek(0x67), kek(0x68), kek(0x69));
+        let data = sample(&[old.duplicate(), reco.duplicate()]);
+        let out = rewrite_slots(
+            &data,
+            &[reco.duplicate()],
+            &[new.duplicate(), reco.duplicate()],
+            OtherSlots::KeepRecovery,
+        )
+        .unwrap();
+        assert!(crate::file::open(&out.bytes, &[new]).is_ok());
+        assert!(crate::file::open(&out.bytes, &[reco]).is_ok(), "恢复码必须留下");
+        assert!(crate::file::open(&out.bytes, &[old]).is_err(), "旧密码必须作废");
+    }
+
+    fn managed_sample(keks: &[Kek], kinds: &[SlotKind]) -> Vec<u8> {
+        let mut dir = SlotDirectory::new();
+        for (i, k) in kinds.iter().enumerate() {
+            dir.set(i, SlotEntry::of(*k)).unwrap();
+        }
+        let opts =
+            EncryptOptions { slot_directory: Some(dir.encode()), ..EncryptOptions::default() };
+        encrypt(b"managed", keks, &[7u8; 16], &opts, &RandomMaterial::generate()).unwrap().bytes
+    }
+
+    /// 可管理模式的文件也能走 `rewrite_slots`，目录必须跟着更新。
+    ///
+    /// 不这样会怎样：树形模式改密码走的正是这条路。目录不更新，下次就会把
+    /// 占着的槽当成空槽，或者按目录删错一把钥匙。
+    #[test]
+    fn managed_files_keep_their_directory_in_sync() {
+        let (a, reco, dev) = (kek(0x6A), kek(0x6B), kek(0x6C));
+        let data = managed_sample(
+            &[a.duplicate(), reco.duplicate()],
+            &[SlotKind::Vault, SlotKind::Recovery],
+        );
+        let out = rewrite_slots_as(
+            &data,
+            &[a.duplicate()],
+            &[a.duplicate(), dev.duplicate()],
+            OtherSlots::Carry,
+            Newcomer { kind: SlotKind::Device, slot: None },
+        )
+        .unwrap();
+        for k in [a, reco, dev] {
+            assert!(crate::file::open(&out.bytes, &[k]).is_ok(), "目录说得清空槽，不该顶掉谁");
+        }
+        let dir =
+            crate::file::open(&out.bytes, &[kek(0x6A)]).unwrap().slot_directory().unwrap();
+        assert_eq!(dir.get(1).unwrap().kind, SlotKind::Recovery);
+        assert_eq!(dir.get(2).unwrap().kind, SlotKind::Device);
+        assert!(!out.may_have_evicted);
+    }
+
+    /// 可管理模式满了要报错，不能挑一个盖掉。
+    #[test]
+    fn full_managed_file_refuses_another_key() {
+        let keys: Vec<Kek> = (0..8).map(|i| kek(0x80 + i)).collect();
+        let data = managed_sample(&keys, &[SlotKind::Vault; 8]);
+        let err = rewrite_slots(
+            &data,
+            &[keys[0].duplicate()],
+            &[keys[0].duplicate(), kek(0x8F)],
+            OtherSlots::Carry,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::TooManySlots { .. }), "{err:?}");
     }
 
     /// `Discard` 永远不报告顶掉——它本来就是清场，语义上没有「意外」。

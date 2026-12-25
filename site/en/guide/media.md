@@ -78,6 +78,8 @@ The build shipped on Windows is trimmed to probing, frame extraction and remuxin
 MP4 cannot hold PCM or DTS tracks; they have to be converted to AAC, and the bundled FFmpeg has no AAC encoder either. The dialog warns about this **before** you start, so you never end up with a silently soundless video. Choosing MKV, or switching to a full FFmpeg build, keeps the audio.
 :::
 
+The converted file is first written next to the original with a name starting with `.omytmp-`, and it is not encrypted. omy deletes it once encryption succeeds, when you give up on encrypting, and when the app locks or quits; locking and quitting also stop a conversion in progress. If the app crashes or is force-quit after a conversion, check the folder of the original video: macOS and Linux hide such files by default.
+
 ### What happens to subtitles
 
 Subtitles are not simply discarded — the dialog decides based on what the source actually contains:

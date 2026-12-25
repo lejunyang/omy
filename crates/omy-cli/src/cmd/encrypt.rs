@@ -39,6 +39,13 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub output_dir: Option<PathBuf>,
 
+    /// 输出文件已存在时覆盖它。默认报错退出。
+    ///
+    /// 同一次命令里两个输入得到同一个输出路径时**总是**报错，不受它影响：
+    /// 那一定会丢掉其中一份。
+    #[arg(long)]
+    pub force: bool,
+
     /// 文件名处理模式
     #[arg(long, value_enum, value_name = "MODE")]
     pub name_mode: Option<NameMode>,
@@ -310,6 +317,10 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         bail!("压缩级别必须在 1–19 之间，当前为 {level}");
     }
 
+    // 输出路径全部先算好、查完冲突再动手：冲突若到第 50 个文件才发现，前面的
+    // 原件可能已经删了。放在读密码之前，理由与上面的参数检查相同
+    let jobs = plan_outputs(a, original)?;
+
     // 媒体准备选项。在循环外算一次：解析时间点可能报错，
     // 应当在读密码**之前**就失败——让用户白输一遍密码再报参数错误很糟。
     let prep_opts = build_prepare_options(a)?;
@@ -381,7 +392,12 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     let mut total_in = 0u64;
     let mut total_out = 0u64;
 
-    for p in &a.paths {
+    // 本次已经写出的密文（真实路径）。大小写不敏感的文件系统上 `A.jpg` 与
+    // `a.jpg` 是同一个输出，光比字面路径查不出来
+    let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for job in &jobs {
+        let p = job.input.as_path();
         let meta = std::fs::metadata(p)
             .with_context(|| format!("无法访问 {}", p.display()))?;
 
@@ -439,7 +455,19 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
                 .unwrap_or_else(|| String::from("unnamed")),
         };
 
-        let out_path = resolve_output(p, a, meta.is_dir())?;
+        let out_path = job.output.clone();
+        // 临写之前再查一次：规划之后到现在可能过了很久
+        if let Ok(real) = out_path.canonicalize() {
+            if written.contains(&real) {
+                bail!(
+                    "{} 刚由本次命令写出，再写会覆盖前一个输入的密文；请分开加密到不同目录",
+                    out_path.display()
+                );
+            }
+            if !a.force {
+                return Err(output_exists(&out_path));
+            }
+        }
 
         // 媒体准备：探测并产出 media_meta / moov_cache / thumbnail。
         //
@@ -489,6 +517,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         // 所以里面只做一次 set_position——indicatif 自己会限流重绘，
         // 在这里再加判断反而会让进度条卡顿。
         let bar = Progress::new(ctx.out.wants_progress(), plain_len, &format!("加密 {}", name));
+        // 父目录不存在时 AtomicWriter 会建好（--output-dir 指向新目录是常见用法）
         let mut writer = omy_core::fsatomic::AtomicWriter::create(&out_path)?;
         let streamed = {
             let mut cb = |done: u64, _total: u64| bar.set(done);
@@ -527,6 +556,9 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             }
         };
         writer.commit()?;
+        if let Ok(real) = out_path.canonicalize() {
+            written.insert(real);
+        }
         // 必须在打印结果之前清掉，否则进度条残留会和成功信息挤在一行
         bar.finish();
 
@@ -547,6 +579,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             "output": out_path.display().to_string(),
             "plaintext_size": plain_len,
             "encrypted_size": streamed.len,
+            "skipped": skipped_json(plan.as_ref().map_or(&[], |pl| &pl.skipped)),
         }));
 
         // 处置原文件前先校验加密产物可解密——绝不能先删后验
@@ -615,20 +648,9 @@ fn encrypt_as_tree(
     // 原目录可能已经删了
     ctx.out.warn(omy_core::tree::TreeReport::leak_notice());
 
-    // 输出父目录：--output-dir 指定则用它，否则与原目录同级
-    let out_parent = if let Some(d) = &a.output_dir {
-        std::fs::create_dir_all(d)
-            .with_context(|| format!("创建输出目录 {} 失败", d.display()))?;
-        d.clone()
-    } else if let Some(o) = &a.output {
-        // -o 在树形模式下语义是「输出根目录的父目录」而不是文件名——
-        // 树形模式产出的是目录，不是单个文件。明确说清而不是默默改语义
-        std::fs::create_dir_all(o)
-            .with_context(|| format!("创建输出目录 {} 失败", o.display()))?;
-        o.clone()
-    } else {
-        root.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
-    };
+    let out_parent = tree_out_parent(root, a);
+    std::fs::create_dir_all(&out_parent)
+        .with_context(|| format!("创建输出目录 {} 失败", out_parent.display()))?;
 
     let mut total_in = 0u64;
     let mut on_file = |name: &str, size: u64| {
@@ -711,6 +733,7 @@ fn encrypt_as_tree(
             "long_names": rep.long_names,
             "plaintext_size": total_in,
             "encrypted_size": total_out,
+            "skipped": skipped_json(&rep.skipped),
         }),
     ))
 }
@@ -738,33 +761,9 @@ fn verify_tree_then_handle(
         return Ok(());
     }
 
-    // 解到临时目录里比对。用 target 旁边的临时目录而不是系统 temp：
-    // 大目录可能几十 GB，系统 temp 常在小分区上
-    let tmp = enc_root.with_file_name(format!(
-        ".omy-verify-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)
-        .with_context(|| format!("创建校验目录 {} 失败", tmp.display()))?;
-
-    let verify = || -> Result<()> {
-        let rep = omy_core::tree::decrypt_tree(enc_root, &tmp, keks, vault_salt, cipher, None)?;
-        let mut mismatch = Vec::new();
-        compare_trees(orig, &rep.root, &mut mismatch);
-        if !mismatch.is_empty() {
-            bail!(
-                "校验失败：{} 项与原目录不一致（首个：{}），已跳过处置",
-                mismatch.len(),
-                mismatch.first().map_or("?", String::as_str)
-            );
-        }
-        Ok(())
-    };
-    let outcome = verify();
-    // 无论成败都要清掉临时明文——它是完整的明文副本，留着是安全问题
-    let _ = std::fs::remove_dir_all(&tmp);
-    outcome?;
+    refuse_if_problems(orig, &omy_core::original::verify_tree(
+        enc_root, orig, keks, vault_salt, cipher,
+    )?)?;
 
     match action {
         OriginalAction::Trash => {
@@ -779,30 +778,6 @@ fn verify_tree_then_handle(
         OriginalAction::Keep => {}
     }
     Ok(())
-}
-
-/// 递归比对两棵目录树的文件内容，把不一致的相对路径记进 `out`。
-fn compare_trees(a: &Path, b: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(a) else {
-        out.push(a.display().to_string());
-        return;
-    };
-    for e in rd.flatten() {
-        let pa = e.path();
-        let pb = b.join(e.file_name());
-        if pa.is_dir() {
-            if pb.is_dir() {
-                compare_trees(&pa, &pb, out);
-            } else {
-                out.push(pa.display().to_string());
-            }
-        } else if pa.is_file() {
-            match (std::fs::read(&pa), std::fs::read(&pb)) {
-                (Ok(x), Ok(y)) if x == y => {}
-                _ => out.push(pa.display().to_string()),
-            }
-        }
-    }
 }
 
 /// 遍历目录下所有文件，把每个文件的大小交给回调。
@@ -878,31 +853,147 @@ fn build_container(ctx: &Ctx<'_>, root: &Path) -> Result<omy_core::pack::PackPla
     Ok(plan)
 }
 
-/// 决定输出路径。
-fn resolve_output(input: &Path, a: &Args, is_dir: bool) -> Result<PathBuf> {
+/// 一个输入与它的输出。
+struct Job {
+    /// 实际使用的输入路径，见 [`real_input`]。
+    input: PathBuf,
+    /// 密文文件；树形模式下是输出根目录的父目录。
+    output: PathBuf,
+}
+
+/// 算出每个输入的输出路径，并在动手之前拦下会丢数据的组合。
+///
+/// # Errors
+///
+/// - 输入不存在
+/// - 两个输入得到同一个输出：后写的会盖掉先写的，而先写的原件可能已经删了
+/// - 输出已存在且没有 `--force`
+/// - 输出落在要被处置的输入目录里面，或树形模式的输出落在输入目录里面
+fn plan_outputs(a: &Args, original: OriginalAction) -> Result<Vec<Job>> {
+    let mut jobs: Vec<Job> = Vec::with_capacity(a.paths.len());
+    for raw in &a.paths {
+        let input = real_input(raw)?;
+        let is_dir = input.is_dir();
+        let tree = is_dir && a.mode == DirMode::Tree;
+        let output = if tree { tree_out_parent(&input, a) } else { resolve_output(&input, a, is_dir) };
+
+        if is_dir
+            && (tree || original.needs_confirm())
+            && omy_core::original::output_inside_input(&input, &output)
+        {
+            if tree {
+                // 边遍历边往里写，会把自己刚产出的密文再加密一层，没有尽头
+                bail!("输出目录 {} 在要加密的 {} 里面，请换一个位置", output.display(), input.display());
+            }
+            bail!(
+                "密文会写到 {}，在要删除的 {} 里面，删原件会把密文一起删掉。\n\
+                 请用 -o 或 --output-dir 指定目录外的位置，或改用 --original keep。",
+                output.display(),
+                input.display()
+            );
+        }
+        // 树形模式的根目录名是随机密文，多个输入放进同一个父目录不会相撞
+        if !tree {
+            if let Some(other) = jobs.iter().find(|j| j.output == output) {
+                bail!(
+                    "{} 与 {} 都会写到 {}，后一个会覆盖前一个；请分开加密到不同目录",
+                    other.input.display(),
+                    input.display(),
+                    output.display()
+                );
+            }
+            if !a.force && output.exists() {
+                return Err(output_exists(&output));
+            }
+        }
+        jobs.push(Job { input, output });
+    }
+    Ok(jobs)
+}
+
+fn output_exists(p: &Path) -> anyhow::Error {
+    anyhow::anyhow!("{} 已存在；确认要覆盖请加 --force", p.display())
+}
+
+/// 把没有名字的输入（`.`、`..`、`photos/..`）换成真实路径，其余原样返回。
+///
+/// 不换的话 `omy encrypt .` 取不到目录名也取不到父目录，产物会叫
+/// `folder.omy` 并写进正被加密的目录里。
+fn real_input(p: &Path) -> Result<PathBuf> {
+    if p.file_name().is_some() {
+        return Ok(p.to_path_buf());
+    }
+    let real = p.canonicalize().with_context(|| format!("无法访问 {}", p.display()))?;
+    // Windows 的 canonicalize 给出 `\\?\C:\…`，原样显示给用户没人认得
+    match real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if !s.starts_with("UNC") => Ok(PathBuf::from(s)),
+        _ => Ok(real),
+    }
+}
+
+/// 树形模式的输出父目录：指定了就用指定的，否则与原目录同级。
+///
+/// `-o` 在树形模式下的语义是「输出根目录的父目录」而不是文件名——树形模式
+/// 产出的是目录，不是单个文件。
+fn tree_out_parent(root: &Path, a: &Args) -> PathBuf {
+    a.output_dir
+        .clone()
+        .or_else(|| a.output.clone())
+        .unwrap_or_else(|| root.parent().unwrap_or_else(|| Path::new(".")).to_path_buf())
+}
+
+/// 单文件与容器模式的输出路径。
+fn resolve_output(input: &Path, a: &Args, is_dir: bool) -> PathBuf {
     if let Some(o) = &a.output {
-        return Ok(o.clone());
+        return o.clone();
     }
-    let base = if is_dir {
-        input
-            .file_name()
-            .map(|s| format!("{}.omy", s.to_string_lossy()))
-            .unwrap_or_else(|| String::from("folder.omy"))
-    } else {
-        format!(
-            "{}.omy",
-            input.file_name().unwrap_or_default().to_string_lossy()
-        )
+    let base = match input.file_name() {
+        Some(s) => format!("{}.omy", s.to_string_lossy()),
+        // 只有文件系统根目录会走到这里
+        None if is_dir => String::from("folder.omy"),
+        None => String::from(".omy"),
     };
-    if let Some(d) = &a.output_dir {
-        std::fs::create_dir_all(d)
-            .with_context(|| format!("创建输出目录 {} 失败", d.display()))?;
-        return Ok(d.join(base));
+    match &a.output_dir {
+        Some(d) => d.join(base),
+        None => input.parent().unwrap_or_else(|| Path::new(".")).join(base),
     }
-    Ok(input
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(base))
+}
+
+/// 跳过的条目写进 `--json` 结果。
+///
+/// `--json` 会关掉终端警告，不写进结果的话脚本完全不知道有文件没加密进去。
+fn skipped_json(skipped: &[omy_core::pack::SkippedEntry]) -> serde_json::Value {
+    skipped
+        .iter()
+        .map(|s| json!({ "path": s.path, "reason": s.reason.code() }))
+        .collect()
+}
+
+/// 有任何一项没加密进去或对不上，就保留原件并报错退出。
+fn refuse_if_problems(orig: &Path, problems: &[omy_core::original::Problem]) -> Result<()> {
+    use omy_core::original::ProblemKind;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let list = problems
+        .iter()
+        .take(10)
+        .map(|p| {
+            let why = match p.kind {
+                ProblemKind::NotEncrypted => "没有加密进去",
+                ProblemKind::Differs => "与密文不一致（加密期间被改动过？）",
+            };
+            let name = if p.path.is_empty() { orig.display().to_string() } else { p.path.clone() };
+            format!("  {name}：{why}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let more = if problems.len() > 10 { "\n  …" } else { "" };
+    bail!(
+        "密文已写好，但有 {} 项无法从密文取回，已保留原件 {}\n{list}{more}",
+        problems.len(),
+        orig.display()
+    )
 }
 
 /// 校验加密产物可解密后再处置原文件。
@@ -928,19 +1019,15 @@ fn verify_then_handle(
     }
 
     // 真解密一次并比对内容，而不是只检查文件存在
-    if !verify_against_original(enc, orig, keks)? {
-        bail!(
-            "校验失败：解密结果与原文件不一致，已跳过处置 {}",
-            orig.display()
-        );
-    }
+    refuse_if_problems(orig, &omy_core::original::verify_file(enc, orig, keks)?)?;
 
     match action {
         // 回收站对文件和目录是同一个入口，不必像永久删除那样自己分流
         OriginalAction::Trash => {
             move_original_to_trash(orig)?;
             ctx.out.info(&format!("已移到回收站 {}", orig.display()));
-        }        // remove_file 对目录一律失败，而 container 模式加密的正是目录：
+        }
+        // remove_file 对目录一律失败，而 container 模式加密的正是目录：
         // 不分流会让「加密文件夹后删原件」静默失效
         OriginalAction::Delete => {
             if orig.is_dir() {
@@ -954,61 +1041,6 @@ fn verify_then_handle(
         OriginalAction::Keep => {}
     }
     Ok(())
-}
-
-/// 从磁盘上的加密产物流式解密，逐段与原件比对。返回是否一致。
-///
-/// 原来把产物与原件都整个读进内存再比较，而且对目录（容器模式）直接
-/// `std::fs::read` 目录本身——必然失败，`--original delete` 加密文件夹后
-/// 删原件这条路因此从来走不通。现在：
-/// - 单文件：解密流与原件按段比对，内存占用与大小无关；
-/// - 容器：先全量校验（块认证 + 内容哈希），再按索引逐个文件把磁盘上的原件
-///   重新算哈希，与索引里的逐文件哈希比对。
-fn verify_against_original(enc: &Path, orig: &Path, keks: &[Kek]) -> Result<bool> {
-    use std::io::Read as _;
-    let head = omy_core::scan::read_header_area(enc)?;
-    let opened = omy_core::file::open(&head, keks)?;
-    let src = omy_core::source::LocalFileSource::open(enc)?;
-
-    if opened.is_container() {
-        omy_core::source::decrypt_to_sink(&src, &opened, &mut |_| Ok(()), None)?;
-        let idx = opened.folder_index()?;
-        for e in &idx.entries {
-            if e.kind != omy_core::container::EntryKind::File {
-                continue;
-            }
-            let Some(expect) = e.hash else { return Ok(false) };
-            let disk = e.path.iter().fold(orig.to_path_buf(), |acc, c| acc.join(c));
-            let f = std::fs::File::open(&disk)
-                .with_context(|| format!("读取 {} 失败", disk.display()))?;
-            if omy_core::util::blake2b_256_reader(f)? != expect {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-
-    let mut disk = std::io::BufReader::new(std::fs::File::open(orig)?);
-    let mut same = true;
-    let mut cmp = vec![0u8; 0];
-    omy_core::source::decrypt_to_sink(
-        &src,
-        &opened,
-        &mut |plain| {
-            cmp.resize(plain.len(), 0);
-            if disk.read_exact(&mut cmp).is_err() || cmp != plain {
-                same = false;
-            }
-            Ok(())
-        },
-        None,
-    )?;
-    // 原件比解密结果长同样算不一致
-    let mut extra = [0u8; 1];
-    if disk.read(&mut extra)? != 0 {
-        same = false;
-    }
-    Ok(same)
 }
 
 /// 从已有的 omy 文件读出 vault salt 与 KDF 参数，用于 `--vault`。

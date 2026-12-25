@@ -104,7 +104,11 @@ The default is `keep`. The other two require confirmation, or `--yes` to skip it
 
 ::: tip The ordering is safe
 Both `trash` and `delete` **verify that the encrypted output decrypts correctly before touching the original**. Done the other way round, a bad encryption would leave you with nothing.
+
+Verification decrypts the whole output and compares it byte for byte with the original. For a folder it also lists the folder again: if anything could not be encrypted (unreadable files, symbolic links) or a file changed in the meantime, the whole original folder stays and the entries are named. The command line and the GUI behave the same way.
 :::
+
+The command line never overwrites an existing `.omy` file unless you add `--force`.
 
 Android has no usable trash (the underlying crate provides no implementation there), so only `keep` and `delete` apply.
 

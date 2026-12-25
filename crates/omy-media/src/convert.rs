@@ -375,6 +375,20 @@ fn extract_warnings(stderr: &str) -> Vec<String> {
 ///
 /// FFmpeg 不可用、输入不存在、进程失败或产物为空时返回错误。
 pub fn convert(input: &Path, output: &Path, opts: &ConvertOptions) -> Result<ConvertOutput> {
+    convert_cancellable(input, output, opts, None)
+}
+
+/// 同 [`convert`]，另外在 `cancel` 变为真时中止并删掉半成品。
+///
+/// # Errors
+///
+/// 同 [`convert`]；被取消时返回 [`MediaError::Cancelled`]。
+pub fn convert_cancellable(
+    input: &Path,
+    output: &Path,
+    opts: &ConvertOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ConvertOutput> {
     if !input.is_file() {
         return Err(MediaError::InvalidInput {
             reason: format!("输入不是文件：{}", input.display()),
@@ -382,7 +396,14 @@ pub fn convert(input: &Path, output: &Path, opts: &ConvertOptions) -> Result<Con
     }
 
     let args = build_args(input, output, opts);
-    let out = ffprobe::run_with_timeout(Tool::Ffmpeg, &args, Some(CONVERT_TIMEOUT))?;
+    let out = match ffprobe::run_cancellable(Tool::Ffmpeg, &args, Some(CONVERT_TIMEOUT), cancel) {
+        Ok(o) => o,
+        Err(e) => {
+            // 被取消或超时强杀时，写到一半的明文已经在盘上了
+            let _ = std::fs::remove_file(output);
+            return Err(e);
+        }
+    };
     let warnings = extract_warnings(&out.stderr);
 
     if !out.success() {

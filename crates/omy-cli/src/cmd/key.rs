@@ -430,7 +430,7 @@ fn restore(ctx: &Ctx<'_>, a: &RestoreArgs) -> Result<()> {
             &data,
             &[reco_kek],
             &keep,
-            omy_core::keyslot::OtherSlots::Carry,
+            omy_core::keyslot::OtherSlots::KeepRecovery,
         )?
     };
     verify_reopenable(&out.bytes, &keep)?;
@@ -502,15 +502,20 @@ fn recovery_tree(ctx: &Ctx<'_>, a: &RecoveryArgs) -> Result<()> {
     // keep 必须同时含当前密码与恢复码，理由同单文件：只放恢复码的话
     // 这条命令就成了「把密码换成恢复码」
     let keep = vec![old_kek.duplicate(), reco_kek];
-    let rep = omy_core::tree::rekey_tree(
+    let rep = omy_core::tree::rekey_tree_with_progress(
         &a.file,
         &[old_kek],
         &keep,
-        &h.vault_salt,
-        h.cipher_id,
-        // Carry：这棵树上可能还挂着别人的密码，「加一个恢复码」
-        // 不该顺手把它们抹了
-        omy_core::keyslot::OtherSlots::Carry,
+        omy_core::tree::RekeyParams {
+            vault_salt: &h.vault_salt,
+            cipher: h.cipher_id,
+            rotate: false,
+            // Carry：这棵树上可能还挂着别人的密码，「加一个恢复码」
+            // 不该顺手把它们抹了
+            others: omy_core::keyslot::OtherSlots::Carry,
+            newcomer: omy_core::slotdir::SlotKind::Recovery,
+        },
+        None,
     )?;
 
     // 部分失败要如实报告：那些文件上没挂上恢复码，而用户以为整棵树都有了
@@ -614,7 +619,7 @@ fn restore_tree(ctx: &Ctx<'_>, a: &RestoreArgs) -> Result<()> {
         &keep,
         &h.vault_salt,
         h.cipher_id,
-        omy_core::keyslot::OtherSlots::Carry,
+        omy_core::keyslot::OtherSlots::KeepRecovery,
     )?;
 
     if !rep.is_complete() {
@@ -963,13 +968,18 @@ fn device_add(
     // 挂到文件（或整棵树）上，语义与 key add 相同
     if a.file.is_dir() {
         let keep = vec![cur.duplicate(), dev_kek];
-        let rep = omy_core::tree::rekey_tree(
+        let rep = omy_core::tree::rekey_tree_with_progress(
             &a.file,
             &[cur],
             &keep,
-            &h.vault_salt,
-            h.cipher_id,
-            omy_core::keyslot::OtherSlots::Carry,
+            omy_core::tree::RekeyParams {
+                vault_salt: &h.vault_salt,
+                cipher: h.cipher_id,
+                rotate: false,
+                others: omy_core::keyslot::OtherSlots::Carry,
+                newcomer: omy_core::slotdir::SlotKind::Device,
+            },
+            None,
         )?;
         ctx.out.result(
             &format!(
@@ -1672,6 +1682,7 @@ fn modify_tree(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
         cipher: h.cipher_id,
         rotate,
         others: op.other_slots(),
+        newcomer: omy_core::slotdir::SlotKind::Vault,
     };
     let rep = omy_core::tree::rekey_tree_with_progress(
         &a.file,

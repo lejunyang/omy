@@ -839,11 +839,11 @@ mod tests {
         t.refresh_group_state(1);
         assert_eq!(t.list().first().map(|t| &t.state), Some(&TaskState::Running), "扫描未结束，即便所有已发现子任务完成也不能结束父任务");
         for state in [TaskState::Paused, TaskState::Canceled] {
-            if let Ok(mut tasks) = t.tasks.lock() { if let Some(parent) = tasks.first_mut() { parent.state = state.clone(); } }
+            if let Ok(mut tasks) = t.tasks.lock() && let Some(parent) = tasks.first_mut() { parent.state = state.clone(); }
             t.refresh_group_state(1);
             assert_eq!(t.list().first().map(|t| &t.state), Some(&state), "子任务回调不能覆盖用户暂停或取消");
         }
-        if let Ok(mut tasks) = t.tasks.lock() { if let Some(parent) = tasks.first_mut() { parent.state = TaskState::Running; } }
+        if let Ok(mut tasks) = t.tasks.lock() && let Some(parent) = tasks.first_mut() { parent.state = TaskState::Running; }
         if let Ok(mut scanning) = t.scanning.lock() { scanning.remove(&1); }
         t.refresh_group_state(1);
         assert_eq!(t.list().first().map(|t| &t.state), Some(&TaskState::Done), "扫描和子任务都结束才能完成");

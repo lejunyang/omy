@@ -48,6 +48,37 @@ fn read_back(p: &Path) -> Option<(String, Option<String>, Option<String>)> {
     ))
 }
 
+/// 中途取消必须很快返回，而且不留半成品。
+///
+/// 不这样会怎样：锁定或关掉对话框之后，FFmpeg 还在后台把完整的明文视频
+/// 写进用户目录，写完也没人删。
+#[test]
+fn cancelled_conversion_leaves_no_output() {
+    use omy_media::convert::{AudioPlan, Container, ConvertOptions, SubtitlePlan, VideoEncode};
+    let caps = omy_media::caps::refresh();
+    let Some(encoder) = caps.video_encoders.first().filter(|_| caps.has_ffmpeg).cloned() else {
+        eprintln!("跳过：需要完整版 FFmpeg");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("omy-convert-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建目录");
+    let src = make_sample(&dir, "in.mkv", &[]).expect("造样本");
+    let out = dir.join("out.mp4");
+    let opts = ConvertOptions {
+        container: Container::Mp4,
+        audio: AudioPlan::Drop,
+        subtitles: SubtitlePlan::None,
+        faststart: false,
+        video_encode: Some(VideoEncode { encoder, crf: 23, height: None, fps: None }),
+    };
+    // 开始前就立起标志：不依赖机器快慢，也一样走「子进程已启动再被杀」这条路
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let r = omy_media::convert::convert_cancellable(&src, &out, &opts, Some(&cancel));
+    assert!(matches!(r, Err(omy_media::MediaError::Cancelled)), "{r:?}");
+    assert!(!out.exists(), "半成品也是明文，必须删掉");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// MOV(PCM) → MP4：音轨必须被正确处理，不能悄悄丢掉。
 ///
 /// 这是整条链上最容易让用户吃亏的一步：产物能播、画面正常，只是没声音。

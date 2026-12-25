@@ -263,13 +263,18 @@ fn enroll(state: &Shared, path: &str, password: &str) -> CmdResult<DeviceKeyEnro
 
     if target.is_dir() {
         let keep = vec![cur.duplicate(), dev_kek];
-        let rep = omy_core::tree::rekey_tree(
+        let rep = omy_core::tree::rekey_tree_with_progress(
             target,
             &[cur],
             &keep,
-            &header.vault_salt,
-            header.cipher_id,
-            omy_core::keyslot::OtherSlots::Carry,
+            omy_core::tree::RekeyParams {
+                vault_salt: &header.vault_salt,
+                cipher: header.cipher_id,
+                rotate: false,
+                others: omy_core::keyslot::OtherSlots::Carry,
+                newcomer: omy_core::slotdir::SlotKind::Device,
+            },
+            None,
         )
         .map_err(|_| CmdError::code("rewrite_failed"))?;
         let _ = state;

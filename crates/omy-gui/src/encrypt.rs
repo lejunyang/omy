@@ -179,12 +179,30 @@ pub struct EncryptedItem {
     pub original_size: u64,
     /// 加密后字节数。
     pub encrypted_size: u64,
-    /// 打包时跳过的条目（符号链接、读不出来的文件等）。
+    /// 没能加密进去的条目（符号链接、读不出来的文件等）。
     ///
     /// 必须报给用户：静默丢弃会让人以为整个文件夹都进去了，
     /// 删掉原件后才发现少东西。单文件加密时恒为空。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<String>,
+    pub skipped: Vec<SkippedItem>,
+    /// 树形模式下名字过长、另存了名称文件的目录数。它们已经加密进去了，
+    /// 只是名称文件一旦丢失就认不出原名。
+    pub long_names: usize,
+}
+
+/// 一个没能加密进去的条目。
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedItem {
+    /// 相对被加密文件夹的路径。
+    pub path: String,
+    /// 原因码，前端据此取文案。
+    pub reason: &'static str,
+}
+
+fn skipped_items(skipped: &[omy_core::pack::SkippedEntry]) -> Vec<SkippedItem> {
+    skipped
+        .iter()
+        .map(|sk| SkippedItem { path: sk.path.clone(), reason: sk.reason.code() })
+        .collect()
 }
 
 /// 整批加密的结果。
@@ -244,16 +262,36 @@ pub async fn encrypt_paths(
 
     // Argon2 派生 + 大文件读写都是重活，必须离开异步执行器
     tauri::async_runtime::spawn_blocking(move || {
-        let out = run_encrypt(&req, Some(&app))?;
+        let mut out = run_encrypt(&req, Some(&app))?;
         // 加密成功后把凭据装进会话。用产出文件的 vault_salt 而不是
         // 重新猜——run_encrypt 内部可能沿用了目录里已有的 salt
         if let Some(first) = out.items.first() {
             adopt_credential(&handle, &first.output, &req);
         }
+        if let Some(code) = discard_used_conversion(&handle.converted, &req, &out) {
+            out.failed.push(code);
+        }
         Ok(out)
     })
     .await
     .map_err(|_| CmdError::code("internal"))?
+}
+
+/// 加密成功后删掉用过的视频转换中间文件。删不掉时返回要报给用户的失败项。
+///
+/// 加密没成功就留着：用户多半会重试，删了的话重试会悄悄改用未转换的原片。
+/// 对话框关闭、锁定、退出时仍会清掉它。
+fn discard_used_conversion(
+    converted: &crate::video::ConvertedFiles,
+    req: &EncryptRequest,
+    out: &EncryptSummary,
+) -> Option<(String, String)> {
+    let raw = req.converted_path.as_deref()?;
+    let p = Path::new(raw);
+    if out.items.is_empty() || converted.discard(p) || !p.exists() {
+        return None;
+    }
+    Some((raw.to_owned(), String::from("converted_not_removed")))
 }
 
 /// 把刚用过的密码装进会话，使新加密的文件立即可见。
@@ -337,7 +375,12 @@ fn run_encrypt(req: &EncryptRequest, app: Option<&tauri::AppHandle>) -> CmdResul
             app.map(|a| (a, pos, total_files)),
         ) {
             Ok(item) => {
-                handle_original(&src, &req.original, &mut failed);
+                if req.original != "keep" {
+                    match check_recoverable(&src, &item, &keks, &vault_salt, req) {
+                        Ok(()) => handle_original(&src, &req.original, &mut failed),
+                        Err(code) => failed.push((raw.clone(), String::from(code))),
+                    }
+                }
                 items.push(item);
             }
             Err(code) => failed.push((raw.clone(), code)),
@@ -345,6 +388,42 @@ fn run_encrypt(req: &EncryptRequest, app: Option<&tauri::AppHandle>) -> CmdResul
     }
 
     Ok(EncryptSummary { items, failed })
+}
+
+/// 确认原件能从刚写好的密文里完整取回，之后才允许删它。
+///
+/// 加密流程里的自检只证明「头部能用这个密码打开」。内容写坏了、文件夹里有
+/// 东西没进去、加密期间原件又被改过，它都看不出来——而删掉的是整个原件。
+///
+/// 返回的错误码说明原件**为什么还在**，文案里要让用户知道密文已经写好。
+fn check_recoverable(
+    src: &Path,
+    item: &EncryptedItem,
+    keks: &[Kek],
+    vault_salt: &[u8; 16],
+    req: &EncryptRequest,
+) -> Result<(), &'static str> {
+    use omy_core::original::{ProblemKind, output_inside_input, verify_file, verify_tree};
+    let output = Path::new(&item.output);
+    // 一批里同时选了 `a/b/x` 与 `a`，产物统一放在第一项旁边，就会落进第二项
+    if src.is_dir() && output_inside_input(src, output) {
+        return Err("original_kept_inside");
+    }
+    let problems = if output.is_dir() {
+        verify_tree(output, src, keks, vault_salt, EncryptOptions::default().cipher)
+    } else {
+        // 视频转换过的话，密文装的是转换后的内容，要与那一份比
+        verify_file(output, &converted_source(src, req), keks)
+    }
+    .map_err(|_| "original_kept_unverified")?;
+
+    if problems.iter().any(|p| p.kind == ProblemKind::NotEncrypted) {
+        return Err("original_kept_incomplete");
+    }
+    if !problems.is_empty() {
+        return Err("original_kept_changed");
+    }
+    Ok(())
 }
 
 /// 决定实际从哪个文件读内容。
@@ -461,11 +540,7 @@ fn encrypt_one(
 
     let (streamed, original_size, skipped) = if src.is_dir() {
         let plan = omy_core::pack::plan_folder(src).map_err(|_| String::from("pack_failed"))?;
-        let skipped: Vec<String> = plan
-            .skipped
-            .iter()
-            .map(|sk| format!("{}: {}", sk.path, sk.reason.code()))
-            .collect();
+        let skipped = skipped_items(&plan.skipped);
         let placeholder = plan.placeholder_index().map_err(|_| String::from("pack_failed"))?;
         let mut reader = plan.reader();
         let hashes = reader.hashes();
@@ -546,6 +621,7 @@ fn encrypt_one(
         original_size,
         encrypted_size: streamed.len,
         skipped,
+        long_names: 0,
     })
 }
 
@@ -637,23 +713,13 @@ fn encrypt_one_as_tree(
     let mut encrypted_size = 0u64;
     sum_file_sizes(&rep.root, &mut encrypted_size);
 
-    let mut skipped: Vec<String> = rep
-        .skipped
-        .iter()
-        .map(|sk| format!("{}: {}", sk.path, sk.reason.code()))
-        .collect();
-    // 超长目录名不是「跳过」，但同样要让用户知道：那些目录一旦丢了
-    // 名称文件就认不出原名了
-    if rep.long_names > 0 {
-        skipped.push(format!("{}: long_dirname", rep.long_names));
-    }
-
     Ok(EncryptedItem {
         source: src.to_string_lossy().into_owned(),
         output: rep.root.to_string_lossy().into_owned(),
         original_size,
         encrypted_size,
-        skipped,
+        skipped: skipped_items(&rep.skipped),
+        long_names: rep.long_names,
     })
 }
 
@@ -1182,6 +1248,101 @@ mod tests {
         assert_eq!(out_dir, root, "产物应落在被加密目录的父级");
         assert_ne!(out_dir, first, "绝不能写进正被打包的目录里");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 在独立目录里跑一次完整的 run_encrypt，`original` 取 `delete`。
+    fn encrypt_and_delete(root: &Path, input: &str, mode: &str) -> EncryptSummary {
+        let mut req = req_with(vec![root.join(input).to_string_lossy().into_owned()]);
+        req.original = String::from("delete");
+        req.folder_mode = String::from(mode);
+        run_encrypt(&req, None).expect("加密本身应当成功")
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("omy-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn delete_removes_the_original_once_verified() {
+        // 下面两条都在验证「不删」。缺了这条，把核对写成永远失败也能全绿，
+        // 而用户会发现「删除原件」从此不起作用。
+        for mode in ["container", "tree"] {
+            let root = fresh_dir(&format!("del-{mode}"));
+            std::fs::create_dir_all(root.join("src/sub")).unwrap();
+            std::fs::write(root.join("src/sub/a.txt"), b"a").unwrap();
+            let sum = encrypt_and_delete(&root, "src", mode);
+            assert!(sum.failed.is_empty(), "{mode}: {:?}", sum.failed);
+            assert!(!root.join("src").exists(), "{mode}：核对通过后应当删掉原件");
+            assert!(Path::new(&sum.items[0].output).exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let root = fresh_dir("del-file");
+        std::fs::write(root.join("one.txt"), b"1").unwrap();
+        let sum = encrypt_and_delete(&root, "one.txt", "container");
+        assert!(sum.failed.is_empty(), "{:?}", sum.failed);
+        assert!(!root.join("one.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_keeps_a_folder_with_anything_left_out() {
+        // 文件夹里有东西没进密文时删掉整个原件，那些东西就没有任何副本了。
+        // 用套接字当「加密不了的东西」：两种模式都存不下它，而「没有读权限的
+        // 文件」在以 root 跑的 CI 上照样读得到。
+        for mode in ["container", "tree"] {
+            let root = fresh_dir(&format!("skip-{mode}"));
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/a.txt"), b"a").unwrap();
+            let _sock = std::os::unix::net::UnixListener::bind(root.join("src/live")).unwrap();
+
+            let sum = encrypt_and_delete(&root, "src", mode);
+            assert!(root.join("src/a.txt").exists(), "{mode}：原件必须保留");
+            assert_eq!(sum.failed.len(), 1);
+            assert_eq!(sum.failed[0].1, "original_kept_incomplete", "{mode}：要说清为什么没删");
+            // 密文是好的，仍要算成功；漏了哪个要报出来
+            assert_eq!(sum.items[0].skipped[0].path, "live");
+            assert_eq!(sum.items[0].skipped[0].reason, "not_regular");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn delete_compares_against_the_converted_file() {
+        // 转换后再加密时密文装的是转换结果，与原片当然不同。拿原片去比的话，
+        // 「转换 + 删除原件」会永远报内容不一致。
+        let root = fresh_dir("conv-del");
+        std::fs::write(root.join("a.mov"), b"original").unwrap();
+        let tmp = root.join(".omytmp-a-1.mp4");
+        std::fs::write(&tmp, b"converted").unwrap();
+        let mut req = req_with(vec![root.join("a.mov").to_string_lossy().into_owned()]);
+        req.original = String::from("delete");
+        req.converted_path = Some(tmp.to_string_lossy().into_owned());
+        let sum = run_encrypt(&req, None).unwrap();
+        assert!(sum.failed.is_empty(), "{:?}", sum.failed);
+        assert!(!root.join("a.mov").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn output_inside_a_later_input_keeps_that_input() {
+        // 一批里同时选了 `box/a.txt` 与 `box`：产物都放在第一项旁边，也就是
+        // `box` 里面。删 `box` 会把两份密文一起删掉，什么都不剩。
+        let root = fresh_dir("nested");
+        std::fs::create_dir_all(root.join("box")).unwrap();
+        std::fs::write(root.join("box/a.txt"), b"a").unwrap();
+        let mut req = req_with(
+            ["box/a.txt", "box"].iter().map(|p| root.join(p).to_string_lossy().into_owned()).collect(),
+        );
+        req.original = String::from("delete");
+        let sum = run_encrypt(&req, None).unwrap();
+        assert_eq!(sum.failed.len(), 1, "{:?}", sum.failed);
+        assert!(root.join("box").exists(), "产物就在它里面，不能删");
+        assert!(sum.items.iter().all(|i| Path::new(&i.output).exists()), "密文必须都还在");
         let _ = std::fs::remove_dir_all(&root);
     }
 
