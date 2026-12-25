@@ -555,18 +555,18 @@ export const ctxItems = computed(() => {
 
   items.push({ key: 'sep' });
 
-  // 重命名：密文目录不行——名字本身就是密文，改掉就再也解不开了
-  const isEncDir = !!e.is_encrypted_dir;
   items.push({
     key: 'rename',
     icon: '✏️',
     label: t('ctx.rename'),
-    disabled: many || isEncDir,
-    hint: isEncDir
+    disabled: many || !canRename(e),
+    hint: e.is_encrypted_dir
       ? t('ctx.rename_encrypted_dir')
-      : many
-        ? t('ctx.single_only')
-        : '',
+      : e.is_encrypted
+        ? t('ctx.rename_encrypted_file')
+        : many
+          ? t('ctx.single_only')
+          : '',
   });
 
   items.push({
@@ -605,6 +605,15 @@ export const ctxItems = computed(() => {
 });
 
 /* ---------------- 常规文件操作 ---------------- */
+
+/** 能不能重命名。右键菜单与 F2 共用。
+ *
+ * 加密目录的名字本身就是密文，改掉就再也解不开。加密文件则是真名在文件里面：
+ * 界面显示的是真名，照着它改会把真名写到磁盘上、还丢了 `.omy` 后缀，而列表里
+ * 的名字一点没变。后端 `rename_path` 也会拒绝，这里是为了提前说明原因。 */
+export function canRename(e: any): boolean {
+  return !e.is_encrypted && !e.is_encrypted_dir && !e.in_container;
+}
 
 /** 删除选中项。`toTrash` 为 false 是永久删除。
  *

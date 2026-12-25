@@ -12,8 +12,8 @@
 //! 增删改之所以"能用"，正是因为这里不做区分——每个密文文件都是磁盘上
 //! 一个独立文件，删它不需要密码，也不需要通知任何索引。
 //!
-//! 唯一的例外是重命名：改密文**目录**的名字会让它的名字再也解不开
-//! （名字本身就是密文），所以那种情况要拦住。
+//! 唯一的例外是重命名：密文**目录**的名字本身就是密文，改了就再也解不开；
+//! 加密**文件**的真名在文件里面，改磁盘名只会泄露它。两种都要拦住。
 
 use crate::commands::{CmdError, CmdResult, Shared};
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,13 @@ pub struct RenameRequest {
 /// - `io_error`：改名失败
 #[tauri::command]
 pub async fn rename_path(state: State<'_, Shared>, req: RenameRequest) -> CmdResult<String> {
+    let dst = rename_on_disk(&req)?;
+    // 路径变了，token 表里的旧映射作废
+    state.plain.clear();
+    Ok(dst.to_string_lossy().into_owned())
+}
+
+fn rename_on_disk(req: &RenameRequest) -> CmdResult<PathBuf> {
     let src = PathBuf::from(&req.path);
     let name = req.name.trim().to_owned();
     if name.is_empty() {
@@ -143,6 +150,13 @@ pub async fn rename_path(state: State<'_, Shared>, req: RenameRequest) -> CmdRes
         }
     }
 
+    // 加密文件的真名在文件里面，列表显示的也是那个名字。在这里改名只会把用户
+    // 看到的真名写到磁盘上，并丢掉 `.omy` 后缀；文件在加密文件夹里时，之后换
+    // 密码还会因为后缀不对而跳过它。按内容认而不看后缀，改过后缀的也算。
+    if src.is_file() && matches!(omy_core::scan::probe_file(&src, &omy_core::session::SessionKeys::new()), Ok(Some(_))) {
+        return Err(CmdError::code("encrypted_file_rename"));
+    }
+
     let parent = src
         .parent()
         .map(Path::to_path_buf)
@@ -159,9 +173,7 @@ pub async fn rename_path(state: State<'_, Shared>, req: RenameRequest) -> CmdRes
     }
 
     std::fs::rename(&src, &dst).map_err(|_| CmdError::code("io_error"))?;
-    // 路径变了，token 表里的旧映射作废
-    state.plain.clear();
-    Ok(dst.to_string_lossy().into_owned())
+    Ok(dst)
 }
 
 /// 新建文件夹请求。
@@ -260,6 +272,31 @@ fn is_valid_filename(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_an_encrypted_file_is_refused() {
+        use omy_core::{crypto, file};
+        let dir = std::env::temp_dir().join(format!("omy-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let salt: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(5) ^ 0x2B);
+        let kek = crypto::Kek::from_password(b"pw", &salt, crypto::Argon2Params::TEST_WEAK).expect("kdf");
+        let enc = file::encrypt(b"x", &[kek], &salt, &file::EncryptOptions::default(), &file::RandomMaterial::generate())
+            .expect("加密");
+        // 伪装过后缀的同样要认出来，所以不能只看 .omy
+        for name in ["a.omy", "holiday.jpg"] {
+            let p = dir.join(name);
+            std::fs::write(&p, &enc.bytes).expect("写入");
+            let req = RenameRequest { path: p.to_string_lossy().into_owned(), name: String::from("真名.jpg") };
+            // 不这样会怎样：用户照着界面上的真名改一个字，真名就明文写到了磁盘上
+            assert_eq!(rename_on_disk(&req).expect_err("必须拒绝").code, "encrypted_file_rename");
+            assert!(p.exists());
+        }
+        let plain = dir.join("b.txt");
+        std::fs::write(&plain, "x").expect("写入");
+        let req = RenameRequest { path: plain.to_string_lossy().into_owned(), name: String::from("c.txt") };
+        assert_eq!(rename_on_disk(&req).ok(), Some(dir.join("c.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn filename_rejects_path_traversal() {

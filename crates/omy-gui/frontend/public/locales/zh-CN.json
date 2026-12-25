@@ -669,6 +669,7 @@
     "recovery_needs_unlocked_file": "需要选中单个已解锁的加密文件或加密文件夹",
     "recovery_needs_file": "需要选中单个加密文件或加密文件夹",
     "rename_encrypted_dir": "这是加密目录，名字本身就是密文，改名后将无法解开",
+    "rename_encrypted_file": "加密文件的真实名字存在文件里面，暂时不能改名",
     "in_container": "加密文件夹内的条目",
     "in_container_hint": "容器内的条目没有独立的磁盘文件，请先还原到磁盘再操作",
     "name_label": "名称",

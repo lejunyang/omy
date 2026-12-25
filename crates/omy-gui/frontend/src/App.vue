@@ -76,6 +76,7 @@ import {
   openWithSystem,
   enterContainer,
   enterContainerDir,
+  canRename,
   clearRetry,
   manageKey,
   generateRecovery,
@@ -976,13 +977,7 @@ async function onCtxPick(key) {
       };
       break;
     case 'rename':
-      // 用真名做初始值：加密文件在磁盘上叫一串十六进制，
-      // 拿那个当初始值等于让用户从头输
-      nameDlg.value = {
-        mode: 'rename',
-        initial: entry.real_name || entry.name,
-        path: entry.path,
-      };
+      nameDlg.value = { mode: 'rename', initial: entry.name, path: entry.path };
       break;
     case 'newfolder':
       nameDlg.value = { mode: 'newfolder', initial: '', path: '' };
@@ -1334,9 +1329,9 @@ function onListKey(e: KeyboardEvent) {
   } else if (k === 'Delete') {
     e.preventDefault();
     void deleteSelection(e.shiftKey || !trashSupported);
-  } else if (k === 'F2' && state.selected.length === 1 && !current.is_encrypted_dir && !current.in_container) {
+  } else if (k === 'F2' && state.selected.length === 1 && canRename(current)) {
     e.preventDefault();
-    nameDlg.value = { mode: 'rename', initial: current.real_name || current.name, path: current.path };
+    nameDlg.value = { mode: 'rename', initial: current.name, path: current.path };
   }
 }
 
