@@ -372,6 +372,11 @@ pub struct Remote {
     /// 解开需要本机凭据库里的密钥。配置文件本身被拷走也用不了。
     #[serde(default)]
     pub places: Vec<SavedPlace>,
+    /// 从列表移除、但登录态还留在本机的 Telegram 位置，用来加回来。
+    ///
+    /// 不记的话只剩一个 `telegram-session-pN.json`，不知道是谁的，也没有入口用它。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<SavedPlace>,
     /// 用户自己的 Telegram `api_id`；`None` 表示用内置那一份。
     ///
     /// # 为什么要给这个口子
@@ -478,6 +483,7 @@ impl Default for Remote {
             telegram_proxy_mode: String::from("system"),
             telegram_proxy: String::new(),
             places: Vec::new(),
+            detached: Vec::new(),
             // 默认用内置 api_id。填自己那一对是逃生口，不是常规配置
             telegram_api_id: None,
             telegram_api_hash: None,

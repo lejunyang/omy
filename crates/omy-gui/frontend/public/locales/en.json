@@ -826,6 +826,10 @@
     "about_build": "Build"
   },
   "rplace": {
+    "detached_title": "Telegram accounts you removed; their sign-in is still on this device:",
+    "reattach": "Add back",
+    "reattach_failed": "Could not add it back",
+    "erase_login": "Delete sign-in",
     "lock": "Lock",
     "title": "Remote locations",
     "new": "New remote location",

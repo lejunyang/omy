@@ -47,7 +47,7 @@ use crate::cmd::KdfProfile;
 use crate::password::{PasswordSource, read_password};
 
 use super::{
-    Ctx, PlacePasswordArgs, find_place, mutate_places, qrterm, resolve_place_password, rt,
+    Ctx, PlacePasswordArgs, find_place, mutate_places, mutate_remote, qrterm, resolve_place_password, rt,
 };
 
 /// Telegram 子命令。
@@ -61,6 +61,8 @@ pub enum Cmd {
     Logout(NameArgs),
     /// 从列表移除位置，但保留本机登录态（之后可重新加回而不必重登）
     Detach(NameArgs),
+    /// 把移除过的账号加回列表，不用重新登录；不带参数时列出能加回来的
+    Attach(AttachArgs),
     /// 从 Telegram Desktop 的 tdata 目录导入登录态
     #[command(subcommand)]
     Tdata(TdataCmd),
@@ -104,6 +106,13 @@ pub enum Cmd {
     Group(GroupArgs),
     /// 查看 Telegram 位置的本地会话状态（不联网）
     Status(StatusArgs),
+}
+
+/// `omy remote telegram attach [位置]`。
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// 位置 id（如 p1）或显示名
+    pub place: Option<String>,
 }
 
 /// `omy remote telegram login`（扫码）。
@@ -371,6 +380,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
         Cmd::Phone(a) => phone(ctx, a),
         Cmd::Logout(a) => logout(ctx, a),
         Cmd::Detach(a) => detach(ctx, a),
+        Cmd::Attach(a) => attach(ctx, a),
         Cmd::Tdata(c) => tdata(ctx, c),
         Cmd::ProxyStatus => proxy_status(ctx),
         Cmd::ProxySet(a) => proxy_set(ctx, a),
@@ -786,8 +796,8 @@ fn register_and_report(
     }
     let (id, duplicate) = {
         let mut chosen: Option<(String, bool)> = None;
-        mutate_places(ctx, |places| {
-            chosen = Some(register::fold_into_places(places, user_id, &label));
+        mutate_remote(ctx, |remote| {
+            chosen = Some(register::fold_into_places(remote, user_id, &label));
             Ok(())
         })?;
         chosen.expect("闭包必然给 chosen 赋值")
@@ -961,8 +971,8 @@ async fn run_tdata_import(
     // 3. 去重 + 分配 id。
     let (id, duplicate) = {
         let mut chosen: Option<(String, bool)> = None;
-        mutate_places(ctx, |places| {
-            chosen = Some(register::fold_into_places(places, user_id, &label));
+        mutate_remote(ctx, |remote| {
+            chosen = Some(register::fold_into_places(remote, user_id, &label));
             Ok(())
         })?;
         chosen.expect("闭包必然给 chosen 赋值")
@@ -1533,6 +1543,28 @@ fn logout(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     Ok(())
 }
 
+fn attach(ctx: &Ctx, a: &AttachArgs) -> Result<()> {
+    let detached = &ctx.cfg.remote.detached;
+    let Some(needle) = &a.place else {
+        let human = detached.iter().map(|p| format!("{}（{}）", p.id, p.name)).collect::<Vec<_>>();
+        let human = if human.is_empty() { String::from("没有移除过的账号") } else { human.join("\n") };
+        let rows: Vec<_> = detached.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        ctx.out.result(&human, &json!({ "detached": rows }));
+        return Ok(());
+    };
+    let mut hits = detached.iter().filter(|p| p.id == *needle || p.name == *needle);
+    let sp = match (hits.next(), hits.next()) {
+        (Some(sp), None) => sp,
+        (None, _) => bail!("没有移除过 {needle:?}（不带参数运行可以列出能加回来的）"),
+        _ => bail!("{needle:?} 对应好几个账号，请改用 id"),
+    };
+    mutate_remote(ctx, |remote| {
+        register::reattach(remote, &sp.id).map(|_| ()).ok_or_else(|| anyhow!("{} 刚刚被删除了", sp.id))
+    })?;
+    ctx.out.result(&format!("已加回位置 {}（{}）", sp.id, sp.name), &json!({ "id": sp.id }));
+    Ok(())
+}
+
 fn detach(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     let sp = require_telegram(ctx, &a.place)?;
     if !ctx.out.confirm(
@@ -1545,8 +1577,8 @@ fn detach(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     ) {
         bail!("已取消");
     }
-    mutate_places(ctx, |places| {
-        places.retain(|p| p.id != sp.id);
+    mutate_remote(ctx, |remote| {
+        register::detach(remote, &sp.id);
         Ok(())
     })?;
     ctx.out.result(

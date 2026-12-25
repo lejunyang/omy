@@ -355,10 +355,18 @@ fn mutate_places<F>(ctx: &Ctx, f: F) -> Result<()>
 where
     F: FnOnce(&mut Vec<SavedPlace>) -> Result<()>,
 {
+    mutate_remote(ctx, |remote| f(&mut remote.places))
+}
+
+/// 同 [`mutate_places`]，但也能改移除过的账号。
+fn mutate_remote<F>(ctx: &Ctx, f: F) -> Result<()>
+where
+    F: FnOnce(&mut omy_config::Remote) -> Result<()>,
+{
     match ctx.config_path {
-        Some(p) => Config::update_at(p, |fresh| f(&mut fresh.remote.places))
+        Some(p) => Config::update_at(p, |fresh| f(&mut fresh.remote))
             .with_context(|| format!("写回配置 {} 失败", p.display()))?,
-        None => Config::update(|fresh| f(&mut fresh.remote.places)).context("写回配置失败")?,
+        None => Config::update(|fresh| f(&mut fresh.remote)).context("写回配置失败")?,
     }
     Ok(())
 }
@@ -560,8 +568,13 @@ fn remove(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     ) {
         bail!("已取消");
     }
-    mutate_places(ctx, |places| {
-        places.retain(|p| p.id != sp.id);
+    mutate_remote(ctx, |remote| {
+        // Telegram 的登录态不在配置里，直接删掉记录的话它会没人认领地留在磁盘上
+        if sp.kind == "telegram" {
+            omy_remote::telegram::register::detach(remote, &sp.id);
+        } else {
+            remote.places.retain(|p| p.id != sp.id);
+        }
         Ok(())
     })?;
     let human = format!("已移除位置 {}（{}）", sp.id, sp.name);

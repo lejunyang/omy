@@ -318,3 +318,9 @@ export interface ExternalSyncSummary {
   conflicts: number;
   failed: number;
 }
+
+/** 从列表移除过、可以加回来的 Telegram 账号。 */
+export interface DetachedAccount {
+  id: string;
+  name: string;
+}

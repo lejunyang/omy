@@ -362,6 +362,8 @@ pub fn run() {
             telegram_cmds::telegram_api_id_reset,
             telegram_cmds::telegram_has_session,
             telegram_cmds::telegram_place_detach,
+            telegram_cmds::telegram_detached_list,
+            telegram_cmds::telegram_place_reattach,
             telegram_cmds::telegram_place_delete_account,
             telegram_cmds::telegram_place_rename,
             telegram_cmds::telegram_place_encrypted,

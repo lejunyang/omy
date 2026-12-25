@@ -34,7 +34,7 @@ use omy_remote::telegram::phonelogin::{PhoneEvent, PhoneSession};
 use omy_remote::telegram::qrlogin::{QrError, QrEvent, QrSession};
 use omy_remote::telegram::store::{FORWARD_PROTECTED, TelegramStore};
 use omy_remote::telegram::{
-    connect, proxy, resolve_app, resolve_proxy, session as tgsession, tdata, AppIdChoice,
+    connect, proxy, register, resolve_app, resolve_proxy, session as tgsession, tdata, AppIdChoice,
     ContextError, ForwardTarget,
 };
 use omy_remote::telegram::proxy::ConnCheck;
@@ -503,10 +503,58 @@ pub fn telegram_place_detach(
     reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
     place_id: String,
 ) {
+    // 先记下来再摘掉，之后才加得回来
+    if let Err(e) = omy_config::Config::update(|c| {
+        register::detach(&mut c.remote, &place_id);
+        Ok::<(), omy_config::Error>(())
+    }) {
+        eprintln!("[omy] 记录移除的账号失败：{e}");
+    }
     reg.remove(&place_id);
     // 立刻落盘，否则删掉的位置重启后又回来了
     if let Err(e) = reg.persist() {
         eprintln!("[omy] 保存远程位置失败：{e}");
+    }
+}
+
+/// 从列表移除过、可以加回来的账号。
+#[derive(Debug, serde::Serialize)]
+pub struct DetachedAccount {
+    pub id: String,
+    pub name: String,
+}
+
+/// 列出从列表移除过、登录态还在本机的账号。
+#[tauri::command]
+#[must_use]
+pub fn telegram_detached_list() -> Vec<DetachedAccount> {
+    let detached = omy_config::Config::load().map(|c| c.remote.detached).unwrap_or_default();
+    detached.into_iter().map(|p| DetachedAccount { id: p.id, name: p.name }).collect()
+}
+
+/// 把移除过的账号加回列表，不用重新登录。
+///
+/// # Errors
+///
+/// 没有这个账号，或写不了配置时返回。
+#[tauri::command]
+pub fn telegram_place_reattach(
+    reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
+    place_id: String,
+) -> CmdResult<()> {
+    reattach(&reg, &place_id)
+}
+
+fn reattach(reg: &crate::places::PlaceRegistry, place_id: &str) -> CmdResult<()> {
+    let mut back = None;
+    omy_config::Config::update(|c| {
+        back = register::reattach(&mut c.remote, place_id);
+        Ok::<(), omy_config::Error>(())
+    })
+    .map_err(|e| CmdError::with("config_write_failed", detail(&e.to_string())))?;
+    match back {
+        Some(sp) if reg.restore_telegram(&sp) => Ok(()),
+        _ => Err(CmdError::code("remote_no_such_place")),
     }
 }
 
@@ -537,6 +585,13 @@ pub fn telegram_place_delete_account(
     place_id: String,
 ) -> CmdResult<()> {
     reg.remove(&place_id);
+    // 从列表移除过的账号也能走到这里，一并划掉
+    if let Err(e) = omy_config::Config::update(|c| {
+        c.remote.detached.retain(|p| p.id != place_id);
+        Ok::<(), omy_config::Error>(())
+    }) {
+        eprintln!("[omy] 清除移除记录失败：{e}");
+    }
     if let Err(e) = reg.persist() {
         eprintln!("[omy] 保存远程位置失败：{e}");
     }
@@ -789,7 +844,14 @@ fn dedupe_target(
     exclude: Option<&str>,
 ) -> Option<String> {
     let uid = user_id?;
-    reg.find_telegram_by_user(uid, exclude)
+    if let Some(id) = reg.find_telegram_by_user(uid, exclude) {
+        return Some(id);
+    }
+    // 从列表移除过的同一个账号，加回来接着用
+    let remote = omy_config::Config::load().ok()?.remote;
+    let id = register::detached_of(&remote, user_id)?.id.clone();
+    reattach(reg, &id).ok()?;
+    Some(id)
 }
 
 /// 新的登录态放不进去：这个账号的位置设了密码，还没解锁。

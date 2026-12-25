@@ -826,6 +826,10 @@
     "about_build": "构建版本"
   },
   "rplace": {
+    "detached_title": "移除过的 Telegram 账号，登录态还在本机：",
+    "reattach": "加回来",
+    "reattach_failed": "没能加回来",
+    "erase_login": "删除登录态",
     "lock": "锁定",
     "title": "远程位置",
     "new": "新建远程位置",

@@ -391,7 +391,7 @@ Exit codes: 2 for usage errors; **3 for a wrong password on an encrypted Telegra
 | `list` | List registered locations (id, r/w, kind, name; never the password) |
 | `show <location>` | Show one location's connection info (no password) |
 | `add-webdav <name> --url <URL>` | Add a WebDAV location |
-| `remove <location>` | Remove a location (registration only; **cloud files untouched**, with a confirm) |
+| `remove <location>` | Remove a location (registration only; **cloud files untouched**, with a confirm). A Telegram location keeps its sign-in on this machine; `telegram attach` adds it back |
 | `rename <location> <new-name>` | Change the local display name only; the server is not touched |
 
 `add-webdav` options:
@@ -479,6 +479,7 @@ omy remote telegram <COMMAND>
 | `phone` | Phone number + code + two-step-password login |
 | `logout <location>` | Remove the location **and destroy** the local session (must log in again to use it) |
 | `detach <location>` | Remove from the list but **keep** the local session (can be re-added without logging in again) |
+| `attach [location]` | Add a removed account back without signing in again; without an argument, list the ones you can add back |
 | `tdata probe` | Probe common local tdata locations (read-only) |
 | `tdata check <dir>` | Check whether a directory looks like tdata (structure only, no decryption) |
 | `tdata import <dir>` | Import a session from desktop tdata: ask the server first, adopt only on success |

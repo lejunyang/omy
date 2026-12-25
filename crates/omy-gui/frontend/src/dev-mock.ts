@@ -219,6 +219,7 @@ export function installMockIpc(): void {
       case 'scan_directory': return [];
       case 'probe_one': return { is_encrypted: false };
       case 'remote_place_list': return remotePlaces;
+      case 'telegram_detached_list': return [{ id: 'p9', name: '旧账号' }];
       case 'virtual_places': return [{ id: 'v1', name: '精选合集', encrypted: false, unlocked: false }];
       case 'transfer_list': return transfers;
       case 'device_status': return { opened: true, paired_count: 2 };

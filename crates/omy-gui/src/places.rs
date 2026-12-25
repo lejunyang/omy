@@ -645,6 +645,52 @@ impl PlaceRegistry {
             .collect()
     }
 
+    /// 恢复成一个**未连接**的 Telegram 占位，返回是否成功。
+    pub fn restore_telegram(&self, sp: &omy_config::SavedPlace) -> bool {
+        let place = Arc::new(Place {
+            id: sp.id.clone(),
+            name: sp.name.clone(),
+            kind: sp.kind.clone(),
+            // 位置不再持有代理；旧配置里的 URL 仅作迁移遗留，直接忽略。
+            connected_proxy: None,
+            // 从配置带回 user id：老配置没有这个字段时为 None（见
+            // SavedPlace.user_id 的 serde default），重启后判重就少了
+            // 这一个账号，等它下次连接再补上
+            user_id: sp.user_id,
+            store: Arc::new(PlaceStore::from(TelegramStore::new())),
+        });
+        self.put(place)
+    }
+
+    /// 恢复一个 WebDAV 位置，返回存着的密码是不是没能打开；不是 WebDAV 或地址坏了
+    /// 时返回 `None`。
+    ///
+    /// 打不开密码的位置照样恢复，只是没有密码。
+    fn restore_webdav(&self, sp: &omy_config::SavedPlace, key: Option<&omy_secret::ProtectKey>) -> Option<bool> {
+        // 信封解析与密码解密在 placebook（与 CLI 同一份）
+        let (cfg, unopened) = saved_to_webdav(sp, key)?;
+        let store = WebDavStore::new(cfg).ok()?;
+        self.put(Arc::new(Place {
+            id: sp.id.clone(),
+            name: sp.name.clone(),
+            kind: sp.kind.clone(),
+            connected_proxy: None,
+            user_id: None, // WebDAV 无账号 user id
+            store: Arc::new(PlaceStore::from(store)),
+        }))
+        .then_some(unopened)
+    }
+
+    /// 按位置自己的 id 放进注册表。保留原 id：前端可能存了「上次打开的位置」。
+    fn put(&self, place: Arc<Place>) -> bool {
+        let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) else { return false };
+        let id = place.id.clone();
+        if m.insert(id.clone(), place).is_none() {
+            o.push(id);
+        }
+        true
+    }
+
     /// 从配置恢复已保存的位置。
     ///
     /// 解不开密码的位置**照样恢复**，只是没有密码：用户会看到这个位置
@@ -656,7 +702,7 @@ impl PlaceRegistry {
         //
         // 不推的话，这次运行发出的第一个 id 会从 1 开始，直接撞上恢复出来的
         // p1——而 p1 的 session 文件就在磁盘上，新账号会读到别人的登录态。
-        for sp in &cfg.places {
+        for sp in cfg.places.iter().chain(&cfg.detached) {
             if let Some(n) = Self::seq_of(&sp.id) {
                 self.bump_seq_to(n);
             }
@@ -681,57 +727,15 @@ impl PlaceRegistry {
             // 应用启动路径上——放这儿会让整个界面卡在启动那一刻，
             // 而用户看不出是在等网络。真正的连接推迟到用户点开它时。
             if sp.kind == "telegram" {
-                let place = Arc::new(Place {
-                    id: sp.id.clone(),
-                    name: sp.name.clone(),
-                    kind: sp.kind.clone(),
-                    // 位置不再持有代理；旧配置里的 URL 仅作迁移遗留，直接忽略。
-                    connected_proxy: None,
-                    // 从配置带回 user id：老配置没有这个字段时为 None（见
-                    // SavedPlace.user_id 的 serde default），重启后判重就少了
-                    // 这一个账号，等它下次连接再补上
-                    user_id: sp.user_id,
-                    store: Arc::new(PlaceStore::from(TelegramStore::new())),
-                });
-                if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) {
-                    if m.insert(sp.id.clone(), place).is_none() {
-                        o.push(sp.id.clone());
-                    }
-                    total += 1;
-                }
+                total += usize::from(self.restore_telegram(sp));
                 continue;
             }
 
-            // 信封解析与密码解密在 placebook（与 CLI 同一份）。解不开的位置
-            // 照样恢复，只是没有密码；有密文却解不开要单独计数——那与
-            // 「本来就是匿名位置」完全不同，界面给的提示也不同。
-            let Some((wcfg, need_relogin)) = saved_to_webdav(sp, key.as_ref()) else {
-                continue;
-            };
-            if need_relogin {
-                need_login += 1;
-            }
-
-            let Ok(store) = WebDavStore::new(wcfg) else {
-                // URL 坏了就跳过这一条，不要让整个恢复流程失败——
-                // 其余位置还是好的
-                continue;
-            };
-            let place = Arc::new(Place {
-                id: sp.id.clone(),
-                name: sp.name.clone(),
-                kind: sp.kind.clone(),
-                connected_proxy: None,
-                user_id: None, // WebDAV 无账号 user id
-                store: Arc::new(PlaceStore::from(store)),
-            });
-            if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) {
-                // 恢复时保留原 id：前端可能存了「上次打开的位置」
-                if m.insert(sp.id.clone(), place).is_none() {
-                    o.push(sp.id.clone());
-                }
-                total += 1;
-            }
+            // 有密文却解不开要单独计数——那与「本来就是匿名位置」完全不同，
+            // 界面给的提示也不同。
+            let Some(need_relogin) = self.restore_webdav(sp, key.as_ref()) else { continue };
+            total += 1;
+            need_login += usize::from(need_relogin);
         }
         (total, need_login)
     }

@@ -39,6 +39,7 @@ async function invoke<T = unknown>(command: string, args?: Record<string, unknow
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
+  DetachedAccount,
   DeviceKeyEnrollResult,
   ExternalConflict,
   ExternalKeep,
@@ -832,6 +833,12 @@ export const telegramHasSession = (placeId: any): Promise<any> => invoke('telegr
  * 界面上也分成两个入口——做成一个带开关的入口，少点一下就会走到
  * 破坏性更强的那一侧。 */
 export const telegramPlaceDetach = (placeId: any): Promise<any> => invoke('telegram_place_detach', { placeId });
+
+/** 从列表移除过、登录态还在本机的 Telegram 账号。 */
+export const telegramDetachedList = (): Promise<DetachedAccount[]> => invoke('telegram_detached_list');
+
+/** 把移除过的账号加回列表，不用重新登录。 */
+export const telegramPlaceReattach = (placeId: string): Promise<void> => invoke('telegram_place_reattach', { placeId });
 
 /** 删除账号：摘掉位置**并**删掉本机登录态，下次要重新扫码或导入 tdata。 */
 export const telegramPlaceDeleteAccount = (placeId: any): Promise<any> => invoke('telegram_place_delete_account', { placeId });

@@ -228,7 +228,7 @@ At the bottom of the sidebar's **Remote locations** section, click **New remote 
 After importing, omy and the desktop client **share a single sign-in session**, not two: signing out in the desktop client ends it in omy as well.
 :::
 
-The sign-in (which contains account credentials) is encrypted and stored on this machine. The key is held by the system credential store, and **omy never falls back to plain text** when that store is unavailable, at the cost of signing in again on every launch.
+The sign-in (which contains account credentials) is encrypted and stored on this machine. The key is held by the system credential store, and **omy never falls back to plain text** when that store is unavailable: the sign-in keeps working until you quit, and setting a password for the location (see below) saves it so that you only need that password next time. Without one, you sign in again on the next launch.
 
 **Encryption is off by default and optional.** Accounts without an omy password stay as they are and connect automatically as before. To add a layer of omy-password protection to a sensitive account, there are two entry points:
 
@@ -237,7 +237,7 @@ The sign-in (which contains account credentials) is encrypted and stored on this
 
 The key is the password you set. It shares the **same session key pool** as ordinary .omy files and other encrypted locations: omy remembers every encrypted vault it has seen (only the public salt and Argon2 parameters from the file header, never the password), so with the same password, unlocking a local file first or any one location first automatically unlocks all other same-password vaults and Telegram locations without retyping; the "N passwords unlocked" indicator counts distinct passwords.
 
-**Once encrypted**, the location shows as encrypted (with a lock badge). On a cold start, before you type the password, it shows as **locked** — you can see its name but can't enter, with a prompt to unlock first; after you enter the correct password you're in and it connects automatically. The name stays visible while locked. **Locations that are not encrypted are unaffected** and open directly.
+**Once encrypted**, the location shows as encrypted (with a lock badge). On a cold start, before you type the password, it shows as **locked** — you can see its name but can't enter, with a prompt to unlock first; after you enter the correct password you're in and it connects automatically. The name stays visible while locked. **Locations that are not encrypted are unaffected** and open directly. Signing in to the same account again keeps the password; if the location is still locked, omy asks you to open it first.
 
 ::: tip Most networks need a proxy
 Direct connections to Telegram's data centres fail on many networks. Telegram uses one **global proxy policy**, managed under **Settings → Remote locations → Telegram proxy**. Every account and every path—QR sign-in, phone sign-in, tdata import, browsing, downloads, uploads, remote copies, message reading, forwarding, and group creation—uses that same policy.
@@ -261,6 +261,8 @@ There are two ways to get rid of a Telegram location, and their consequences dif
 |---|---|---|
 | **Remove from list** (✕) | Kept on this machine | Add it back directly, no new QR code |
 | **Delete account** (🗑️) | Deleted as well | Scan a QR code or import tdata again |
+
+Accounts you removed are listed under **New remote location**: click **Add back**, or delete the sign-in for good there. Signing in to the same account again also reuses the original location.
 
 The latter cannot be undone, and says so before you confirm. Note also that **removing a location from the list does not delete files you kept permanently** — they still occupy disk space; clear them from the permanent list in Settings.
 
@@ -391,7 +393,7 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 | WebDAV location: add (with liveness probe) / list / show / rename / remove | ✅ | ✅ |
 | Telegram: QR-code login (terminal QR) | ✅ | ✅ |
 | Telegram: phone-number `phone`, import desktop `tdata` | ✅ | ✅ (wired, not tested against a real account) |
-| Telegram: detach (keep session) vs logout (destroy session) | ✅ | ✅ |
+| Telegram: detach (keep session) vs logout (destroy session), and attach to add it back | ✅ | ✅ |
 | Telegram: global proxy proxy-*, pre-login `check`, local `status` | ✅ | ✅ (`check` probes live) |
 | Telegram: custom app identity app-id-* (encrypted envelope) | ✅ | ✅ |
 | Telegram: per-place encrypt / unlock / lock / decrypt (offline) | ✅ | ✅ (offline) |

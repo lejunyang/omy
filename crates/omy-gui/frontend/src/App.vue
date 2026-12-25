@@ -216,6 +216,13 @@ async function onPlaceAdded(id) {
   await afterPlaceAdded(id);
 }
 
+/** 移除过的 Telegram 账号加回来了，直接进去。 */
+async function onTelegramReattached(id: string) {
+  showNewRemote.value = false;
+  state.placeBrowserOpen = true;
+  await afterPlaceAdded(id);
+}
+
 /** 统一新建入口选中一种位置类型后，进入对应的既有流程。 */
 async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'feishu' | 'virtual') {
   showNewRemote.value = false;
@@ -1748,6 +1755,7 @@ onBeforeUnmount(() => {
     v-if="showNewRemote"
     @cancel="showNewRemote = false"
     @pick="onNewRemotePick"
+    @reattached="onTelegramReattached"
   />
 
   <RemotePlaceDialog
