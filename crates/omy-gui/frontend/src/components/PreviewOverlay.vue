@@ -274,6 +274,7 @@ onBeforeUnmount(() => {
       <OmyVideoPlayer
         v-else-if="kind === 'video'"
         :src="src"
+        :no-timeline-preview="place"
         autoplay
         @error="onVideoError"
         @play="onVideoPlay"
