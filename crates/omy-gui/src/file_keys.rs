@@ -126,7 +126,7 @@ pub async fn file_key_access(state: State<'_, Shared>, req: AccessRequest, write
         let path = PathBuf::from(&req.path);
         let (salt, cipher, argon2, current) = if path.is_dir() {
             let blob = std::fs::read(path.join(omy_core::dirsidecar::KEYS_SIDECAR)).map_err(|_| CmdError::code("io_error"))?;
-            let fallback = omy_core::tree::find_any_file(&path).and_then(|p| omy_core::scan::read_header_area(&p).ok()).and_then(|h| omy_core::file::peek_header(&h).ok());
+            let fallback = crate::state::sample_header(&path);
             let (dk, cipher) = shared.open_directory(&blob, fallback.as_ref()).map_err(|_| CmdError::code("locked"))?;
             let (salt, argon2) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
                 let p = omy_core::dirsidecar::public_sidecar_params(&blob).map_err(|_| CmdError::code("corrupted"))?;

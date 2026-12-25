@@ -348,10 +348,8 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
         return;
     }
 
-    // v1 才需要样本文件；v2 边车自描述，空公钥目录也能直接打开。
-    let fallback = omy_core::tree::find_any_file(root)
-        .and_then(|sample| read_head(&sample, 4096).ok())
-        .and_then(|prefix| omy_core::file::peek_header(&prefix).ok());
+    // 整层共用的后备样本，只在某个子文件夹自己是空的时才用得上
+    let of_root = std::cell::LazyCell::new(|| crate::state::sample_header(root));
     for e in entries.iter_mut() {
         if e.is_encrypted_dir {
             let dir = Path::new(&e.path);
@@ -359,7 +357,11 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             else {
                 continue;
             };
-            let Ok((dk, cipher)) = state.open_directory(&blob, fallback.as_ref()) else {
+            // 样本要从这个文件夹里取。并排的两个加密文件夹各有各的盐，拿整层随便
+            // 一个文件去开的话，只有一个能显示真名，另一个密码正确也打不开。
+            // v2 边车自描述，用不到样本
+            let sample = crate::state::sample_header(dir).or_else(|| of_root.clone());
+            let Ok((dk, cipher)) = state.open_directory(&blob, sample.as_ref()) else {
                 continue;
             };
             // 超长名截断过时，完整密文在 .omy-name 里。它与 .omy-keys
@@ -393,15 +395,6 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             }
         }
     }
-}
-
-/// 只读文件开头若干字节。
-///
-/// `commands.rs` 与 `encrypt.rs` 里各有一份等价实现，它们是 `pub(self)` 的。
-/// 这里没有第四次复制的必要——若将来要统一，三处一起收进 `crate::util`
-/// 之类的地方，**改一处就要改三处**。
-fn read_head(p: &Path, n: usize) -> std::io::Result<Vec<u8>> {
-    omy_core::scan::read_prefix(p, n)
 }
 
 /// 读出一个加密文件在 TLV 里记的真实文件名。
@@ -784,6 +777,43 @@ mod tests {
         assert!(!looks_encrypted(".omy"));
         // 有 .omy 后缀但含非 base32 字符（用户自己建的目录）
         assert!(!looks_encrypted("MY-BACKUP.omy"));
+    }
+
+    /// 并排的两个加密文件夹，密码不同、盐也不同，都要能显示真名。
+    ///
+    /// 不这样会怎样：两个密码都输对了，仍有一个文件夹显示成一串乱码，
+    /// 点进去才知道是哪个。
+    #[test]
+    fn side_by_side_encrypted_folders_both_show_real_names() {
+        use omy_core::crypto::{Argon2Params, Kek};
+        let root = std::env::temp_dir().join(format!("omy-browse-two-trees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = std::sync::Arc::new(crate::state::AppState::new());
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut want = Vec::new();
+        for (n, name) in ["相册", "账本"].iter().enumerate() {
+            let src = root.join("src").join(name);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), b"a").unwrap();
+            let salt: [u8; 16] = core::array::from_fn(|i| u8::try_from(i + n * 16).unwrap());
+            let kek = Kek::from_password(name.as_bytes(), &salt, Argon2Params::INTERACTIVE).unwrap();
+            let opts = omy_core::file::EncryptOptions::default();
+            omy_core::tree::encrypt_tree(&src, &out, &[kek], &salt, &opts, None).unwrap();
+            state
+                .with_session(|s| s.unlock_password(name, &salt, name, Argon2Params::INTERACTIVE))
+                .unwrap()
+                .unwrap();
+            want.push((*name).to_owned());
+        }
+
+        let entries = list_dir(&out, &state).unwrap();
+        let mut got: Vec<String> = entries.into_iter().filter_map(|e| e.real_name).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

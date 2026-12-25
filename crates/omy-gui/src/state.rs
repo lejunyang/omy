@@ -146,6 +146,13 @@ impl FileEntry {
     }
 }
 
+/// 加密文件夹里任意一个文件的头部。旧版目录边车没记盐和算法，要靠它来补。
+pub fn sample_header(dir: &std::path::Path) -> Option<omy_core::header::FixedHeader> {
+    let sample = omy_core::tree::find_any_file(dir)?;
+    let head = omy_core::scan::read_header_area(&sample).ok()?;
+    omy_core::file::peek_header(&head).ok()
+}
+
 /// 用给定的密钥打开目录边车，见 [`AppState::open_directory`]。
 pub fn open_directory_with(keys: &SessionKeys, blob: &[u8], fallback: Option<&omy_core::header::FixedHeader>) -> omy_core::Result<(omy_core::dirsidecar::DirKey, omy_core::crypto::CipherId)> {
     let (salt, cipher) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {

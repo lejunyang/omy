@@ -235,7 +235,7 @@ pub async fn decrypt_paths(
 /// 整树还原共用核心，目录边车先认证，空公钥树也不依赖样本文件。
 fn restore_tree(keys: &omy_core::session::SessionKeys, src: &Path, req: &DecryptRequest) -> Result<RestoredItem, String> {
     let blob = std::fs::read(src.join(omy_core::dirsidecar::KEYS_SIDECAR)).map_err(|_| String::from("read_failed"))?;
-    let fallback = omy_core::tree::find_any_file(src).and_then(|p| omy_core::scan::read_header_area(&p).ok()).and_then(|head| omy_core::file::peek_header(&head).ok());
+    let fallback = crate::state::sample_header(src);
     let (dk, cipher) = crate::state::open_directory_with(keys, &blob, fallback.as_ref()).map_err(|_| String::from("locked"))?;
     let salt = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
         omy_core::dirsidecar::public_sidecar_params(&blob).map_err(|_| String::from("corrupted"))?.vault_salt
