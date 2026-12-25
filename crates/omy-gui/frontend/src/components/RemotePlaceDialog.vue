@@ -73,7 +73,7 @@ async function submit() {
     password.value = '';
     emit('added', id);
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'rplace.add_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('rplace.add_failed'));
   } finally {
     busy.value = false;
   }

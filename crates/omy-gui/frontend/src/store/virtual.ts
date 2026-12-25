@@ -34,7 +34,7 @@ export async function renameVirtualPlace(id, name) {
     await reloadRemotePlaces();
     setNotice(i18n.t('rplace.renamed'));
   } catch (e) {
-    state.error = i18n.te(api.errCode(e), 'errors.remote_failed');
+    state.error = i18n.te(api.errCode(e), i18n.te('remote_failed'));
   }
 }
 
@@ -87,7 +87,7 @@ export async function confirmVirtualEncrypt({ password }) {
     state.vEncryptFor = null;
     return true;
   } catch (e) {
-    state.error = i18n.te(api.errCode(e), 'errors.tg_encrypt_failed');
+    state.error = i18n.te(api.errCode(e), i18n.te('tg_encrypt_failed'));
     return false;
   } finally {
     state.vEncryptBusy = false;
@@ -121,7 +121,7 @@ export async function confirmVirtualUnlock(password) {
     if (api.errCode(e) === 'virtual_wrong_password') {
       state.vUnlockError = i18n.t('virtual.wrong_password');
     } else {
-      state.vUnlockError = i18n.te(api.errCode(e), 'errors.remote_failed');
+      state.vUnlockError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
     }
     return false;
   } finally {
@@ -173,7 +173,7 @@ export async function removeVirtualRefs(items) {
     try {
       if (await api.virtualRemoveRef(state.remotePlace, f.id)) n += 1;
     } catch (e) {
-      state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+      state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
     }
   }
   if (n) await reloadRemoteDir();
@@ -355,7 +355,7 @@ export async function pasteVirtualHere() {
       // 复制（非 cut）保留剪贴板，可继续粘贴到别处。
     }
   } catch (e) {
-    state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+    state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
   }
   if (added) {
     await reloadRemoteDir();
@@ -514,7 +514,7 @@ export async function confirmAddToVirtual(virtualPlaceId, folder) {
       });
       ok += 1;
     } catch (e) {
-      state.error = i18n.te(api.errCode(e), 'errors.remote_failed');
+      state.error = i18n.te(api.errCode(e), i18n.te('remote_failed'));
     }
   }
   state.addToVirtual = null;
@@ -528,6 +528,6 @@ export async function addVirtualFolder(name?: string | null) {
     await api.virtualAddFolder(state.remotePlace, state.remoteDir, name);
     await reloadRemoteDir();
   } catch (e) {
-    state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+    state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
   }
 }

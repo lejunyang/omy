@@ -154,7 +154,7 @@ export async function confirmTgEncrypt({ password, kdf_profile }) {
     state.tgEncryptFor = null;
     return true;
   } catch (e) {
-    setNotice(i18n.te(api.errCode(e), 'errors.tg_encrypt_failed'));
+    setNotice(i18n.te(api.errCode(e), i18n.te('tg_encrypt_failed')));
     return false;
   } finally {
     state.tgEncryptBusy = false;
@@ -180,11 +180,11 @@ export async function decryptTelegramPlace(id) {
         return true;
       } catch (e2) {
         // 失败走错误条：setNotice 是成功样式且 4 秒自动消失，用户可能根本没看到
-        state.error = i18n.te(api.errCode(e2), 'errors.tg_decrypt_failed');
+        state.error = i18n.te(api.errCode(e2), i18n.te('tg_decrypt_failed'));
         return false;
       }
     }
-    state.error = i18n.te(api.errCode(e), 'errors.tg_decrypt_failed');
+    state.error = i18n.te(api.errCode(e), i18n.te('tg_decrypt_failed'));
     return false;
   }
 }
@@ -228,7 +228,7 @@ export async function confirmTgUnlock(password) {
     // 密码错后端返回 tg_unlock_wrong；其余错误给通用提示
     state.tgUnlockError = api.errCode(e) === 'tg_unlock_wrong'
       ? i18n.t('rplace.unlock_wrong')
-      : i18n.te(api.errCode(e), 'errors.remote_failed');
+      : i18n.te(api.errCode(e), i18n.te('remote_failed'));
     return false;
   } finally {
     state.tgUnlockBusy = false;

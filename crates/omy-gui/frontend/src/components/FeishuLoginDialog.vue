@@ -73,7 +73,7 @@ async function checkApp() {
   } catch (e) {
     if (!disposed && seq === sequence) {
       if (api.errCode(e)==='feishu_app_check_expired') {appCheck.value=null;}
-      error.value=i18n.te(api.errCode(e),'feishu_failed');oauthDiagnostic.value=(e as {params?:{oauth_diagnostic?:FeishuOAuthDiagnostic}})?.params?.oauth_diagnostic || null;
+      error.value=i18n.te(api.errCode(e),i18n.te('feishu_failed'));oauthDiagnostic.value=(e as {params?:{oauth_diagnostic?:FeishuOAuthDiagnostic}})?.params?.oauth_diagnostic || null;
     }
   } finally {request.appSecret=''; if (seq===sequence) busy.value=false;}
 }
@@ -101,7 +101,7 @@ async function start() {
       started.value = null;
       permissionIssue.value = permissionIssueFrom(e);
       oauthDiagnostic.value = (e as { params?: { oauth_diagnostic?: FeishuOAuthDiagnostic } })?.params?.oauth_diagnostic || null;
-      error.value = permissionIssue.value ? '' : i18n.te(api.errCode(e), 'feishu_failed');
+      error.value = permissionIssue.value ? '' : i18n.te(api.errCode(e), i18n.te('feishu_failed'));
     }
   } finally {
     request.appSecret = '';

@@ -23,7 +23,7 @@ async function check() {
     const value = await api.feishuPermissionCheck(props.placeId);
     if (!disposed && seq === sequence) { report.value = value; issue.value = value.issue || props.issue || null; }
   } catch (e) {
-    if (!disposed && seq === sequence) { issue.value = permissionIssueFrom(e); error.value = issue.value ? '' : i18n.te(api.errCode(e), 'feishu_failed'); }
+    if (!disposed && seq === sequence) { issue.value = permissionIssueFrom(e); error.value = issue.value ? '' : i18n.te(api.errCode(e), i18n.te('feishu_failed')); }
   } finally { if (!disposed && seq === sequence) busy.value = false; }
 }
 onMounted(check);

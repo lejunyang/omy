@@ -396,7 +396,7 @@ async function onOpenPlace(f) {
       ? i18n.t('rplace.open_failed')
       : i18n.t('rplace.err_locked');
   } catch (e) {
-    state.error = i18n.te(api.errCode(e), 'rplace.open_failed');
+    state.error = i18n.te(api.errCode(e), i18n.t('rplace.open_failed'));
   }
 }
 

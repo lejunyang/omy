@@ -496,7 +496,7 @@ export async function runServerSearch() {
     if (seq !== searchSeq) return;
     state.searchResults = [];
     state.searchedQuery = '';
-    state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+    state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
   } finally {
     if (seq === searchSeq) state.searching = false;
   }

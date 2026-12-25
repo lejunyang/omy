@@ -164,7 +164,7 @@ export async function reloadVirtualDir() {
       promptVirtualUnlock(place);
     } else {
       state.remoteItems = [];
-      state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+      state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
     }
   } finally {
     if (seq === browseSeq) {
@@ -371,7 +371,7 @@ export async function reloadRemoteDir() {
       state.placeError = i18n.t('rplace.locked_hint');
     } else {
       // 用云盘视图自己的错误位，不弹底部全局条——那是给本地操作留的
-      state.placeError = i18n.te(api.errCode(e), 'errors.remote_failed');
+      state.placeError = i18n.te(api.errCode(e), i18n.te('remote_failed'));
     }
   } finally {
     // 只有仍是最新一次浏览时才清 busy（理由同 reloadVirtualDir）。
