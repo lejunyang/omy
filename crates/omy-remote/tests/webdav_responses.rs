@@ -283,16 +283,14 @@ async fn empty_and_overflow_ranges_do_not_send_requests() {
 /// 不这样会怎样：网络故障被当成允许写入；只允许 PUT 的服务器却亮起删除按钮。
 #[tokio::test]
 async fn options_capabilities_only_narrow_and_network_failure_is_visible() {
-    let f = fixture(
-        response(
-            200,
-            "Allow: get, propfind, PUT\r\nContent-Length: 0\r\n",
-            "",
-        ),
-        false,
-    )
+    let (store, task) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        let reply = response(200, "Allow: get, propfind, PUT\r\nContent-Length: 0\r\n", "");
+        let _ = socket.write_all(reply.as_bytes()).await;
+    })
     .await;
-    let caps = f.store.effective_capabilities("/").await.expect("有效能力");
+    let caps = store.effective_capabilities("/").await.expect("有效能力");
+    task.abort();
     assert!(caps.write && caps.range_read, "PUT 和已有读能力必须保留");
     assert!(
         !caps.delete && !caps.rename && !caps.create_dir && !caps.random_write,
@@ -529,4 +527,33 @@ async fn only_a_stalled_transfer_times_out() {
     for task in [a, b, c, d] {
         task.abort();
     }
+}
+
+/// 目录自己不列 PUT 时，要问「能不能在里面新建」才算数。
+///
+/// 不这样会怎样：Go 官方 WebDAV 库对已存在的目录不列 PUT，基于它的 AList、rclone
+/// 全被当成只读，界面上没有上传按钮。
+#[tokio::test]
+async fn a_directory_that_does_not_list_put_can_still_be_writable() {
+    // `inside` 是不存在的子路径的 Allow
+    let caps_with = async |inside: &'static str| {
+        let (store, task) = serving(move |mut socket| async move {
+            let head = request_head(&mut socket).await;
+            let allow = if head.contains(".omy-upload-probe") {
+                inside
+            } else {
+                "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
+            };
+            let reply = response(200, &format!("Allow: {allow}\r\nContent-Length: 0\r\n"), "");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        })
+        .await;
+        let caps = store.effective_capabilities("/dir").await.expect("能力");
+        task.abort();
+        caps
+    };
+    let go = caps_with("OPTIONS, LOCK, PUT, MKCOL").await;
+    assert!(go.write && go.create_dir && go.delete && go.rename, "{go:?}");
+    let readonly = caps_with("OPTIONS, PROPFIND").await;
+    assert!(!readonly.write && !readonly.create_dir, "{readonly:?}");
 }

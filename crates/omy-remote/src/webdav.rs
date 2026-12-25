@@ -477,6 +477,21 @@ impl WebDavStore {
             .collect()
     }
 
+    /// 目录里一个不存在的名字支持哪些方法。服务端没有说清时返回 `None`。
+    async fn creatable_in(
+        &self,
+        dir_id: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        // 用上传的临时名格式：即使服务端把它记进日志或缓存，也看得出是 omy 的
+        let probe = join(dir_id, &format!(".omy-upload-probe-{:x}", std::process::id()));
+        let mut req = self.http.request(reqwest::Method::OPTIONS, self.url_for(&probe));
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        Ok(if resp.status().is_success() { allowed_methods(&resp) } else { None })
+    }
+
     /// 把 HTTP 状态映射为分类错误。
     ///
     /// 界面对不同原因的处理完全不同：401 要弹登录，429 要退避重试，
@@ -529,18 +544,25 @@ impl RemoteStore for WebDavStore {
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), dir_id));
         }
-        let Some(allow) = resp.headers().get(ALLOW).and_then(|v| v.to_str().ok()) else {
+        let Some(allowed) = allowed_methods(&resp) else {
             return Ok(upper);
         };
-        let methods: std::collections::HashSet<_> = allow
-            .split(',')
-            .map(|m| m.trim().to_ascii_uppercase())
-            .collect();
+        // 目录自己列不出 PUT 与 MKCOL 很正常：对一个已经存在的目录，这两个方法
+        // 本来就不适用，Go 官方 WebDAV 库（AList、rclone 等都基于它）就不列。
+        // 真正要问的是「能不能在里面新建」，所以再问一个不存在的子路径
+        let creatable = if allowed.contains("PUT") && allowed.contains("MKCOL") {
+            None
+        } else {
+            self.creatable_in(dir_id).await?
+        };
+        let can = |method: &str| {
+            allowed.contains(method) || creatable.as_ref().is_some_and(|m| m.contains(method))
+        };
         Ok(Capabilities {
-            write: upper.write && methods.contains("PUT"),
-            delete: upper.delete && methods.contains("DELETE"),
-            rename: upper.rename && methods.contains("MOVE"),
-            create_dir: upper.create_dir && methods.contains("MKCOL"),
+            write: upper.write && can("PUT"),
+            delete: upper.delete && can("DELETE"),
+            rename: upper.rename && can("MOVE"),
+            create_dir: upper.create_dir && can("MKCOL"),
             ..upper
         })
     }
@@ -759,6 +781,12 @@ impl RemoteStore for WebDavStore {
             media_tab: None,
         })
     }
+}
+
+/// `Allow` 头列出的方法，统一成大写。
+fn allowed_methods(resp: &reqwest::Response) -> Option<std::collections::HashSet<String>> {
+    let allow = resp.headers().get(ALLOW)?.to_str().ok()?;
+    Some(allow.split(',').map(|m| m.trim().to_ascii_uppercase()).collect())
 }
 
 /// 响应里的版本标识：优先 ETag，没有就用 Last-Modified，都没有则为 `None`。
