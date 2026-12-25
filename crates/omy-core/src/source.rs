@@ -391,6 +391,46 @@ pub fn decrypt_to_sink<S: BlockSource + ?Sized>(
     Ok(done)
 }
 
+/// 尽量多地还原一个残缺的文件：读不出来的块用零字节填上，返回这些明文区间。
+///
+/// 填零而不是跳过：后面内容的位置不能变，视频容器的索引、数据库的页都是按
+/// 偏移找数据的。残缺的内容必然对不上内容哈希，所以这里不校验它；每一块仍各自
+/// 经过认证，写出来的非零内容都是可信的。
+///
+/// # Errors
+///
+/// `sink` 报错，或压缩索引打不开时返回。
+pub fn decrypt_salvage<S: BlockSource + ?Sized>(
+    src: &S,
+    opened: &OpenedFile,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<Vec<(u64, u64)>> {
+    let total = opened.header.plaintext_size;
+    let chunk = u64::from(opened.header.chunk_size).max(1);
+    let mut lost: Vec<(u64, u64)> = Vec::new();
+    let mut done = 0u64;
+    while done < total {
+        let n = total.saturating_sub(done).min(chunk);
+        let plain = read_source_range(src, opened, done, n)
+            .ok()
+            .filter(|b| b.len() as u64 == n);
+        match plain {
+            Some(b) => sink(&b)?,
+            None => {
+                sink(&vec![0u8; usize::try_from(n).unwrap_or(0)])?;
+                match lost.last_mut() {
+                    Some((at, len)) if at.saturating_add(*len) == done => {
+                        *len = len.saturating_add(n);
+                    }
+                    _ => lost.push((done, n)),
+                }
+            }
+        }
+        done = done.saturating_add(n);
+    }
+    Ok(lost)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
