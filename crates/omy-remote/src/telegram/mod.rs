@@ -45,6 +45,7 @@ pub mod appid_store;
 pub mod auth;
 pub mod connect;
 pub mod context;
+mod dc;
 pub mod device;
 pub mod login;
 pub mod phonelogin;
