@@ -297,6 +297,7 @@ pub struct ConvertResult {
 /// - `unknown_file`：token 未登记
 /// - `ffmpeg_unavailable` / `encoder_unavailable`：能力不足
 /// - `bad_container`：容器名不认得
+/// - `convert_probe_failed`：读不出源文件里有哪些音轨和字幕
 /// - `convert_failed`：FFmpeg 失败
 #[tauri::command]
 pub async fn convert_video(
@@ -341,14 +342,13 @@ pub async fn convert_video(
         // 音轨与字幕的计划都要按**实际的**源文件算，不能信前端传过来的：
         // 对话框开着的时候文件可能被替换，而更常见的是前端的判断本来就
         // 和后端不一致。一次探测同时拿两样，不要探两遍
-        let probed = omy_media::probe::probe(omy_media::probe::Source::Path(&src)).ok();
-        let audio_codec = probed
-            .as_ref()
-            .and_then(|i| i.audio.first().map(|a| a.codec.clone()));
-        let sub_codecs: Vec<String> = probed
-            .as_ref()
-            .map(|i| i.subtitles.iter().map(|s| s.codec.clone()).collect())
-            .unwrap_or_default();
+        //
+        // 探测失败就不转。当成「没有音轨、没有字幕」接着转的话，它们会被悄悄丢掉，
+        // 用户往往在删了原片之后才发现
+        let probed = omy_media::probe::probe(omy_media::probe::Source::Path(&src))
+            .map_err(|_| CmdError::code("convert_probe_failed"))?;
+        let audio_codec = probed.audio.first().map(|a| a.codec.clone());
+        let sub_codecs: Vec<String> = probed.subtitles.iter().map(|s| s.codec.clone()).collect();
 
         let plan = omy_media::convert::plan_audio(
             container,

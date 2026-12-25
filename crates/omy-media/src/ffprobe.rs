@@ -28,6 +28,14 @@ const DIAG_LIMIT: usize = 2048;
 /// （`docs/research/04-media-playback.md` §14 要求「超时强杀」）。
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 经管道喂数据给 ffmpeg 的时限。管道不能跳转，抽中间某一帧要从头解码到那里，
+/// 长视频几十秒都正常，不能用探测的时限。
+const PIPED_FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 诊断输出最多留多少字节，其余读掉丢弃。损坏的录像每一帧都报错，几小时下来
+/// 能有几百 MB。
+const DIAG_KEEP: u64 = 64 * 1024;
+
 /// Windows 上不给子进程建控制台窗口。
 ///
 /// GUI 程序（没有附着的控制台）启动一个控制台子进程时，Windows 会**新建
@@ -295,11 +303,6 @@ fn truncate_diag(bytes: &[u8]) -> String {
 
 /// 以管道方式运行工具：把 `input` 喂给 stdin，收集 stdout。
 ///
-/// # 死锁防护
-///
-/// 写 stdin 在独立线程进行，主线程并发读 stdout。若串行执行，
-/// 子进程 stdout 缓冲满后会阻塞，而我们还在写 stdin，双方互等。
-///
 /// # 管道断开不是错误
 ///
 /// ffprobe 读到足够的头部信息后会**主动关闭 stdin**，此时写入端得到
@@ -311,38 +314,13 @@ fn truncate_diag(bytes: &[u8]) -> String {
 /// 工具不存在、进程启动失败或超时时返回错误。
 pub fn run_piped(tool: Tool, args: &[&str], input: Vec<u8>) -> Result<Output> {
     let exe = tool_path(tool).ok_or_else(|| unavailable(tool))?;
-
-    let mut child = command_for(exe)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| MediaError::MalformedOutput {
-            reason: "无法取得子进程 stdin".to_owned(),
-        })?;
-
-    // 独立线程喂数据，避免与读 stdout 相互阻塞
-    let writer = std::thread::spawn(move || {
-        // BrokenPipe 是预期结果，不向上传播
-        let _ = stdin.write_all(&input);
-        let _ = stdin.flush();
-        drop(stdin);
-    });
-
-    let out = child.wait_with_output()?;
-    // 忽略写线程的 panic：它唯一可能的失败是管道断开，已在上面吞掉
-    let _ = writer.join();
-
-    Ok(Output {
-        stdout: out.stdout,
-        stderr: truncate_diag(&out.stderr),
-        code: out.status.code(),
-    })
+    let mut cmd = command_for(exe);
+    cmd.args(args);
+    let limit = match tool {
+        Tool::Ffprobe => DEFAULT_TIMEOUT,
+        Tool::Ffmpeg => PIPED_FFMPEG_TIMEOUT,
+    };
+    supervise(cmd, Some(input), limit, None)
 }
 
 /// 以文件路径方式运行工具，带超时。
@@ -373,46 +351,85 @@ pub fn run_cancellable(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Output> {
     let exe = tool_path(tool).ok_or_else(|| unavailable(tool))?;
-    let limit = timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let mut cmd = command_for(exe);
+    cmd.args(args);
+    supervise(cmd, None, timeout.unwrap_or(DEFAULT_TIMEOUT), cancel)
+}
 
-    let mut child = command_for(exe)
-        .args(args)
-        .stdin(Stdio::null())
+/// 启动子进程并看着它结束：喂输入、收输出、到时限或被取消时强杀。
+///
+/// # 三根管道各用一个线程
+///
+/// 管道只能缓冲几十 KB。任何一根没人伺候，子进程写满后就停在那里等，而我们在等它
+/// 结束，双方互等：损坏的录像报错一多，转换会一直转到时限才失败。
+fn supervise(
+    mut cmd: Command,
+    input: Option<Vec<u8>>,
+    limit: std::time::Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Output> {
+    let mut child = cmd
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // 轮询等待而非直接 wait：需要能在超时后强杀。
-    // 恶意文件可能让 FFmpeg 陷入极长解析。
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(_status) => break,
-            None => {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MediaError::Cancelled);
-                }
-                if start.elapsed() >= limit {
-                    // 超时必须强杀，否则子进程会一直占着 CPU
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MediaError::ProbeFailed {
-                        code: None,
-                        stderr: format!("超过 {} 秒未完成，已强制终止", limit.as_secs()),
-                    });
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // BrokenPipe 是预期结果，不向上传播，见 run_piped
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
     }
+    let stdout = child.stdout.take().map(|r| drain(r, u64::MAX));
+    let stderr = child.stderr.take().map(|r| drain(r, DIAG_KEEP));
 
-    let out = child.wait_with_output()?;
+    let start = std::time::Instant::now();
+    // 刚开始看得勤一点：探测往往几十毫秒就结束，批量加密时不该每个文件都多等
+    let mut nap = std::time::Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let failure = if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            MediaError::Cancelled
+        } else if start.elapsed() >= limit {
+            MediaError::ProbeFailed {
+                code: None,
+                stderr: format!("超过 {} 秒未完成，已强制终止", limit.as_secs()),
+            }
+        } else {
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            continue;
+        };
+        // 必须强杀，否则子进程会一直占着 CPU
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failure);
+    };
+
+    let collect = |t: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        t.and_then(|t| t.join().ok()).unwrap_or_default()
+    };
     Ok(Output {
-        stdout: out.stdout,
-        stderr: truncate_diag(&out.stderr),
-        code: out.status.code(),
+        stdout: collect(stdout),
+        stderr: truncate_diag(&collect(stderr)),
+        code: status.code(),
+    })
+}
+
+/// 在独立线程里读完一根管道，留下前 `keep` 字节。
+fn drain(
+    mut pipe: impl std::io::Read + Send + 'static,
+    keep: u64,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut kept = Vec::new();
+        let _ = (&mut pipe).take(keep).read_to_end(&mut kept);
+        // 留够了也要继续读掉，停下来子进程就卡住了
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        kept
     })
 }
 
@@ -424,6 +441,57 @@ mod tests {
     fn tool_stems_are_correct() {
         assert_eq!(Tool::Ffprobe.stem(), "ffprobe");
         assert_eq!(Tool::Ffmpeg.stem(), "ffmpeg");
+    }
+
+    /// 不是测试，是下面两个用例的子进程：把测试程序自己当成「外部工具」来跑，
+    /// 这样不装 FFmpeg 也能测。
+    #[test]
+    fn child_process() {
+        match std::env::var("OMY_TEST_CHILD").as_deref() {
+            Ok("chatty") => {
+                let noise = "x".repeat(400_000);
+                eprintln!("{noise}");
+                println!("{noise}");
+            }
+            Ok("stuck") => std::thread::sleep(std::time::Duration::from_secs(60)),
+            _ => {}
+        }
+    }
+
+    fn child(role: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().expect("测试程序"));
+        cmd.args(["--exact", "ffprobe::tests::child_process", "--nocapture"])
+            .env("OMY_TEST_CHILD", role);
+        cmd
+    }
+
+    /// 输出再多也能正常结束，两根管道都一样。
+    ///
+    /// 不这样会怎样：压缩有损坏的录像时一直转圈，到 4 小时上限才失败；内嵌很多
+    /// 字体的 MKV 探测失败，转换后字幕全丢。
+    #[test]
+    fn a_talkative_child_does_not_deadlock() {
+        for input in [None, Some(vec![0u8; 400_000])] {
+            let limit = std::time::Duration::from_secs(30);
+            let out = supervise(child("chatty"), input, limit, None).expect("应当正常结束");
+            assert!(out.success());
+            assert!(out.stdout.len() > 400_000, "标准输出一个字节都不能少");
+            assert!(out.stderr.contains("已截断"), "诊断只留一部分");
+        }
+    }
+
+    /// 卡住的子进程到时限就杀掉，喂了输入的也一样。
+    ///
+    /// 不这样会怎样：一个损坏的视频让加密永远停在那里。
+    #[test]
+    fn a_stuck_child_is_killed_at_the_limit() {
+        for input in [None, Some(vec![0u8; 400_000])] {
+            let start = std::time::Instant::now();
+            let limit = std::time::Duration::from_millis(300);
+            let r = supervise(child("stuck"), input, limit, None);
+            assert!(matches!(r, Err(MediaError::ProbeFailed { code: None, .. })), "{r:?}");
+            assert!(start.elapsed().as_secs() < 20);
+        }
     }
 
     #[test]

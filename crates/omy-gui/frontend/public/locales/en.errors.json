@@ -9,6 +9,7 @@
   "feishu_token_type": "This version does not support the app's DPoP authorization method.",
   "feishu_write_scope": "Feishu did not grant Drive write access. Enable drive:drive in your app and authorize again.",
   "feishu_open_failed": "Could not open a browser. Copy and open the authorization link manually.",
+  "convert_probe_failed": "Couldn't read which audio and subtitle tracks this video has, so it was not converted — they might have been dropped silently. The file may be damaged",
   "file_key_not_found": "File key not found",
   "file_key_public_only": "This entry has a public key only; no private key can be loaded",
   "file_key_invalid_backup": "The private-key backup or saved key is invalid",

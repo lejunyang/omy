@@ -9,6 +9,7 @@
   "feishu_token_type": "当前版本暂不支持此应用的 DPoP 授权方式",
   "feishu_write_scope": "飞书未授予云盘写入权限，请在自建应用开通 drive:drive 后重新授权",
   "feishu_open_failed": "无法打开浏览器，请复制授权链接自行打开",
+  "convert_probe_failed": "读不出这个视频里有哪些音轨和字幕，所以没有转换，以免把它们悄悄丢掉。文件可能已损坏",
   "file_key_not_found": "找不到这把文件密钥",
   "file_key_public_only": "这条记录只有公钥，无法装入私钥",
   "file_key_invalid_backup": "私钥备份或已保存的密钥无效",
