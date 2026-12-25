@@ -373,11 +373,11 @@ export async function manageKey(req) {
     // `state.selected = []`，放在前面会被清掉。表现是改完密码一项都没选中，
     // 而列表里的名字又变了，用户会以为操作对象弄错了
     if (moved) state.selected = [r.new_path];
-    setNotice(
-      r.is_tree
-        ? i18n.t('keymgmt.done_tree', { n: r.files_changed })
-        : i18n.t(`keymgmt.done_${r.action}`),
-    );
+    const done = r.is_tree
+      ? i18n.t('keymgmt.done_tree', { n: r.files_changed })
+      : i18n.t(`keymgmt.done_${r.action}`);
+    // 恢复码失效时用户看不出任何异样，要等到真忘了密码那天才发现，所以现在就说
+    setNotice(r.recovery_at_risk ? `${done} ${i18n.t('keymgmt.recovery_at_risk')}` : done);
     return r;
   } catch (e) {
     // 部分失败要说清是哪些文件。i18n.te() 只按码取文案、不做插值，

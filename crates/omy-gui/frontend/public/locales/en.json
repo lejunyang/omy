@@ -614,6 +614,7 @@
     "tree_reencrypt_warning": "Every file in this tree will be rewritten; this takes time proportional to the total data size. Afterwards the old file keys are useless — but copies that already left your machine are separate ciphertext and still open with the password they had.",
     "done_tree_rotate": "Re-encrypted {{n}} files",
     "retry_failed": "Retry these {{n}} file(s)",
+    "recovery_at_risk": "If you had a recovery code it may no longer work. Generate a new one and keep it safe.",
     "done_retry": "Completed {{n}} file(s)",
     "slots_title": "Passwords on this file",
     "slots_deniable": "This file uses deniable mode, so the number of passwords is not visible. You can only keep the current password and clear the rest, not remove one specific password.",

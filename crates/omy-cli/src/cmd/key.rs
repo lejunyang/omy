@@ -1564,13 +1564,6 @@ fn modify_tree(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
     let old = read_password(&src, t("prompt.password"), false)?;
     let old_kek = Kek::from_password(&old, &h.vault_salt, h.argon2_params())?;
 
-    // 尽早验密码：让用户白输一遍新密码再报「旧密码不对」是很糟的体验。
-    // 拿样本文件试，成本是一次小文件读取
-    let sample_data = omy_core::scan::read_header_area(&sample)
-        .with_context(|| format!("读取 {} 失败", sample.display()))?;
-    omy_core::file::open(&sample_data, &[old_kek.duplicate()])
-        .context("现有密码不正确（用树里的一个文件验证过）")?;
-
     if !op.accepts_new_password()
         && (a.new_password_file.is_some() || a.new_password_env.is_some())
     {
@@ -1596,9 +1589,10 @@ fn modify_tree(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
         None
     };
 
-    // 在 new_kek 被移进 keep 之前先记下来：轮换可以不换密码，
-    // 提示的措辞和要不要预告目录改名都取决于这一点
-    let changing_password = new_kek.is_some();
+    // 改之前先验密码，免得等到一半才报「密码不对」
+    omy_core::tree::verify_tree_password(&a.file, &old_kek, new_kek.as_ref(), &h.vault_salt, h.cipher_id)
+        .context("现有密码打不开这个文件夹")?;
+
     let keep: Vec<Kek> = match op {
         Op::Change => match new_kek {
             Some(k) => vec![k],
@@ -1630,15 +1624,13 @@ fn modify_tree(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
              本操作对它无能为力——它仍可用旧密码打开。",
         );
     }
-    if changing_password {
-        ctx.out.warn("修改后，原密码将无法再打开这棵树里的任何文件。");
-        // 目录名会变这件事必须提前说：用户回到文件管理器发现文件夹
-        // 「不见了」是很吓人的，而它只是改了名
-        ctx.out
-            .warn("目录名由密码派生，换密码后整棵树的目录名都会变（内容不变）。");
-    } else {
-        // 不换密码时目录名不变，得说清楚，否则用户会怀疑操作没生效
-        ctx.out.warn("密码不变，所以目录名保持原样，只有文件内容被重新加密。");
+    match op {
+        Op::Change => ctx.out.warn("修改后，原密码将无法再打开这个文件夹。文件夹的名字不变。"),
+        Op::Remove => ctx.out.warn(
+            "除当前密码之外的其它密码都会失效，**包括你可能设过的恢复码**。",
+        ),
+        Op::Reencrypt => ctx.out.warn("除保留密码之外的其它密码都会失效，包括恢复码。"),
+        Op::Add => {}
     }
     if !ctx.out.confirm(t("prompt.confirm"), ctx.assume_yes) {
         ctx.out.info(t("msg.cancelled"));
@@ -1679,26 +1671,30 @@ fn modify_tree(ctx: &Ctx<'_>, a: &SlotArgs, op: Op) -> Result<()> {
         for (p, err) in &rep.failed {
             ctx.out.warn(&format!("  {} : {}", p.display(), err));
         }
-        // 建议「逐个补」而不是「重跑整棵树」：重跑会拿旧密码去开已经改成
-        // 新密码的文件，报一堆假失败，用户分不清哪些是真问题；轮换时还要把
-        // 已处理过的文件再读写一遍。上面打印的路径在改名之后仍然有效，
-        // 可以直接复制粘贴
         bail!(
             "{} 个文件已改，{} 个失败。失败的那些文件没有被改动，旧密码依然有效。\n\
-             对上面列出的每个路径单独执行一次本命令即可补齐（路径已是改名后的新位置）。",
+             处理好上面列出的问题后，用同样的新旧密码再执行一次即可补齐，\
+             已经改好的会自动跳过。",
             rep.changed,
             rep.failed.len()
         );
     }
 
+    if rep.may_have_evicted {
+        ctx.out.warn(
+            "新密码占用的槽位上原本可能挂着别的密码（如恢复码），若有则已失效。\
+             如果这个文件夹设过恢复码，请重新生成并妥善保存。",
+        );
+    }
     let mut human = format!(
-        "{} 完成\n目录        {}\n改写文件    {}\n重命名目录  {}\n新路径      {}",
+        "{} 完成\n目录        {}\n改写文件    {}",
         op.name(),
         a.file.display(),
         rep.changed,
-        rep.dirs_renamed,
-        rep.root.display()
     );
+    if rep.already > 0 {
+        human.push_str(&format!("\n此前已改好  {}", rep.already));
+    }
     if rep.payload_rewritten {
         human.push_str(&format!("\n重写明文    {} 字节", rep.bytes_rewritten));
     }

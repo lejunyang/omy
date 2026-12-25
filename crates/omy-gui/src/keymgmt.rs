@@ -93,6 +93,11 @@ pub struct KeyOutcome {
     pub new_path: String,
     /// 树形时改写的文件数。
     pub files_changed: usize,
+    /// 这次操作可能让恢复码或别的密码失效了，界面要提醒用户重新生成恢复码。
+    ///
+    /// 可否认模式下没有办法探测哪个槽是空的，新钥匙只能赌一个；重新加密则换掉了
+    /// 文件密钥，没有给出来的钥匙一律作废。只能说「可能」：有没有恢复码我们不知道。
+    pub recovery_at_risk: bool,
 }
 
 /// 给一个已加密文件增删改密码。
@@ -474,7 +479,7 @@ fn run(
     let next = derive_optional(&req.next, &header.vault_salt, params)?;
     let keep = action.keep(&current, next);
 
-    let slot_used = if action.rewrites_payload() {
+    let (slot_used, recovery_at_risk) = if action.rewrites_payload() {
         // 进度条上显示文件名，让用户知道在处理哪个文件。
         // 取磁盘名而不是解出来的原名：这一步还没解密，而且用户是在列表里
         // 按显示名选中它的
@@ -482,9 +487,9 @@ fn run(
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let mut tick = progress_cb(app, &shown);
-        omy_core::reencrypt::rotate_file(path, &[current], &keep, Some(&mut tick))
-            .map_err(map_core_err)?
-            .slot_used
+        let out = omy_core::reencrypt::rotate_file(path, &[current], &keep, Some(&mut tick))
+            .map_err(map_core_err)?;
+        (out.slot_used, true)
     } else if header.has_flag(omy_core::header::flags::SLOT_DIRECTORY) {
         // 这里再开一次只是用 FEK 解头部，不含 Argon2，开销可忽略；
         // 换来的是不必把 OpenedFile 从上面一路传下来
@@ -492,7 +497,7 @@ fn run(
             .map_err(|_| CmdError::code("wrong_password"))?;
         let out = managed_rewrite(&data, &opened, &current, &keep, action, req.slot_index)?;
         write_head(path, &out.bytes, &keep)?;
-        out.slot_used
+        (out.slot_used, out.may_have_evicted)
     } else {
         // 可否认模式收到 slot_index 要如实拒绝，不能悄悄忽略：
         // 用户以为删掉的是某一个，实际做的是「清掉其余全部」
@@ -502,7 +507,7 @@ fn run(
         let out = omy_core::keyslot::rewrite_slots(&data, &[current], &keep, action.other_slots())
             .map_err(map_core_err)?;
         write_head(path, &out.bytes, &keep)?;
-        out.slot_used
+        (out.slot_used, out.may_have_evicted)
     };
 
     // 把改动后仍然有效的密码装进会话，否则列表会把这个文件显示成
@@ -533,6 +538,7 @@ fn run(
         is_tree: false,
         new_path: req.path.clone(),
         files_changed: 1,
+        recovery_at_risk,
     })
 }
 
@@ -571,8 +577,10 @@ fn run_tree(
     let params = header.argon2_params();
 
     let current = derive(&req.current, &header.vault_salt, params)?;
+    let next = derive_optional(&req.next, &header.vault_salt, params)?;
     // 尽早验密码：让用户等完整棵树才被告知「密码不对」是很糟的体验
-    omy_core::file::open(&head, &[current.duplicate()]).map_err(map_core_err)?;
+    omy_core::tree::verify_tree_password(path, &current, next.as_ref(), &header.vault_salt, header.cipher_id)
+        .map_err(map_core_err)?;
 
     // 可管理模式下的精确删除：从边车与每个文件里清掉指定那一个槽，不动其它
     if let Some(slot) = req.slot_index {
@@ -613,6 +621,7 @@ fn run_tree(
             // 精确删除不改目录名：它由随机 DK 加密，与密码无关
             new_path: path.display().to_string(),
             files_changed: rep.changed,
+            recovery_at_risk: false,
         });
     }
 
@@ -620,7 +629,6 @@ fn run_tree(
     // 这时 keep 就是当前密码本身
     let rotate = action.rewrites_payload();
     let changing_password = !req.next.is_empty();
-    let next = derive_optional(&req.next, &header.vault_salt, params)?;
 
     // 只有轮换才发进度：change 是秒级的，发事件纯属噪音
     let mut tick = progress_tree(app);
@@ -670,6 +678,7 @@ fn run_tree(
         is_tree: true,
         new_path: rep.root.to_string_lossy().into_owned(),
         files_changed: rep.changed,
+        recovery_at_risk: rep.may_have_evicted || rep.payload_rewritten,
     })
 }
 
@@ -841,6 +850,7 @@ fn run_retry(
         // 定位当前树，空串会被当成「路径失效」
         new_path: req.root.clone(),
         files_changed: rep.changed,
+        recovery_at_risk: rep.may_have_evicted || rep.payload_rewritten,
     })
 }
 
@@ -1234,9 +1244,7 @@ fn run_recovery_tree(
 
     Ok(RecoveryOutcome {
         words: code.to_words().into_iter().map(str::to_owned).collect(),
-        // 树形走 rekey_tree，它不返回 may_have_evicted——整棵树统一改写，
-        // 不存在单文件那种「槽位下标撞车」的情形
-        may_have_evicted: false,
+        may_have_evicted: rep.may_have_evicted,
     })
 }
 

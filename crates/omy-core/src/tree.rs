@@ -957,6 +957,12 @@ fn header_parses(path: &Path) -> bool {
 pub struct RekeyReport {
     /// 成功改写的文件数。
     pub changed: usize,
+    /// 早就改好、这次跳过的文件数。上次改到一半断电或被结束，用同样的新旧密码
+    /// 再做一次就会遇到它们。
+    pub already: usize,
+    /// 新钥匙可能顶掉了某个文件上的恢复码或别的密码，
+    /// 见 [`crate::keyslot::RewriteOutcome::may_have_evicted`]。
+    pub may_have_evicted: bool,
     /// 重新加密了名字的目录数（含根目录）。
     pub dirs_renamed: usize,
     /// 改密码后这棵树的根路径。
@@ -978,6 +984,18 @@ pub struct RekeyReport {
 }
 
 impl RekeyReport {
+    fn record(&mut self, path: &Path, result: core::result::Result<Rekeyed, String>) {
+        match result {
+            Ok(Rekeyed::Done { written, may_have_evicted }) => {
+                self.changed = self.changed.saturating_add(1);
+                self.bytes_rewritten = self.bytes_rewritten.saturating_add(written);
+                self.may_have_evicted |= may_have_evicted;
+            }
+            Ok(Rekeyed::Already) => self.already = self.already.saturating_add(1),
+            Err(err) => self.failed.push((path.to_path_buf(), err)),
+        }
+    }
+
     /// 是否整棵树都改成功了。
     #[must_use]
     pub const fn is_complete(&self) -> bool {
@@ -1125,7 +1143,9 @@ pub fn rekey_tree_with_progress(
     // 重新加密、逐个改名；增量备份要重传全部目录项，用户回到文件管理器
     // 还会发现文件夹「不见了」。现在这些都不再发生
     let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR))?;
-    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, unlock, vault_salt, cipher)?;
+    // 上次改到最后几个文件失败时，根目录的边车已经换成新钥匙了，所以也认 keep
+    let either: Vec<Kek> = unlock.iter().chain(keep).map(Kek::duplicate).collect();
+    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, &either, vault_salt, cipher)?;
     let managed = crate::dirsidecar::is_managed(&blob);
 
     // 新钥匙要写进一个空槽时，先找一个**整棵树都空着**的下标。让每个文件各找
@@ -1214,6 +1234,40 @@ pub fn rewrite_tree_public_keys(
     Ok(report)
 }
 
+/// 动手改密码之前，确认给的密码确实属于这棵树。
+///
+/// 只拿一个样本文件验是不够的：上次改到一半被打断的树里，样本可能已经换成了新
+/// 密码，正确的旧密码会被判成错的，用户就没有办法把剩下的补完。根目录的边车最后
+/// 才改，所以先问它；`next` 打得开根目录则说明上次已经走到最后，只差几个文件。
+///
+/// # Errors
+///
+/// 都打不开时返回 [`Error::NoMatchingSlot`]。
+pub fn verify_tree_password(
+    root: &Path,
+    current: &Kek,
+    next: Option<&Kek>,
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<()> {
+    let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR)).ok();
+    let opens_root = |k: &Kek| {
+        blob.as_deref().is_some_and(|b| {
+            crate::dirsidecar::open_sidecar(b, &[k.duplicate()], vault_salt, cipher).is_ok()
+        })
+    };
+    let opens_sample = || {
+        find_any_file(root)
+            .and_then(|p| crate::scan::read_header_area(&p).ok())
+            .is_some_and(|head| crate::file::open(&head, &[current.duplicate()]).is_ok())
+    };
+    if opens_root(current) || next.is_some_and(opens_root) || opens_sample() {
+        Ok(())
+    } else {
+        Err(Error::NoMatchingSlot)
+    }
+}
+
 /// 只对给定的这些文件改密码，不碰目录名，也不遍历整棵树。
 ///
 /// 用于重试上一次 [`rekey_tree_with_progress`] 报告里失败的那些文件。
@@ -1260,13 +1314,8 @@ pub fn retry_files(
             }
         };
         let newcomer = crate::keyslot::Newcomer { kind: newcomer, slot: None };
-        match rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes) {
-            Ok(written) => {
-                rep.changed = rep.changed.saturating_add(1);
-                rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
-            }
-            Err(err) => rep.failed.push((path.clone(), err)),
-        }
+        let done = rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes);
+        rep.record(path, done);
     }
     // 没改目录名，所以根路径无从得知也无需变化。留空表示「路径没变」，
     // 调用方不该拿它去刷新界面
@@ -1348,15 +1397,10 @@ fn rekey_into(
                 cb(&shown, idx, total, done, bytes_total);
             }
         };
-        match rekey_one(
+        let done = rekey_one(
             &p, ctx.unlock, ctx.keep, ctx.rotate, ctx.others, ctx.newcomer, &mut on_bytes,
-        ) {
-            Ok(written) => {
-                rep.changed = rep.changed.saturating_add(1);
-                rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
-            }
-            Err(err) => rep.failed.push((p, err)),
-        }
+        );
+        rep.record(&p, done);
     }
     // 自底向上：先把子目录内部处理完，再重写它自己的边车。
     //
@@ -1458,6 +1502,13 @@ fn count_files(dir: &Path) -> usize {
     n
 }
 
+/// 单个文件的改写结果。
+enum Rekeyed {
+    Done { written: u64, may_have_evicted: bool },
+    /// 只有要保留的钥匙打得开，说明上一次已经改过它。
+    Already,
+}
+
 /// 改写单个文件。错误转成字符串，好让调用方逐个展示。
 fn rekey_one(
     path: &Path,
@@ -1467,16 +1518,23 @@ fn rekey_one(
     others: crate::keyslot::OtherSlots,
     newcomer: crate::keyslot::Newcomer,
     on_bytes: &mut dyn FnMut(u64, u64),
-) -> core::result::Result<u64, String> {
+) -> core::result::Result<Rekeyed, String> {
+    let head = crate::scan::read_header_area(path).map_err(|e| format!("read: {e}"))?;
+    let opens = |k: &Kek| crate::file::open(&head, &[k.duplicate()]).is_ok();
+    // 上次改到一半被打断的树里，这个文件已经换成新钥匙了。算失败的话用户会
+    // 拿到一堆假失败，也就没有办法把剩下的补完
+    if !unlock.iter().any(opens) && keep.iter().all(opens) {
+        return Ok(Rekeyed::Already);
+    }
     if rotate {
         let out = crate::reencrypt::rotate_file(path, unlock, keep, Some(on_bytes))
             .map_err(|e| e.to_string())?;
-        return Ok(out.plaintext_size);
+        return Ok(Rekeyed::Done { written: out.plaintext_size, may_have_evicted: false });
     }
     // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
     // （典型是恢复码），只有 remove 用 Discard 清场
     crate::keyslot::rewrite_slots_file(path, unlock, keep, others, newcomer)
-        .map(|_| 0)
+        .map(|out| Rekeyed::Done { written: 0, may_have_evicted: out.may_have_evicted })
         .map_err(|e| e.to_string())
 }
 
@@ -1981,6 +2039,36 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = cipher;
+    }
+
+    #[test]
+    fn an_interrupted_password_change_can_be_finished_by_running_it_again() {
+        let (root, enc, salt, cipher) = tree_fixture("resume");
+        let (old, new) = (kek_of(b"old", &salt), kek_of(b"new", &salt));
+        // 模拟改到一半断电：只有一个文件换成了新密码，根目录的边车还没动
+        let sample = find_any_file(&enc).unwrap();
+        crate::keyslot::rewrite_slots_file(
+            &sample, &[old.duplicate()], &[new.duplicate()],
+            crate::keyslot::OtherSlots::Carry, crate::keyslot::Newcomer::PASSWORD,
+        ).unwrap();
+
+        // 不这样会怎样：样本恰好是改过的那个，正确的旧密码被判成「密码不对」
+        verify_tree_password(&enc, &old, Some(&new), &salt, cipher).unwrap();
+        assert!(verify_tree_password(&enc, &kek_of(b"typo", &salt), Some(&kek_of(b"new2", &salt)), &salt, cipher).is_err());
+
+        let params = RekeyParams {
+            vault_salt: &salt, cipher, rotate: false,
+            others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault,
+        };
+        let rep = rekey_tree_with_progress(&enc, &[old], &[new.duplicate()], params, None).unwrap();
+        assert!(rep.is_complete(), "改好的文件不该报成失败: {:?}", rep.failed);
+        assert_eq!((rep.changed, rep.already), (1, 1));
+
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let d = decrypt_tree(&enc, &out, &[new], &salt, cipher, None).unwrap();
+        assert_eq!(d.files, 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

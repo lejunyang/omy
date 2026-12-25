@@ -273,6 +273,12 @@ longer opens the folder names and is reported as wrong. If you have changed the 
 before, generate a new recovery code.
 :::
 
+### If it is interrupted halfway
+
+After a power cut, a killed process or a file locked by another program, some files in the folder
+already use the new password. Run it **again with the same old and new passwords** to finish the
+rest; files that are already done are skipped.
+
 ### Changing the password does not rename the folder
 
 The folder name is encrypted with its own directory key, independent of any
