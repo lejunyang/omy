@@ -493,11 +493,13 @@ impl Conversation {
 /// 缓存它是为了让 `read_range` 不必为每次读都重新拉一遍消息——那会让一次视频
 /// seek 变成两次请求，而 Telegram 对请求频率很敏感。
 #[derive(Clone)]
-struct CachedMedia {
-    /// 下载位置。**会过期**（`file_reference` 有时效），过期后要重新 list。
-    location: tl::enums::InputFileLocation,
+pub(super) struct CachedMedia {
+    /// 下载位置。**会过期**（`file_reference` 有时效），过期后要重新取那条消息。
+    pub(super) location: tl::enums::InputFileLocation,
     /// 字节数。
-    size: u64,
+    pub(super) size: u64,
+    /// 文件存在哪个数据中心；空表示先问账号所在的那个。
+    pub(super) dc: Option<i32>,
 }
 
 /// 把一次读取收敛到文件尾之内。
@@ -1258,7 +1260,7 @@ impl std::fmt::Debug for TelegramStore {
 ///
 /// `FLOOD_WAIT` 单独归到 [`Error::RateLimited`]：上层据此决定「等一下自动重试」
 /// 而不是「报错让用户重来」，两者对用户的观感差别很大。
-fn map_rpc(e: &InvocationError) -> Error {
+pub(super) fn map_rpc(e: &InvocationError) -> Error {
     if let InvocationError::Rpc(r) = e {
         if r.name.starts_with("FLOOD_WAIT") {
             return Error::RateLimited;
@@ -1701,7 +1703,7 @@ impl TelegramStore {
         let (file_name, file_size) = match media.as_ref().and_then(|m| m.to_raw_input_location().map(|loc| (m, loc))) {
             Some((m, location)) => {
                 let size = media_size(m);
-                if let Ok(mut cache) = self.media.lock() { cache.insert(id.clone(), CachedMedia { location, size }); }
+                if let Ok(mut cache) = self.media.lock() { cache.insert(id.clone(), CachedMedia { location, size, dc: None }); }
                 (Some(media_name(m, msg.id())), Some(size))
             }
             None => (None, None),
@@ -1766,7 +1768,7 @@ impl TelegramStore {
             let size = media_size(&media);
             let name = media_name(&media, msg.id());
             if let Ok(mut cache) = self.media.lock() {
-                cache.insert(id.clone(), CachedMedia { location, size });
+                cache.insert(id.clone(), CachedMedia { location, size, dc: None });
             }
             matched = matched.saturating_add(1);
             if !on_candidate(CacheCandidate {
@@ -1965,6 +1967,7 @@ impl TelegramStore {
                 CachedMedia {
                     location: loc,
                     size,
+                    dc: None,
                 },
             ));
             out.push(Entry {
@@ -2073,7 +2076,7 @@ impl TelegramStore {
                     Some(loc) => {
                         let key = id.encode();
                         let size = media_size(&media);
-                        cache.push((key.clone(), CachedMedia { location: loc, size }));
+                        cache.push((key.clone(), CachedMedia { location: loc, size, dc: None }));
                         (Some(key), Some(media_name(&media, msg.id())), Some(size))
                     }
                     None => (None, None, None),
@@ -2354,16 +2357,31 @@ impl TelegramStore {
         })
     }
 
-    /// 取一个文件的下载位置；缓存里没有就重新列一次那个对话。
-    ///
-    /// 会重新列是因为 `file_reference` 有时效：过期后必须靠重新拉消息换新的，
-    /// 这正是 id 用 `(对话, 消息号)` 而不是用引用本身的原因。
+    /// 取一个文件的下载位置；缓存里没有就去取那条消息。
     async fn locate(&self, id: &TelegramId) -> Result<CachedMedia> {
-        let key = id.encode();
-        if let Some(m) = self.media.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if let Some(m) = self.media.lock().ok().and_then(|m| m.get(&id.encode()).cloned()) {
             return Ok(m);
         }
-        self.list_messages(id.chat, DEFAULT_MESSAGE_PAGE).await?;
+        self.relocate(id).await
+    }
+
+    /// 重新取那条消息，拿到没过期的下载位置。
+    ///
+    /// 按消息号精确取，**不能靠重列对话**：列表只有最新一批，几周前的文件不在
+    /// 里面，从收藏打开旧文件就会报「找不到」。
+    async fn relocate(&self, id: &TelegramId) -> Result<CachedMedia> {
+        let key = id.encode();
+        let peer = self.peer_ref(id.chat).await?;
+        let msgs = self
+            .client()?
+            .get_messages_by_id(peer, &[id.message])
+            .await
+            .map_err(|e| map_rpc(&e))?;
+        // 先清掉旧的：消息已删时不能又把过期的那份拿出来
+        if let Ok(mut m) = self.media.lock() {
+            m.remove(&key);
+        }
+        self.collect_media(msgs.into_iter().flatten().collect(), id.chat);
         self.media
             .lock()
             .ok()
@@ -2392,6 +2410,49 @@ impl TelegramStore {
         let msgs = client.get_messages_by_id(peer, &[id.message]).await.ok()?;
         let media = msgs.into_iter().flatten().next()?.media()?;
         thumb_bytes(client, &media).await
+    }
+}
+
+/// 真正走网络的 [`FileRpc`](super::download::FileRpc)。
+struct StoreRpc<'a> {
+    store: &'a TelegramStore,
+    client: &'a Client,
+    id: &'a TelegramId,
+}
+
+impl super::download::FileRpc for StoreRpc<'_> {
+    async fn get(
+        &self,
+        dc: Option<i32>,
+        location: &tl::enums::InputFileLocation,
+        offset: i64,
+        limit: i32,
+    ) -> std::result::Result<tl::enums::upload::File, InvocationError> {
+        let req = tl::functions::upload::GetFile {
+            precise: false,
+            // 明确不支持 CDN 重定向：要支持得自己实现 CDN 下载，本期不做
+            cdn_supported: false,
+            location: location.clone(),
+            offset,
+            limit,
+        };
+        match dc {
+            Some(dc) => self.client.invoke_in_dc(dc, &req).await,
+            None => self.client.invoke(&req).await,
+        }
+    }
+
+    async fn authorize(&self, dc: i32) -> std::result::Result<(), InvocationError> {
+        let tl::enums::auth::ExportedAuthorization::Authorization(auth) = self
+            .client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await?;
+        let req = tl::functions::auth::ImportAuthorization { id: auth.id, bytes: auth.bytes };
+        self.client.invoke_in_dc(dc, &req).await.map(|_| ())
+    }
+
+    async fn refresh(&self) -> Result<CachedMedia> {
+        self.store.relocate(self.id).await
     }
 }
 
@@ -2669,6 +2730,7 @@ impl RemoteStore for TelegramStore {
                         CachedMedia {
                             location: loc,
                             size: media_size(&media),
+                            dc: None,
                         },
                     );
                 }
@@ -2746,7 +2808,7 @@ impl RemoteStore for TelegramStore {
             return Ok(Vec::new());
         }
         let client = self.client()?;
-        let media = self.locate(&tid).await?;
+        let mut media = self.locate(&tid).await?;
         // 收敛到文件尾：越界的部分发出去也只会拿回 0 字节，白花配额
         let len = clamp_to_eof(offset, len, media.size);
         if len == 0 {
@@ -2759,33 +2821,22 @@ impl RemoteStore for TelegramStore {
         let mut buf = Vec::with_capacity(
             usize::try_from(plan.count.saturating_mul(self.chunk)).unwrap_or(0),
         );
+        let rpc = StoreRpc { store: self, client, id: &tid };
         for i in 0..plan.count {
             let at = plan.start.saturating_add(i.saturating_mul(self.chunk));
-            let req = tl::functions::upload::GetFile {
-                precise: false,
-                // 明确不支持 CDN 重定向：grammers 在那条分支上 panic，
-                // 而 omy-gui 禁 panic。要支持得自己实现 CDN 下载，本期不做
-                cdn_supported: false,
-                location: media.location.clone(),
-                offset: i64::try_from(at)
-                    .map_err(|_| Error::Protocol(String::from("偏移超出 i64")))?,
-                limit,
-            };
-            match client.invoke(&req).await {
-                Ok(tl::enums::upload::File::File(f)) => {
-                    let n = f.bytes.len();
-                    buf.extend_from_slice(&f.bytes);
-                    // 短片或空片 = 到文件尾了。实测越过尾部返回 0 字节而不报错，
-                    // 所以这是正常的结束信号，继续请求只会白发
-                    if n < usize::try_from(self.chunk).unwrap_or(usize::MAX) {
-                        break;
-                    }
-                }
-                Ok(tl::enums::upload::File::CdnRedirect(_)) => {
-                    return Err(Error::Unsupported(CDN_REDIRECT));
-                }
-                Err(e) => return Err(map_rpc(&e)),
+            let at = i64::try_from(at)
+                .map_err(|_| Error::Protocol(String::from("偏移超出 i64")))?;
+            let bytes = super::download::fetch_part(&rpc, &mut media, at, limit).await?;
+            buf.extend_from_slice(&bytes);
+            // 短片或空片 = 到文件尾了。实测越过尾部返回 0 字节而不报错，
+            // 所以这是正常的结束信号，继续请求只会白发
+            if bytes.len() < usize::try_from(self.chunk).unwrap_or(usize::MAX) {
+                break;
             }
+        }
+        // 记住文件在哪个数据中心，下一次读直接问对地方
+        if let Ok(mut m) = self.media.lock() {
+            m.insert(tid.encode(), media);
         }
 
         // 按计划裁剪：对齐让我们从更早的位置开始取，多出来的必须切掉

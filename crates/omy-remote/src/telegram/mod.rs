@@ -47,6 +47,7 @@ pub mod connect;
 pub mod context;
 mod dc;
 pub mod device;
+mod download;
 pub mod login;
 pub mod phonelogin;
 pub mod place_secret;
