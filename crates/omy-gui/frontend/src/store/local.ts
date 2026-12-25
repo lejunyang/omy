@@ -4,7 +4,7 @@
  * 调用方与测试的 import / vi.mock 路径不变。
  */
 
-import { reactive, computed } from 'vue';
+import { reactive, computed, watch } from 'vue';
 import * as api from '../api';
 import * as i18n from '../i18n';
 import { theme } from '../theme';
@@ -1195,6 +1195,21 @@ export function moveSelection(delta: number, extend: boolean) {
 export function selectAll() {
   state.selected = visibleEntries.value.map((e) => e.path);
 }
+
+/** 搜索词一变，就把被过滤掉的条目移出选择。
+ *
+ * 不移的话，用户只看得到搜出来的两个高亮，点删除却把之前选中、现在看不见的
+ * 也一起删了。同步执行：输完马上点删除时也必须已经移掉。
+ */
+watch(
+  () => state.query,
+  () => {
+    if (!state.selected.length) return;
+    const shown = new Set(visibleEntries.value.map((e) => e.path));
+    state.selected = state.selected.filter((p) => shown.has(p));
+  },
+  { flush: 'sync' },
+);
 
 /** 清空选择。 */
 export function clearSelection() {
