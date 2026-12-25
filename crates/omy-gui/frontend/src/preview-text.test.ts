@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readHead } from './preview-text';
+import { decodeText, readHead } from './preview-text';
 
 /** 每次最多给 `step` 字节的后端。 */
 function server(data: Uint8Array, step: number) {
@@ -42,5 +42,26 @@ describe('文本预览读取', () => {
   it('空文件是空的，不是打不开', async () => {
     server(new Uint8Array(), 300);
     expect(await readHead('u')).toEqual({ bytes: new Uint8Array(), total: 0 });
+  });
+});
+
+describe('文本编码', () => {
+  const text = '第一章 风雪';
+  it.each([
+    ['UTF-8', new TextEncoder().encode(text)],
+    ['UTF-8 带标记', Uint8Array.from([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(text)])],
+    ['GBK', Uint8Array.from([0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2, 0x20, 0xb7, 0xe7, 0xd1, 0xa9])],
+    ['UTF-16', Uint8Array.from([0xff, 0xfe, ...[...text].flatMap((c) => [c.charCodeAt(0) & 255, c.charCodeAt(0) >> 8])])],
+  ])('%s 都读得出，不这样会怎样：老文本满屏乱码', (_name, bytes) => {
+    expect(decodeText(bytes)).toBe(text);
+  });
+
+  it('末尾截在一个字中间时，前面的照样按 UTF-8 读', () => {
+    const cut = new TextEncoder().encode(text).slice(0, -1);
+    expect(decodeText(cut)).toBe('第一章 风');
+  });
+
+  it('西文老编码不会被认成中文', () => {
+    expect(decodeText(Uint8Array.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0x21]))).toBe('café !');
   });
 });

@@ -24,7 +24,7 @@ import { playing } from '../autolock';
 import OmyVideoPlayer from './OmyVideoPlayer.vue';
 import OmyAudioPlayer from './OmyAudioPlayer.vue';
 import * as i18n from '../i18n';
-import { readHead } from '../preview-text';
+import { decodeText, readHead } from '../preview-text';
 import {
   fileUrl,
   remoteFileUrl,
@@ -204,7 +204,7 @@ const kind = computed(() => props.file.kind || 'other');
 async function loadText() {
   try {
     const { bytes, total } = await readHead(src.value);
-    text.value = new TextDecoder().decode(bytes);
+    text.value = decodeText(bytes);
     if (total > bytes.length) {
       textNote.value = i18n.t('playback.text_truncated', {
         shown: i18n.formatSize(bytes.length),

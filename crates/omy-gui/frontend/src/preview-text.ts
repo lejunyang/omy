@@ -41,3 +41,26 @@ export async function readHead(url: string, limit = TEXT_LIMIT): Promise<TextHea
   }
   return { bytes, total };
 }
+
+/** 解出文字。先认开头的编码标记，再试 UTF-8，都不是就按中文老编码 GB18030。
+ *
+ * 十几年前的 txt 小说、字幕和记事本文件多半是 GBK，一律当 UTF-8 的话满屏都是
+ * 「�」。GBK 是 GB18030 的子集，用后者两种都认得。
+ *
+ * 末尾可能正好截在一个字中间，用 `stream` 让它忽略那半个字，不当成解码失败。
+ */
+export function decodeText(bytes: Uint8Array): string {
+  const strict = (label: string) =>
+    new TextDecoder(label, { fatal: true }).decode(bytes, { stream: true });
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  for (const label of ['utf-8', 'gb18030']) {
+    try {
+      return strict(label);
+    } catch {
+      /* 不是这种编码，试下一种 */
+    }
+  }
+  // 西文老编码，任何字节都有对应的字符
+  return new TextDecoder('windows-1252').decode(bytes);
+}
