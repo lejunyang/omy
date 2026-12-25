@@ -85,6 +85,7 @@ fn to_cmd_err(e: &RemoteError) -> CmdError {
         RemoteError::NotFound(_) => "remote_not_found",
         RemoteError::RateLimited => "remote_rate_limited",
         RemoteError::AlreadyExists(_) => "target_exists",
+        RemoteError::TooLarge(_) => "remote_too_large",
         RemoteError::Unsupported(what) if *what == CDN_REDIRECT => "tg_cdn_unsupported",
         RemoteError::Unsupported(what) if *what == BROADCAST_NO_MESSAGES => {
             "tg_broadcast_no_messages"

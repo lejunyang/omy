@@ -547,6 +547,11 @@ fn is_migrated_away(peer: &grammers_client::peer::Peer) -> bool {
     }
 }
 
+/// 普通账号单个文件的上限：最多 4000 片，每片 512 KiB。
+const MAX_UPLOAD: u64 = 4000 * 512 * 1024;
+/// Premium 账号的上限，片数翻倍。
+const MAX_UPLOAD_PREMIUM: u64 = 2 * MAX_UPLOAD;
+
 /// 从对话对象推导当前账号能否发送消息/媒体，以及能否删除消息。
 ///
 /// `ChatBannedRights` 里的布尔值表示“被禁止”，不是“被允许”，所以这里必须取反。
@@ -2755,6 +2760,16 @@ impl RemoteStore for TelegramStore {
         let caps = self.effective_capabilities(dir_id).await?;
         if !caps.write {
             return Err(Error::Forbidden);
+        }
+
+        // 超限的要传完最后一片才会被拒，几个 GB 就白传了
+        if size > MAX_UPLOAD {
+            let me = client.get_me().await.map_err(|e| self.rpc_error(&e))?;
+            let premium = matches!(&me.raw, tl::enums::User::User(u) if u.premium);
+            let limit = if premium { MAX_UPLOAD_PREMIUM } else { MAX_UPLOAD };
+            if size > limit {
+                return Err(Error::TooLarge(limit));
+            }
         }
 
         let peer = self.peer_ref(chat).await?;

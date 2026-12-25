@@ -345,6 +345,7 @@ pub(crate) fn remote_code(e: &RemoteError) -> &'static str {
         RemoteError::Unsupported(_) => "remote_unsupported",
         RemoteError::Network(_) => "remote_network",
         RemoteError::AlreadyExists(_) => "target_exists",
+        RemoteError::TooLarge(_) => "remote_too_large",
         RemoteError::Conflict => "remote_conflict",
         RemoteError::Uncertain(_) => "feishu_uncertain",
         RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",

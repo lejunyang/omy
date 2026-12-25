@@ -322,6 +322,8 @@ A batch action appears in Transfers as a parent task that can be paused, resumed
 
 When uploading into a writable conversation, omy always sends **as a file** rather than letting the client classify by content. Sending as a photo makes the server re-encode the data, which is fatal for ciphertext — and the resulting failure points at the key rather than at the upload method.
 
+Telegram accepts files up to about 2 GB, or about 4 GB with Premium; anything larger is rejected before uploading starts.
+
 ### Current limitations
 
 - Some groups enable "restrict saving content" (`noforwards`). omy can still read and play those files normally, but **cannot forward** them. The Forward action is disabled, and the backend rejects the operation again before sending a request.

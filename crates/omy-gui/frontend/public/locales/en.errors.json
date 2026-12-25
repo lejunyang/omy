@@ -241,6 +241,7 @@
   "remote_prefetch_failed": "Caching did not complete; the disk or the cache may be full",
   "remote_cache_full": "The cache is full: this batch is larger than the cache limit. Raise the limit in settings, or use Keep permanently for the files that matter",
   "remote_scan_interrupted": "Listing stopped before the end; everything found so far was handled. Run it again to continue; files already cached are skipped",
+  "remote_too_large": "The file is over Telegram’s size limit: about 2 GB per file, or about 4 GB with Premium",
   "remote_open_failed": "Cannot open this remote file; it may be damaged, or the password is wrong",
   "remote_readonly": "This location is read-only",
   "remote_source_unidentified": "This remote location could not be identified; reconnect and try again",

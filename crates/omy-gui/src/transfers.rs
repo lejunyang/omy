@@ -100,7 +100,7 @@ pub fn code_retryable(code: &str) -> bool {
         | "tg_cdn_unsupported"
         | "tg_broadcast_no_messages"
         | "tg_advanced_invalid" | "tg_advanced_target" | "tg_forward_protected"
-        | "tg_forward_uncertain" | "remote_readonly" | "target_exists" | "virtual_locked" | "virtual_no_target"
+        | "tg_forward_uncertain" | "remote_readonly" | "target_exists" | "remote_too_large" | "virtual_locked" | "virtual_no_target"
     )
 }
 
