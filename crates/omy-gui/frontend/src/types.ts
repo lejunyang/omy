@@ -252,6 +252,8 @@ export interface TgSearchPage {
   cursor: string | null;
   /** 截至这一页累计扫描过的消息条数，用来给用户显示进度。 */
   scanned: number;
+  /** 文字条件是交给 Telegram 搜的。它按词匹配，结果可能不全。 */
+  text_by_server: boolean;
 }
 
 /** 批量动作的选择范围。

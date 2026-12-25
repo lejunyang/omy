@@ -175,7 +175,7 @@ function mockAdvancedSearch(req: { query: TgAdvancedQuery; cursor: string | null
     const h = mockHit(i);
     if (mockMatches(h, req.query)) hits.push(h);
   }
-  return { hits, cursor: to < MOCK_HISTORY ? String(to) : null, scanned: to };
+  return { hits, cursor: to < MOCK_HISTORY ? String(to) : null, scanned: to, text_by_server: false };
 }
 
 // 字段与 omy-config 的真实配置一致：设置页直接读 cfg.defaults.* 等，少一节就整页渲染失败

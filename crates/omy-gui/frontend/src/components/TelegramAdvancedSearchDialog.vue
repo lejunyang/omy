@@ -34,6 +34,8 @@ const hits = ref<TgSearchHit[]>([]);
 const cursor = ref<string | null>(null);
 const scanned = ref(0);
 const done = ref(false);
+/** 文字条件由 Telegram 搜，可能不全。 */
+const textByServer = ref(false);
 const loading = ref(false);
 const searchError = ref('');
 const acting = ref(false);
@@ -83,6 +85,7 @@ async function loadMore() {
     scanned.value = page.scanned;
     cursor.value = page.cursor;
     done.value = page.cursor == null;
+    textByServer.value = page.text_by_server;
   } catch (e) {
     if (gen !== generation) return;
     // 不停在「加载中」：给出错误并允许重试，已拿到的结果保留
@@ -188,6 +191,7 @@ function close() {
             <template v-else-if="done"> · {{ i18n.t('adv_search.done') }}</template>
           </span>
         </div>
+        <p v-if="done && textByServer" class="hint">{{ i18n.t('adv_search.text_by_server') }}</p>
         <p v-if="selection.all && !done" class="hint selhint">{{ i18n.t('adv_search.select_all_hint') }}</p>
 
         <div class="reslist" @scroll="onResultsScroll">

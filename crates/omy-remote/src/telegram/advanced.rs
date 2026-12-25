@@ -119,6 +119,9 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     pub cursor: Option<String>,
     pub scanned: u64,
+    /// 文字条件交给了 Telegram 去搜。它按词匹配，只写了词的一部分时搜不到，
+    /// 界面不能说成「已经全部找过」。
+    pub text_by_server: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +393,7 @@ impl<'a> PageScan<'a> {
     }
     pub fn finish(self, exhausted: bool) -> Result<SearchPage> {
         Ok(SearchPage {
+            text_by_server: self.query.plan().text.is_some(),
             hits: self.hits,
             scanned: self.cursor.scanned,
             cursor: if exhausted || self.exhausted {
@@ -429,6 +433,19 @@ mod tests {
         let not_photo = query(vec![Condition::Media { types: vec![MediaKind::Photo], negate: true }]);
         assert!(not_photo.matches(&hit()));
         assert!(!not_photo.matches(&SearchHit { service: true, ..hit() }));
+    }
+
+    /// 文字条件由服务端搜时要如实说。
+    ///
+    /// 不这样会怎样：搜「报」找不到「周报」，界面却写着已经找到开头，用户以为没有。
+    #[test]
+    fn server_side_text_search_is_reported() {
+        let page = |q: &Query| {
+            let cursor = Cursor::start(1, q, None).unwrap();
+            PageScan::new(q, cursor, 10).finish(true).unwrap().text_by_server
+        };
+        assert!(page(&query(vec![Condition::Text { text: String::from("报"), negate: false }])));
+        assert!(!page(&query(vec![Condition::Media { types: vec![MediaKind::Photo], negate: false }])));
     }
 
     fn query(nodes: Vec<Condition>) -> Query {

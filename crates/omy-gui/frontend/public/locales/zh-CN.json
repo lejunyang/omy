@@ -1204,6 +1204,7 @@
     "add_condition": "添加条件",
     "remove_condition": "删除条件",
     "search": "搜索",
+    "text_by_server": "文字由 Telegram 按词搜索，只写了词的一部分时可能搜不到，结果未必完整。",
     "server_hint": "搜索由 Telegram 服务端与本机共同完成：消息文字条件会发送给 Telegram。",
     "err_no_condition": "至少添加一个条件",
     "err_media": "至少选一种媒体类型",

@@ -307,7 +307,7 @@ Inside a conversation, the filter button at the right edge of the search box ope
 
 To mix AND and OR, click **Add group**: a group has its own "All of these / Any of these / Not all of these / None of these" setting and counts as a single condition in the level above. Groups nest up to two levels — for example "video, AND (extension is mkv OR text contains 'outtakes')". The AND / OR labels between conditions can be clicked to switch how that whole group is combined.
 
-Every condition can be negated ("does not contain", "is not", "outside range"). When negated, text-only messages without a file count as matches for the extension and size conditions. Message-text conditions are sent to Telegram's servers, the same as server-side search above.
+Every condition can be negated ("does not contain", "is not", "outside range"). When negated, text-only messages without a file count as matches for the extension and size conditions. Message-text conditions are sent to Telegram's servers, the same as server-side search above. Telegram matches whole words, so part of a word may not be found; when scanning ends, omy notes that the results may be incomplete.
 
 Matches are listed below as the chat is scanned; scrolling to the end keeps scanning older history. **Select all matches** selects *every* match, including messages not scanned yet: when you run an action, omy keeps walking the whole conversation and skips only the items you unticked, so until scanning finishes the count shows as "N+". With a selection you can:
 

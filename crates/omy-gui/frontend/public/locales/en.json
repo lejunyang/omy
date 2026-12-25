@@ -1204,6 +1204,7 @@
     "add_condition": "Add condition",
     "remove_condition": "Remove condition",
     "search": "Search",
+    "text_by_server": "Telegram matches whole words, so a partial word may not be found; these results may be incomplete.",
     "server_hint": "Search runs on Telegram's servers and on this device: message-text conditions are sent to Telegram.",
     "err_no_condition": "Add at least one condition",
     "err_media": "Pick at least one media type",
