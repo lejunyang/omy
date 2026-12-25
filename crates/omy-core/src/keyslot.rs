@@ -259,7 +259,7 @@ pub(crate) fn plan_slots(
         }
     };
 
-    let current = unlocked.map(&slots_of).unwrap_or_default();
+    let current = unlocked.map(slots_of).unwrap_or_default();
     // 规则 1：已经在用的留在原位
     let mut taken = [false; SLOT_COUNT];
     let mut fresh: Vec<&Kek> = Vec::new();
