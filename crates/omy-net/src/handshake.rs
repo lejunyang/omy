@@ -183,6 +183,9 @@ where
     // ---- 第 2 步：密钥确认。这才是真正判断 PIN 的地方 ----
     // 先扣次数再发确认值，反过来的话同时进来的几个连接会一起越过上限
     if let Some(left) = guesses {
+        // Rust 1.99 起改名为 try_update，而 MSRV 1.88 上还没有新名字，与 omy-gui 的
+        // transfers.rs 一样先用旧的
+        #[allow(deprecated)]
         left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .map_err(|_| NetError::PinExhausted)?;
     }
