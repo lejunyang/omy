@@ -621,7 +621,8 @@ pub fn decrypt_tree_with_keys(
         .unwrap_or_default();
     let plain_root = decrypt_dir_name_at(enc_root, &enc_name, &dk, cipher)?;
 
-    let out_root = out_parent.join(&plain_root);
+    // 目录名与文件名一样来自密文，`..` 或绝对路径会把整棵树写到别处
+    let out_root = out_parent.join(crate::unpack::sanitize_filename(&plain_root));
     std::fs::create_dir_all(&out_root)?;
 
     let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
@@ -667,7 +668,7 @@ fn decrypt_into(
 
         if md.is_dir() {
             let plain = decrypt_dir_name_at(&path, &name, dk, cipher)?;
-            let sub_out = out_dir.join(&plain);
+            let sub_out = out_dir.join(crate::unpack::sanitize_filename(&plain));
             std::fs::create_dir_all(&sub_out)?;
             rep.dirs = rep.dirs.saturating_add(1);
             decrypt_into(&path, &sub_out, keks, private_keys, dk, cipher, rep, progress)?;
@@ -2606,6 +2607,42 @@ mod tests {
         for p in [&root, &enc_parent, &dec_parent] {
             let _ = std::fs::remove_dir_all(p);
         }
+    }
+
+    #[test]
+    fn malicious_directory_names_cannot_escape() {
+        // 目录名同样来自密文。文件名那条路径早就过了 sanitize，目录名却直接
+        // 拼接：根目录名写成 `..`，整棵树就被还原到用户选的目录之外。
+        let sandbox = std::env::temp_dir().join("omy-tree-evil-dir-sandbox");
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let (enc, dec) = (sandbox.join("enc"), sandbox.join("a/b"));
+        std::fs::create_dir_all(&enc).unwrap();
+        std::fs::create_dir_all(&dec).unwrap();
+        let src = make_tree("evil-dir");
+        let salt = [3u8; 16];
+        let cipher = CipherId::ChaCha20Poly1305;
+        let root = encrypt_tree(&src, &enc, &[kek()], &salt, &opts(), None).unwrap().root;
+        let dk = read_keys_sidecar(&root, &[kek()], &salt, cipher).unwrap();
+        let rename = |dir: &Path, evil: &str| {
+            let name = crate::dirname::encrypt_dirname_with(evil, &dk, &random_nonce(), cipher).unwrap();
+            let to = dir.with_file_name(&name.disk_name);
+            std::fs::rename(dir, &to).unwrap();
+            to
+        };
+        let sub = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        rename(&sub, "..");
+        let root = rename(&root, "..");
+
+        let out = decrypt_tree(&root, &dec, &[kek()], &salt, cipher, None).unwrap();
+        assert!(out.root.starts_with(&dec) && out.root != dec, "根目录名是 .. 时跑到了 {}", out.root.display());
+        let mut at: Vec<_> = std::fs::read_dir(sandbox.join("a")).unwrap().flatten().map(|e| e.file_name()).collect();
+        at.sort();
+        assert_eq!(at, ["b"], "目标目录外面不能多出任何东西");
+        let beside: Vec<_> = std::fs::read_dir(&dec).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(beside, [out.root], "子目录名是 .. 时内容落到了还原根目录旁边");
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]

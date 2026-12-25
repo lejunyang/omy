@@ -24,7 +24,8 @@
 use crate::container::{ContainerIndex, EntryKind};
 use crate::error::{Error, Result};
 use crate::restore::RestoreReport;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 /// 未能还原的条目及原因。
 #[derive(Debug, Clone)]
@@ -118,6 +119,7 @@ pub fn extract_container_with(
     let mut link_failures: Vec<(String, String)> = Vec::new();
     let mut adjusted: Vec<String> = Vec::new();
     let mut skipped: Vec<SkippedEntry> = Vec::new();
+    let link_map = LinkMap::new(idx);
 
     // 先建所有目录，含空目录——空目录必须显式还原，否则会丢失
     // （文档 05 §2.2 为此在索引里显式记录 dir 条目）
@@ -190,7 +192,7 @@ pub fn extract_container_with(
         //
         // 拒绝而不是改写成安全路径：改写会得到一个指向别处的链接，看着正常
         // 却指错地方，比不建更难发现。如实报告，让用户知道容器里有这么一项。
-        if !link_target_stays_inside(&root, &p, target) {
+        if !link_target_stays_inside(&root, &p, target) || !link_map.stays_inside(&e.path, target) {
             skipped.push(SkippedEntry {
                 path: e.display_path(),
                 reason: "symlink_escapes_root",
@@ -347,7 +349,78 @@ fn create_symlink(target: &str, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// 链接目标解析后是否仍落在 `root` 内。
+/// 名字在磁盘上的比较形式：先经 [`sanitize_filename`]，再在大小写不敏感的
+/// 平台上折叠。
+fn on_disk_key(name: &str) -> String {
+    let s = sanitize_filename(name);
+    if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+}
+
+/// 容器里全部符号链接，用来按「系统实际会怎么走」推演一条链接。
+///
+/// # 为什么只看单条链接的字面路径不够
+///
+/// [`link_target_stays_inside`] 逐条看都在容器内的链接，串起来可以走出去：
+///
+/// ```text
+/// a/b/up  -> ../..            （容器根，合法）
+/// out     -> a/b/up/../secret （字面上是 a/b/secret，合法）
+/// ```
+///
+/// 系统解析 `out` 时先跟随 `up` 回到根，再执行 `..`，就到了容器外面。
+/// 所以这里带着「哪些路径是链接」的知识，逐个组件地走一遍。
+struct LinkMap<'a>(HashMap<Vec<String>, &'a str>);
+
+impl<'a> LinkMap<'a> {
+    fn new(idx: &'a ContainerIndex) -> Self {
+        let mut map = HashMap::new();
+        for e in idx.entries.iter().filter(|e| e.kind == EntryKind::Symlink) {
+            if let Some(t) = &e.target {
+                // 同一位置先出现的先建出来，后一条会因「已存在」而失败
+                map.entry(e.path.iter().map(|c| on_disk_key(c)).collect::<Vec<_>>())
+                    .or_insert(t.as_str());
+            }
+        }
+        Self(map)
+    }
+
+    /// 从 `link` 所在目录出发走 `target`，全程不离开容器根。
+    fn stays_inside(&self, link: &[String], target: &str) -> bool {
+        // 与系统的 ELOOP 上限同一个量级，兼防循环链接
+        let mut budget = 40u32;
+        let mut at: Vec<String> = Vec::new();
+        let parent: PathBuf = link.iter().take(link.len().saturating_sub(1)).collect();
+        self.walk(&mut at, &parent, &mut budget) && self.walk(&mut at, Path::new(target), &mut budget)
+    }
+
+    fn walk(&self, at: &mut Vec<String>, path: &Path, budget: &mut u32) -> bool {
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if at.pop().is_none() {
+                        return false;
+                    }
+                }
+                Component::Normal(name) => {
+                    at.push(on_disk_key(&name.to_string_lossy()));
+                    if let Some(next) = self.0.get(at.as_slice()) {
+                        let Some(left) = budget.checked_sub(1) else { return false };
+                        *budget = left;
+                        at.pop();
+                        if !self.walk(at, Path::new(next), budget) {
+                            return false;
+                        }
+                    }
+                }
+                Component::Prefix(_) | Component::RootDir => return false,
+            }
+        }
+        true
+    }
+}
+
+/// 单条链接的字面目标是否仍落在 `root` 内。多条串起来的情况见 [`LinkMap`]。
 ///
 /// `link` 是链接自身的落盘路径，`target` 是要写进链接的内容。
 ///
@@ -456,6 +529,10 @@ pub fn safe_join(root: &Path, comps: &[String]) -> Result<(PathBuf, bool)> {
 
 /// 把文件名调整为当前平台可用形式。
 ///
+/// 名字来自密文内部，是不可信输入。结果保证是**单个**路径组件，且不是 `.` 或
+/// `..`——调用方会直接拿它拼到目标目录后面，放过 `..` 就等于让发文件的人决定
+/// 往哪写。
+///
 /// Windows 禁止 `\ / : * ? " < > |`、控制字符，以及一批设备保留名。
 /// **绝不静默丢弃**：调用方会把改过名的项报告给用户（决策 N3）。
 #[must_use]
@@ -499,7 +576,11 @@ pub fn sanitize_filename(name: &str) -> String {
             .chars()
             .map(|c| if c == '/' || c == '\0' { '_' } else { c })
             .collect();
-        if s.is_empty() { String::from("_") } else { s }
+        match s.as_str() {
+            "" | "." => String::from("_"),
+            ".." => String::from("__"),
+            _ => s,
+        }
     }
 }
 
@@ -893,6 +974,57 @@ mod tests {
         assert_eq!(sanitize_filename("CON"), "_CON");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename(""), "_");
+    }
+
+    #[test]
+    fn sanitized_name_is_always_one_harmless_component() {
+        // 容器根名、树形目录名都来自密文。放过 `..` 或绝对路径，别人发来的
+        // 一个加密包就能把文件写到用户选的目录之外。
+        for evil in ["..", ".", "", "/etc", "../../x", "/", "a/../b"] {
+            let s = sanitize_filename(evil);
+            let comps: Vec<_> = Path::new(&s).components().collect();
+            assert!(
+                matches!(comps.as_slice(), [Component::Normal(_)]),
+                "{evil:?} 清理后是 {s:?}，拼接后会离开目标目录"
+            );
+        }
+    }
+
+    #[test]
+    fn container_root_name_cannot_leave_the_target() {
+        let base = tmp("evil-root");
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut b = ContainerBuilder::new("..");
+        b.add_file(vec!["evil.txt".into()], 4, None, EntryMeta::default()).unwrap();
+        let rep = extract_container(&b.finish().unwrap(), b"evil", &target).unwrap();
+        assert!(!base.join("evil.txt").exists(), "根名是 .. 时文件写到了目标目录外面");
+        assert!(rep.root.starts_with(&target) && rep.root != target);
+    }
+
+    #[test]
+    fn chained_links_cannot_walk_out() {
+        // 每条单看都在容器内，跟着系统的解析顺序走就出去了。只逐条检查字面
+        // 路径的话，用户点进 `out` 看到的是容器外面的文件。
+        let link = |path: &str, target: &str| {
+            crate::container::ContainerEntry::symlink(
+                path.split('/').map(str::to_owned).collect(),
+                target.to_owned(),
+            )
+        };
+        let check = |entries: Vec<crate::container::ContainerEntry>, i: usize| {
+            let idx = ContainerIndex { root: "r".into(), entries };
+            let map = LinkMap::new(&idx);
+            let e = &idx.entries[i];
+            map.stays_inside(&e.path, e.target.as_deref().unwrap())
+        };
+        let up = || link("a/b/up", "../..");
+        assert!(check(vec![up()], 0), "指回容器根本身是合法的");
+        assert!(!check(vec![up(), link("out", "a/b/up/../secret")], 1), "目标里途经另一条链接");
+        assert!(!check(vec![up(), link("a/b/up/y", "../../e")], 1), "链接自己落在另一条链接下面");
+        assert!(!check(vec![link("x", "y"), link("y", "x")], 0), "循环链接不能死循环");
+        assert!(check(vec![up(), link("ok", "a/b/file")], 1), "正常链接不能误伤");
+        assert!(check(vec![link("lib/so", "so.1"), link("lib/so.1", "so.1.2")], 0), "常见的版本号链接链");
     }
 
     #[test]
