@@ -160,8 +160,20 @@ pub async fn cleanup_remote<S: RemoteStore + ?Sized>(
     let Some(id) = id else {
         return false;
     };
-    // 未创建成功或已被服务端清掉的对象同样没有残留，404 不应误报清理失败。
-    matches!(store.delete(id).await, Ok(()) | Err(Error::NotFound(_)))
+    for attempt in 0..3 {
+        // 中断的上传，服务端可能还没处理到「建文件」那一步。删得太快会得到 404，
+        // 随后那个半截文件才冒出来，再也没人清理它，所以 404 要过一会儿再确认
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        match store.delete(id).await {
+            Ok(()) => return true,
+            Err(Error::NotFound(_)) => {}
+            Err(_) => return false,
+        }
+    }
+    // 始终不存在的对象同样没有残留，不应误报清理失败
+    true
 }
 
 /// 确认目录里没有占用这个名字的条目。

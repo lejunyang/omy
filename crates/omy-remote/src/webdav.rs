@@ -24,12 +24,9 @@
 //! [`Vendor`]，把差异集中在一处而不是散落到调用点。
 
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -99,7 +96,10 @@ pub struct WebDavConfig {
     /// 由用户在添加位置时选择：同一个账号既可以挂成可写，也可以刻意
     /// 挂成只读以防误操作。声明为只读时驱动**不会**发出任何写请求。
     pub writable: bool,
-    /// 请求超时。
+    /// 网络多久没有任何进展就放弃。
+    ///
+    /// 不是整个请求的总时限：按总时限算的话，10 Mbps 上行只传得完三十几兆，
+    /// 再大的文件怎么重试都会失败。
     pub timeout: Duration,
 }
 
@@ -116,10 +116,19 @@ impl Default for WebDavConfig {
     }
 }
 
+/// 内容发完之后等服务端答复的最长时间。
+///
+/// 聚合盘要先把收到的文件转存到后面的网盘才答复，几个 GB 要好几分钟，
+/// 这段时间连接上没有任何数据，不能按「没有进展」判失败。
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// WebDAV 存储。
 pub struct WebDavStore {
     cfg: WebDavConfig,
     http: reqwest::Client,
+    /// 上传与改名专用，不带读超时：reqwest 的读超时从发请求那一刻就开始算，
+    /// 上传还没发完就会触发。由 [`WebDavStore::put`] 自己盯着进度。
+    slow: reqwest::Client,
     dav: reqwest_dav::Client,
 }
 
@@ -170,18 +179,22 @@ impl WebDavStore {
             return Err(Error::Protocol(String::from("地址里没有主机名")));
         }
 
-        let mut builder = reqwest::Client::builder()
-            .timeout(cfg.timeout)
+        let builder = || {
+            let b = reqwest::Client::builder()
+            .connect_timeout(cfg.timeout)
             // 跟随重定向时 reqwest 会丢掉 Authorization 头（这是正确的
             // 安全行为：不该把凭据发给未知主机）。部分服务端读取时会 302
             // 到另一个域，届时表现为 401——rclone 专门为此有个
             // auth_redirect 选项。这里先保持默认的安全行为。
             ;
-        if is_loopback_host(&parsed) {
             // 本机地址不走代理，理由见 `is_loopback_host`
-            builder = builder.no_proxy();
-        }
-        let http = builder.build().map_err(|e| Error::Network(e.to_string()))?;
+            if is_loopback_host(&parsed) { b.no_proxy() } else { b }
+        };
+        let build = |b: reqwest::ClientBuilder| {
+            b.build().map_err(|e| Error::Network(e.to_string()))
+        };
+        let http = build(builder().read_timeout(cfg.timeout))?;
+        let slow = build(builder())?;
 
         let mut b = reqwest_dav::ClientBuilder::new().set_host(cfg.base_url.clone());
         if !cfg.username.is_empty() {
@@ -196,7 +209,7 @@ impl WebDavStore {
         b = b.set_agent(http.clone());
         let dav = b.build().map_err(|e| Error::Network(e.to_string()))?;
 
-        Ok(Self { cfg, http, dav })
+        Ok(Self { cfg, http, slow, dav })
     }
 
     /// 把条目 id（相对路径）拼成绝对 URL。
@@ -346,25 +359,79 @@ impl WebDavStore {
         })
     }
 
-    /// 带前提条件的 PUT。前提不成立时返回 [`Error::Conflict`]。
-    async fn put_if(&self, id: &str, data: &[u8], rev: Option<&str>) -> Result<Option<String>> {
-        let mut req = self.http.put(self.url_for(id)).body(data.to_vec());
+    /// 流式 PUT，返回成功的响应。所有上传都走这里。
+    ///
+    /// Content-Length 只是传输上限：HTTP 栈会截断过长的流，且服务端可能提前
+    /// 回成功。必须自己验证源 EOF，再允许最后一个字节进入请求体。
+    ///
+    /// # Errors
+    ///
+    /// 前提条件不成立时返回 [`Error::Conflict`]；源的长度与声明不符、网络长时间
+    /// 没有进展时返回。
+    async fn put(
+        &self,
+        id: &str,
+        size: u64,
+        mut reader: Box<dyn AsyncRead + Unpin + Send>,
+        precondition: Option<(reqwest::header::HeaderName, &str)>,
+    ) -> Result<reqwest::Response> {
+        if size == 0 {
+            let mut byte = [0u8; 1];
+            if reader.read(&mut byte).await? != 0 {
+                return Err(Error::Protocol("上传源超过声明长度".into()));
+            }
+        }
+        let progress = Arc::new(UploadProgress::new(size == 0));
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(ExactUploadReader {
+            inner: reader,
+            remaining: size,
+            last: None,
+            progress: Arc::clone(&progress),
+        }));
+        let mut req =
+            self.slow.put(self.url_for(id)).header(CONTENT_LENGTH, size).body(body);
         if let Some(a) = self.auth_header() {
             req = req.header(AUTHORIZATION, a);
         }
-        req = match rev.and_then(|r| r.split_once(':')) {
-            // 弱校验的 ETag 按协议不能用于 If-Match，发了必定 412
-            Some(("etag", tag)) if !tag.starts_with("W/") => req.header(IF_MATCH, tag),
-            Some(("mtime", at)) => req.header(IF_UNMODIFIED_SINCE, at),
-            _ => req,
+        if let Some((name, value)) = precondition {
+            req = req.header(name, value);
+        }
+
+        let send = req.send();
+        tokio::pin!(send);
+        let mut tick = tokio::time::interval(self.cfg.timeout.div_f32(4.0).max(Duration::from_millis(10)));
+        let resp = loop {
+            tokio::select! {
+                r = &mut send => break r.map_err(|e| Error::Network(e.to_string()))?,
+                _ = tick.tick() => {
+                    if progress.stalled(self.cfg.timeout) {
+                        return Err(Error::Network("服务端长时间没有响应".into()));
+                    }
+                }
+            }
         };
-        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
         if resp.status() == StatusCode::PRECONDITION_FAILED {
             return Err(Error::Conflict);
         }
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), id));
         }
+        if !progress.finished() {
+            return Err(Error::Protocol("服务端在上传源完整发送前返回成功".into()));
+        }
+        Ok(resp)
+    }
+
+    /// 带前提条件的 PUT。前提不成立时返回 [`Error::Conflict`]。
+    async fn put_if(&self, id: &str, data: &[u8], rev: Option<&str>) -> Result<Option<String>> {
+        let precondition = match rev.and_then(|r| r.split_once(':')) {
+            // 弱校验的 ETag 按协议不能用于 If-Match，发了必定 412
+            Some(("etag", tag)) if !tag.starts_with("W/") => Some((IF_MATCH, tag)),
+            Some(("mtime", at)) => Some((IF_UNMODIFIED_SINCE, at)),
+            _ => None,
+        };
+        let body = Box::new(std::io::Cursor::new(data.to_vec()));
+        let resp = self.put(id, data.len() as u64, body, precondition).await?;
         // 只认这次响应自己带的版本号。再发一次 HEAD 去问的话，中间若有别的设备
         // 写入，会把对方的版本当成我们的，下次同步就把它盖掉。没带就留空，
         // 下次同步按内容核对
@@ -596,24 +663,8 @@ impl RemoteStore for WebDavStore {
     }
 
     async fn write(&self, dir_id: &str, name: &str, data: &[u8]) -> Result<Entry> {
-        if !self.cfg.writable {
-            return Err(Error::Unsupported("write"));
-        }
-        let path = join(dir_id, name);
-        self.dav
-            .put(&encode_path(&path), data.to_vec())
-            .await
-            .map_err(map_dav_err)?;
-        Ok(Entry {
-            id: path,
-            name: name.to_owned(),
-            is_dir: false,
-            size: Some(data.len() as u64),
-            mtime: None,
-            etag: None,
-            thumb: None,
-            media_tab: None,
-        })
+        let body = Box::new(std::io::Cursor::new(data.to_vec()));
+        self.write_stream(dir_id, name, data.len() as u64, body).await
     }
 
     async fn write_stream(
@@ -621,46 +672,13 @@ impl RemoteStore for WebDavStore {
         dir_id: &str,
         name: &str,
         size: u64,
-        mut reader: Box<dyn AsyncRead + Unpin + Send>,
+        reader: Box<dyn AsyncRead + Unpin + Send>,
     ) -> Result<Entry> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("write"));
         }
         let path = join(dir_id, name);
-        // Content-Length 只是传输上限：HTTP 栈会截断过长的流，且服务端可能提前
-        // 回成功。必须自己验证源 EOF，再允许最后一个字节进入请求体。
-        if size == 0 {
-            let mut byte = [0u8; 1];
-            if reader.read(&mut byte).await? != 0 {
-                return Err(Error::Protocol("上传源超过声明长度".into()));
-            }
-        }
-        let verified = Arc::new(AtomicBool::new(size == 0));
-        let stream = ReaderStream::new(ExactUploadReader {
-            inner: reader,
-            remaining: size,
-            last: None,
-            verified: Arc::clone(&verified),
-        });
-        let body = reqwest::Body::wrap_stream(stream);
-        let mut req = self
-            .http
-            .put(self.url_for(&path))
-            .header(CONTENT_LENGTH, size)
-            .body(body);
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), &path));
-        }
-        if !verified.load(Ordering::Acquire) {
-            return Err(Error::Protocol("服务端在上传源完整发送前返回成功".into()));
-        }
+        self.put(&path, size, reader, None).await?;
         Ok(Entry {
             id: path,
             name: name.to_owned(),
@@ -697,13 +715,15 @@ impl RemoteStore for WebDavStore {
         let target = join(&dirname(id), new_name);
         // reqwest_dav 的 mv 不带 Overwrite，而协议规定没有这个头就是「覆盖」。
         // 上传前虽然问过，中间那段时间别的设备仍可能放上一个同名文件
+        // 有些服务端的改名是整份复制，大文件要很久才答复
         let mut req = self
-            .http
+            .slow
             .request(
                 reqwest::Method::from_bytes(b"MOVE")
                     .map_err(|e| Error::Protocol(e.to_string()))?,
                 self.url_for(id),
             )
+            .timeout(COMMIT_TIMEOUT)
             .header("Destination", self.url_for(&target))
             .header("Overwrite", if existing == OnExisting::Replace { "T" } else { "F" });
         if let Some(a) = self.auth_header() {
@@ -754,7 +774,46 @@ struct ExactUploadReader {
     inner: Box<dyn AsyncRead + Unpin + Send>,
     remaining: u64,
     last: Option<u8>,
-    verified: Arc<AtomicBool>,
+    progress: Arc<UploadProgress>,
+}
+
+/// 上传进行到哪一步，用来分辨「网络卡住」与「该等」。
+struct UploadProgress(Mutex<(UploadStage, Instant)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadStage {
+    /// 刚交出一块数据，等网络把它发走。
+    Sending,
+    /// 网络在等我们：源还没有新数据，比如用户暂停了任务，或另一端下载得慢。
+    WaitingForSource,
+    /// 全部交出去了，等服务端答复。
+    Finished,
+}
+
+impl UploadProgress {
+    fn new(empty: bool) -> Self {
+        let stage = if empty { UploadStage::Finished } else { UploadStage::Sending };
+        Self(Mutex::new((stage, Instant::now())))
+    }
+
+    fn enter(&self, stage: UploadStage) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = (stage, Instant::now());
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.0.lock().is_ok_and(|g| g.0 == UploadStage::Finished)
+    }
+
+    fn stalled(&self, idle: Duration) -> bool {
+        let Ok(g) = self.0.lock() else { return true };
+        match g.0 {
+            UploadStage::Sending => g.1.elapsed() > idle,
+            UploadStage::WaitingForSource => false,
+            UploadStage::Finished => g.1.elapsed() > COMMIT_TIMEOUT.max(idle),
+        }
+    }
 }
 
 impl AsyncRead for ExactUploadReader {
@@ -764,7 +823,26 @@ impl AsyncRead for ExactUploadReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 || this.verified.load(Ordering::Acquire) {
+        let polled = this.poll_exact(cx, buf);
+        if !this.progress.finished() {
+            this.progress.enter(if polled.is_pending() {
+                UploadStage::WaitingForSource
+            } else {
+                UploadStage::Sending
+            });
+        }
+        polled
+    }
+}
+
+impl ExactUploadReader {
+    fn poll_exact(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self;
+        if buf.remaining() == 0 || this.progress.finished() {
             return Poll::Ready(Ok(()));
         }
         if this.remaining > 1 {
@@ -819,7 +897,7 @@ impl AsyncRead for ExactUploadReader {
         if let Some(last) = this.last.take() {
             buf.put_slice(&[last]);
         }
-        this.verified.store(true, Ordering::Release);
+        this.progress.enter(UploadStage::Finished);
         Poll::Ready(Ok(()))
     }
 }

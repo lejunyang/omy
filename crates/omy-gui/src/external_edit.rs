@@ -53,13 +53,22 @@ struct Session {
     /// 而用户同意盖掉的只是他当时知道的那一份。
     #[serde(default)]
     accepted_remote: Option<String>,
+    /// 上一次上传开始了但不知道有没有传完。
+    #[serde(default)]
+    uploading: bool,
     last_error: Option<String>,
     updated_at: u64,
 }
 
 impl Session {
-    /// 这份远端内容可不可以覆盖：是我们上次同步的那份，或用户已经同意盖掉的那份。
-    fn may_replace(&self, remote: Option<&[u8]>) -> bool {
+    /// 这份远端内容可不可以覆盖：是我们上次同步的那份、用户已经同意盖掉的那份，
+    /// 或者我们自己上次传到一半留下的。`upload` 是正要上传的内容。
+    fn may_replace(&self, remote: Option<&[u8]>, upload: &[u8]) -> bool {
+        // 有的服务端收多少写多少，断网后远端就剩前半截。不认出来的话会报成
+        // 「被别人改过」，而用户选「用远端的」就真的只剩半个文件了
+        if self.uploading && remote.is_some_and(|r| upload.starts_with(r)) {
+            return true;
+        }
         let now = remote_fingerprint(remote);
         // 加密文件要拿密文比：synced_fingerprint 记的是解密后内容的指纹
         let synced = match (&self.source_file, self.encrypted) {
@@ -419,6 +428,7 @@ pub async fn external_edit_open(
             dirty: false,
             conflict: false,
             accepted_remote: None,
+            uploading: false,
             last_error: None,
             updated_at: now_secs(),
         })?;
@@ -493,6 +503,7 @@ pub async fn sync_all(
                 session.pending_fingerprint = None;
                 session.conflict = false;
                 session.accepted_remote = None;
+                session.uploading = false;
                 session.last_error = None;
                 session.updated_at = now_secs();
                 if session.encrypted
@@ -535,6 +546,7 @@ pub async fn sync_all(
             }
             Err(SyncFailure::Conflict) => {
                 session.conflict = true;
+                session.uploading = false;
                 session.last_error = Some(String::from("conflict"));
                 if edits.update(session).is_err() {
                     summary.failed += 1;
@@ -684,10 +696,19 @@ async fn sync_one(
         .as_webdav()
         .ok_or_else(|| SyncFailure::Failed(String::from("external_edit_webdav_only")))?;
     let (upload, fingerprint) = prepare_upload(state, edits, session, true).await?;
-    let expected = (!session.revision.is_empty()).then_some(session.revision.as_str());
+    // 先记下「正在上传」再动手，被系统结束后重来时才知道半截文件是自己留下的。
+    // 判断仍用动手之前的那份：这一次还什么都没传
+    let before = session.clone();
+    if !session.uploading {
+        session.uploading = true;
+        edits
+            .update(session.clone())
+            .map_err(|_| SyncFailure::Failed(String::from("external_edit_state_failed")))?;
+    }
+    let expected = (!before.revision.is_empty()).then_some(before.revision.as_str());
     match webdav
-        .replace_if_unchanged(&session.remote_path, &upload, expected, |now| {
-            session.may_replace(now)
+        .replace_if_unchanged(&before.remote_path, &upload, expected, |now| {
+            before.may_replace(now, &upload)
         })
         .await
     {
@@ -1293,6 +1314,7 @@ mod tests {
             dirty,
             conflict: false,
             accepted_remote: None,
+            uploading: false,
             last_error: None,
             updated_at: 0,
         }
@@ -1304,15 +1326,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut enc = session(&root, "enc", true, true);
         // 不这样会怎样：拿明文的指纹去比密文，永远对不上，每次同步都报冲突
-        assert!(enc.may_replace(Some(b"cipher")));
-        assert!(!enc.may_replace(Some(b"someone else's")));
-        assert!(!enc.may_replace(None), "远端被删掉也要问用户，不能悄悄重建");
-        assert!(session(&root, "plain", false, true).may_replace(Some(b"plaintext")));
+        assert!(enc.may_replace(Some(b"cipher"), b"new version"));
+        assert!(!enc.may_replace(Some(b"someone else's"), b"new version"));
+        assert!(!enc.may_replace(None, b"new version"), "远端被删掉也要问用户，不能悄悄重建");
+        assert!(session(&root, "plain", false, true).may_replace(Some(b"plaintext"), b"new version"));
 
         // 用户同意盖掉的只是他当时知道的那一份
         enc.accepted_remote = Some(remote_fingerprint(Some(b"someone else's")));
-        assert!(enc.may_replace(Some(b"someone else's")));
-        assert!(!enc.may_replace(Some(b"changed yet again")));
+        assert!(enc.may_replace(Some(b"someone else's"), b"new version"));
+        assert!(!enc.may_replace(Some(b"changed yet again"), b"new version"));
+
+        // 传到一半断掉留下的前半截是自己的；没传过就不能这么认
+        assert!(!enc.may_replace(Some(b"new ver"), b"new version"));
+        enc.uploading = true;
+        assert!(enc.may_replace(Some(b"new ver"), b"new version"));
+        assert!(!enc.may_replace(Some(b"not ours"), b"new version"));
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }
