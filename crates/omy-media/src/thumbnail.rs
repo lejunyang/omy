@@ -423,7 +423,7 @@ fn extract_frame(input: &FrameInput<'_>, at_seconds: f64, max_edge: u32) -> Resu
     // 避免为「零」单独写一个分支——那种特例后来总会被漏掉。
     let mut last_err = None;
     for seek in [SeekMode::Input, SeekMode::Output, SeekMode::None] {
-        match try_extract(input, at_seconds, max_edge, seek) {
+        match try_extract(input, at_seconds, max_edge, seek, ffprobe::has_libwebp()) {
             Ok(t) => return Ok(t),
             Err(e) => last_err = Some(e),
         }
@@ -443,11 +443,15 @@ enum SeekMode {
 }
 
 /// 按指定的 seek 策略跑一次 FFmpeg。
+///
+/// `webp` 为 `false` 表示这份 FFmpeg 不带 libwebp（Homebrew 的就是），这时先取无损的
+/// PNG，再和图片一样压成 JPEG。照旧要 WebP 的话三种 seek 全会失败，视频没有封面。
 fn try_extract(
     input: &FrameInput<'_>,
     at_seconds: f64,
     max_edge: u32,
     seek: SeekMode,
+    webp: bool,
 ) -> Result<Thumbnail> {
     let ss = format!("{at_seconds:.3}");
     let scale = format!("scale='min({max_edge},iw)':-2");
@@ -470,17 +474,18 @@ fn try_extract(
         "-vf", scale.as_str(),
         // 不要音频，省解码开销
         "-an",
+    ].map(std::ffi::OsStr::new));
+    // 输出到 stdout 必须显式指定格式
+    let encoder: &[&str] = if webp {
         // 显式有损 + 指定质量。不指定的话 libwebp 用默认 75，
         // 而我们要与图片路径保持一致（同一个库里两种质量会让
-        // 相邻的两张缩略图清晰度肉眼可辨）
-        "-c:v", "libwebp",
-        "-lossless", "0",
+        // 相邻的两张缩略图清晰度肉眼可辨）。
         // 同上：必须用 -q:v，-quality 在某些构建上被静默忽略
-        "-q:v", q.as_str(),
-        // 输出到 stdout 必须显式指定格式
-        "-f", "webp",
-        "-",
-    ].map(std::ffi::OsStr::new));
+        &["-c:v", "libwebp", "-lossless", "0", "-q:v", q.as_str(), "-f", "webp", "-"]
+    } else {
+        &["-c:v", "png", "-f", "image2pipe", "-"]
+    };
+    args.extend(encoder.iter().map(std::ffi::OsStr::new));
 
     let out = match input {
         FrameInput::Piped(data) => ffprobe::run_piped(Tool::Ffmpeg, &args, data.to_vec())?,
@@ -507,6 +512,11 @@ fn try_extract(
         ))
     })?;
     let (w, h) = (img.width(), img.height());
+
+    if !webp {
+        let bytes = encode_within_limit(&img, ThumbFormat::Jpeg, DEFAULT_QUALITY)?;
+        return Ok(Thumbnail { bytes, width: w, height: h, format: ThumbFormat::Jpeg });
+    }
 
     if out.stdout.len() > SIZE_LIMIT {
         // 超限则重新编码压一遍，而不是直接失败。
@@ -564,7 +574,7 @@ mod tests {
         assert!(back.get_pixel(20, 70)[2] > 150, "下半应当是蓝的");
     }
 
-    /// 透明的地方不能变黑：有 FFmpeg 时保留透明，没有时垫白底。
+    /// 透明的地方不能变黑：能编 WebP 时保留透明，不能时垫白底。
     ///
     /// 不这样会怎样：黑线条的透明图标，缩略图是一整块黑。
     #[test]
@@ -580,7 +590,8 @@ mod tests {
         assert!(back.get_pixel(50, 32)[0] > 240, "透明处应当是白的");
         assert!(back.get_pixel(10, 32)[0] < 20, "不透明处不受影响");
 
-        if ffprobe::has_ffmpeg() {
+        // 只看有没有 FFmpeg 不够，Homebrew 的不带 libwebp
+        if ffprobe::has_libwebp() {
             let webp = from_image_bytes(png.get_ref(), 320, ThumbFormat::WebP).unwrap();
             let back = image::load_from_memory(&webp.bytes).unwrap().to_rgba8();
             assert!(back.get_pixel(50, 32)[3] < 20, "透明要保留");
@@ -846,6 +857,22 @@ mod tests {
         // 顺序也重要：快的在前。反过来会让所有视频都走慢路径
         assert_eq!(modes.first(), Some(&SeekMode::Input), "应先试最快的输入级 seek");
         assert_eq!(modes.last(), Some(&SeekMode::None), "最后兜底才是不 seek");
+    }
+
+    /// FFmpeg 不带 libwebp 时，视频照样有封面，而且是挑的那一帧。
+    ///
+    /// 不这样会怎样：在 macOS 上用 Homebrew 的 FFmpeg 加密视频，全都没有封面，图片却有。
+    #[test]
+    fn video_frames_fall_back_to_jpeg_without_libwebp() {
+        let Some(path) = crate::prepare::tests::red_then_blue("no-webp.mp4") else { return };
+        for (at, channel) in [(2.0, 0), (8.0, 2)] {
+            let t = try_extract(&FrameInput::File(&path), at, 320, SeekMode::Input, false).expect("应当有封面");
+            assert_eq!(image::guess_format(&t.bytes).expect("是图片"), image::ImageFormat::Jpeg);
+            assert_eq!((t.format, t.width, t.height), (ThumbFormat::Jpeg, 160, 120));
+            let img = image::load_from_memory(&t.bytes).expect("能解码").to_rgb8();
+            assert!(img.get_pixel(80, 60)[channel] > 150, "第 {at} 秒");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

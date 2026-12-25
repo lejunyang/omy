@@ -54,7 +54,7 @@ omy encrypt --thumbnail-frame 83.5 movie.mp4
 选中单个视频后，加密对话框里有「视频处理…」。那里能一边播放一边拖进度条选封面帧，进度条、时间码、画面三者联动，不必靠盲填时间点。
 :::
 
-想确认取到的帧是否如预期，可以导出来看（格式是 WebP，需要密码）：
+想确认取到的帧是否如预期，可以导出来看（格式是 WebP，FFmpeg 不带 WebP 编码器时是 JPEG；需要密码）：
 
 ```bash
 omy info --extract-thumbnail thumb.webp --with-password movie.mp4.omy

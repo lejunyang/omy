@@ -127,7 +127,7 @@ omy info [OPTIONS] <FILE>
 | 选项 | 说明 |
 |---|---|
 | `--with-password` | 提供密码以查看加密的元信息（原文件名等） |
-| `--extract-thumbnail <PATH>` | 把缩略图导出到指定路径（需密码，格式为 WebP） |
+| `--extract-thumbnail <PATH>` | 把缩略图导出到指定路径（需密码，格式为 WebP；FFmpeg 不带 WebP 编码器时是 JPEG） |
 
 不带密码可见的是公开字段：格式版本、UUID、算法、KDF 参数、分块大小、块数、密文与明文大小。`Slot 占用` 恒为「未知」——设计上不可探测。
 

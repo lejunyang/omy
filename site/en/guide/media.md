@@ -54,7 +54,7 @@ omy encrypt --thumbnail-frame 83.5 movie.mp4
 With a single video selected, the encryption dialog offers "Video processing…". There you can play and scrub to choose the cover frame — the scrubber, the timecode and the picture stay in sync, so you never have to guess a timestamp.
 :::
 
-To confirm the frame you got, export it (WebP format, password required):
+To confirm the frame you got, export it (WebP format, or JPEG if your FFmpeg has no WebP encoder; password required):
 
 ```bash
 omy info --extract-thumbnail thumb.webp --with-password movie.mp4.omy

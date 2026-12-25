@@ -489,11 +489,11 @@ fn extract_moov(data: &[u8]) -> crate::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 前 5 秒红、后 5 秒蓝的视频。没装完整版 FFmpeg 时返回 `None`，用例跳过。
-    fn red_then_blue(name: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn red_then_blue(name: &str) -> Option<std::path::PathBuf> {
         let out = std::env::temp_dir().join(format!("omy-prepare-{}-{name}", std::process::id()));
         let args = [
             "-y", "-v", "error",

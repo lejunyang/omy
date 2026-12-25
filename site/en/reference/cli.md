@@ -127,7 +127,7 @@ omy info [OPTIONS] <FILE>
 | Option | Notes |
 |---|---|
 | `--with-password` | Supply a password to see encrypted metadata (original filename etc.) |
-| `--extract-thumbnail <PATH>` | Export the thumbnail (password required, WebP format) |
+| `--extract-thumbnail <PATH>` | Export the thumbnail (password required, WebP format, or JPEG if your FFmpeg has no WebP encoder) |
 
 Without a password the public fields are visible: format version, UUID, cipher, KDF parameters, chunk size, chunk count, ciphertext and plaintext sizes. Slot occupancy always reads "unknown" — unprobeable by design.
 
