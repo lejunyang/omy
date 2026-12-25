@@ -42,6 +42,24 @@ Alpine 等 musl 系统请选择对应架构的 musl CLI；该版本静态链接�
 
 Linux 与 macOS（Intel）的产物经过 CI 编译与打包，但尚未在真机上实测运行；Windows、Android 与 macOS（Apple Silicon）已实测。
 
+### 核对下载的文件
+
+0.0.1 之后的版本附带 `SHA256SUMS.txt`，列出每个文件的 SHA-256。和下载的文件放在同一个目录里核对：
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+# macOS：算出来的值与文件里那一行比较
+shasum -a 256 omy-*.tar.gz
+```
+
+```powershell
+# Windows：算出来的值与文件里那一行比较（大小写不同没关系）
+Get-FileHash .\omy-*.zip -Algorithm SHA256
+```
+
+对得上说明下载没有损坏，与发布页上的是同一个文件。
+
 下载后把 `omy`（Windows 上是 `omy.exe`）可执行文件放到 `PATH` 里的任一目录即可。验证一下：
 
 ```bash

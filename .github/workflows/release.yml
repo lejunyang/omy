@@ -261,6 +261,8 @@ jobs:
     if: needs.decide.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
     steps:
       - uses: actions/checkout@v7
 
@@ -354,8 +356,8 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: 构建 APK
-        # 产出的是未签名 APK：签名密钥不能进仓库，也不该由 CI 代持。
-        # 需要正式签名版时由维护者本地签，或另配 secrets 后在此加签名步骤。
+        # 产出的是未签名 APK：签名密钥不能进仓库。配了签名 secrets 时由后面的
+        # 「签名 APK」补签，没配就照旧发未签名的。
         run: osdk run --no-deps android-release-build
 
       - name: 收集 APK
@@ -383,6 +385,22 @@ jobs:
               shutil.copyfile(source, destination)
               print(f'{destination}: {abi}, {destination.stat().st_size} bytes')
           PY
+
+      - name: 签名 APK
+        id: sign
+        # 未签名的 APK 装不上。四个 secret 都配好才签，配置方法见同目录 README。
+        # 一个都没配时发未签名的，说明里会写明；只配了一部分则直接失败，免得以为
+        # 签了其实没签。
+        #
+        # 密钥丢了或换了，已安装的用户就再也升级不了（只能卸载重装，应用私有目录里
+        # 的登录态随之丢失），所以这把密钥必须另外备份。
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          bash scripts/sign-apk.sh out/*.apk
 
       - uses: actions/upload-artifact@v7.0.1
         with:
@@ -692,10 +710,29 @@ jobs:
       - name: 列出产物
         run: ls -laR artifacts/
 
+      - name: 生成校验和
+        # Release 里的文件是平铺的，所以只记文件名，下载到同一个目录后一条
+        # `sha256sum -c SHA256SUMS.txt --ignore-missing` 就能验
+        run: |
+          find artifacts -type f -print0 | sort -z | while IFS= read -r -d '' f; do
+            (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
+          done > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          mv SHA256SUMS.txt artifacts/
+          cat artifacts/SHA256SUMS.txt
+
       - name: 生成 Release 说明
         env:
           VERSION: ${{ needs.decide.outputs.version }}
+          APK_SIGNED: ${{ needs.build-android.outputs.signed }}
         run: |
+          if [ "$APK_SIGNED" = "true" ]; then
+            apk_mark='已签名'
+            apk_note='- APK 已签名，安装前需允许未知来源'
+          else
+            apk_mark='**未签名**'
+            apk_note='- APK **未签名**，需自行签名后安装，并允许未知来源'
+          fi
           {
             echo "## omy v${VERSION}"
             echo
@@ -712,8 +749,9 @@ jobs:
             echo "| \`*-aarch64-apple-darwin.tar.gz\` | macOS（Apple Silicon，内置 FFmpeg） |"
             echo "| \`*-x86_64-apple-darwin.tar.gz\` | macOS（Intel，内置 FFmpeg） |"
             echo "| \`*-aarch64-apple-darwin-cli.tar.gz\` / \`*-x86_64-apple-darwin-cli.tar.gz\` | macOS Apple Silicon / Intel 独立 CLI |"
-            echo "| \`*-android-arm64.apk\` | Android ARM64（arm64-v8a，**未签名**） |"
-            echo "| \`*-android-x64.apk\` | Android x64（x86_64，**未签名**） |"
+            echo "| \`*-android-arm64.apk\` | Android ARM64（arm64-v8a，${apk_mark}） |"
+            echo "| \`*-android-x64.apk\` | Android x64（x86_64，${apk_mark}） |"
+            echo "| \`SHA256SUMS.txt\` | 以上全部文件的 SHA-256 校验和 |"
             echo
             echo "### 平台验证状态"
             echo
@@ -737,7 +775,7 @@ jobs:
             echo "### 说明"
             echo
             echo "- \`omy\` 是命令行工具，\`omy-gui\` 是图形界面"
-            echo "- APK **未签名**，需自行签名后安装，并允许未知来源"
+            echo "$apk_note"
             echo "- AppImage 若无 FUSE，可用 \`./omy_*.AppImage --appimage-extract-and-run\` 运行"
             echo "- 装完建议先跑 \`omy doctor\` 确认本机实际能力"
             echo

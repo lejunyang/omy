@@ -44,6 +44,24 @@ Service provider such as GNOME Keyring; missing services produce an explicit err
 
 The Linux and macOS (Intel) artifacts are compiled and packaged in CI but have not been exercised on real machines; Windows, Android, and macOS (Apple Silicon) have been tested.
 
+### Check the download
+
+Releases after 0.0.1 include `SHA256SUMS.txt` with the SHA-256 of every file. Put it in the same folder as the download and check:
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+# macOS: compare the result with the matching line in the file
+shasum -a 256 omy-*.tar.gz
+```
+
+```powershell
+# Windows: compare the result with the matching line in the file (letter case does not matter)
+Get-FileHash .\omy-*.zip -Algorithm SHA256
+```
+
+A match means the download is intact and is the same file as on the release page.
+
 Put the `omy` executable (`omy.exe` on Windows) anywhere on your `PATH`, then check it:
 
 ```bash
