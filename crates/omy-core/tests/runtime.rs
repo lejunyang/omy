@@ -62,13 +62,13 @@ fn make_encrypted(
     plaintext.to_vec()
 }
 
-/// 目录里是否存在 `<stem>.*.tmp` 形式的临时文件。
+/// 目录里是否还有临时文件。
 /// tmp 名带 pid/nonce（见 AtomicWriter::create），无法按固定名字比对。
-fn any_tmp(dir: &Path, stem: &str) -> bool {
-    fs::read_dir(dir).expect("read_dir").flatten().any(|e| {
-        let n = e.file_name().to_string_lossy().into_owned();
-        n.starts_with(&format!("{stem}.")) && n.ends_with(".tmp")
-    })
+fn any_tmp(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .expect("read_dir")
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
 }
 
 // ============================================================
@@ -124,7 +124,7 @@ fn aborted_writer_does_not_create_target() {
 
     assert!(!target.exists(), "abort 后目标文件不应存在");
     // tmp 名带 pid/nonce（见 AtomicWriter::create），按前缀+后缀扫描
-    assert!(!any_tmp(&d, "never.bin"), "abort 后临时文件必须被删除");
+    assert!(!any_tmp(&d), "abort 后临时文件必须被删除");
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn dropped_writer_cleans_up_without_commit() {
     }
 
     assert!(!target.exists(), "未提交的写入不应产生目标文件");
-    assert!(!any_tmp(&d, "dropped.bin"), "drop 必须清理临时文件");
+    assert!(!any_tmp(&d), "drop 必须清理临时文件");
 }
 
 #[test]
@@ -194,19 +194,46 @@ fn concurrent_writes_to_same_target_all_succeed() {
         .fold(0, |acc, i| acc ^ i);
     assert_eq!(written, (0..16u8).fold(0, |a, i| a ^ i));
     assert_eq!(fs::read(&target).unwrap().len(), 1, "最后一次提交的内容必须完整");
-    assert!(!any_tmp(&d, "shared.bin"), "提交后不应残留临时文件");
+    assert!(!any_tmp(&d), "提交后不应残留临时文件");
 }
 
 #[test]
-fn cleanup_stale_removes_tmp_and_progress() {
-    let d = tmpdir("cleanup");
-    fs::write(d.join("a.omy.tmp"), b"junk").expect("w1");
-    fs::write(d.join("b.omy.progress"), b"junk").expect("w2");
-    fs::write(d.join("keep.omy"), b"real").expect("w3");
+fn temp_name_does_not_grow_with_the_target_name() {
+    // Linux 与 Android 的文件名上限是 255 字节。临时名若拼在原名后面，
+    // 84 个汉字（252 字节）的文件名本身合法，还原时却创建不出临时文件。
+    // Windows 按字符数算上限，跑不出这个错误，所以直接断言临时名的长度。
+    let d = tmpdir("long-name");
+    let target = d.join(format!("{}.txt", "长".repeat(83)));
+    let mut w = AtomicWriter::create(&target).expect("长文件名必须能写");
+    let tmp = fs::read_dir(&d).expect("read_dir").flatten().next().expect("临时文件").file_name();
+    assert!(tmp.len() < 100, "临时名必须与目标名无关，实际 {} 字节", tmp.len());
+    w.write_all(b"x").expect("write");
+    w.commit().expect("commit");
+    assert_eq!(fs::read(&target).expect("read"), b"x");
+}
 
-    let n = cleanup_stale(&d).expect("cleanup");
-    assert_eq!(n, 2, "应清理 2 个残留文件");
-    assert!(d.join("keep.omy").exists(), "正常文件不能被误删");
+#[test]
+fn cleanup_only_removes_our_own_old_leftovers() {
+    // 解密被强杀会留下明文临时文件，没人清就一直在。但清理条件放宽一点点
+    // 就会删掉别的程序的 .tmp，或者另一个 omy 进程正在写的文件。
+    let d = tmpdir("cleanup");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    let put = |name: &str, aged: bool| {
+        let f = fs::File::create(d.join(name)).expect("create");
+        if aged {
+            f.set_times(fs::FileTimes::new().set_modified(old)).expect("times");
+        }
+    };
+    put(".omy-1.a-0.tmp", true);
+    put(".omy-2.b-0.tmp", false);
+    put("report.docx.tmp", true);
+    put("keep.omy", true);
+
+    assert_eq!(cleanup_stale(&d), 1, "只该删掉自己留下的旧残留");
+    assert!(!d.join(".omy-1.a-0.tmp").exists());
+    for keep in [".omy-2.b-0.tmp", "report.docx.tmp", "keep.omy"] {
+        assert!(d.join(keep).exists(), "不该删 {keep}");
+    }
 }
 
 // ============================================================

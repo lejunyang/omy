@@ -8,7 +8,7 @@
 //! 本模块实现规范 §10 的五步流程：
 //!
 //! ```text
-//! 1. 写入 <target>.<pid>.<nonce>.tmp
+//! 1. 写入同目录下的 .omy-<pid>.<nonce>.tmp
 //! 2. fsync(文件)
 //! 3. fsync(父目录)          ← 容易遗漏，但在部分文件系统上必需
 //! 4. rename(tmp → target)   ← 同文件系统内原子
@@ -35,11 +35,17 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
-/// 原子写入使用的临时文件后缀。
-pub const TMP_SUFFIX: &str = ".tmp";
+/// 原子写入使用的临时文件前缀与后缀。
+///
+/// 前缀让 [`cleanup_stale`] 认得出哪些是自己留下的：用户目录里的 `.tmp` 多半
+/// 是别的程序的，按后缀删会误伤。
+const TMP_PREFIX: &str = ".omy-";
+/// 见 [`TMP_PREFIX`]。
+const TMP_SUFFIX: &str = ".tmp";
 
-/// 断点续传的进度文件后缀（移动端后台挂起场景，规范 §10）。
-pub const PROGRESS_SUFFIX: &str = ".progress";
+/// 残留多久之后才清理。正在写的临时文件会不断更新修改时间，一天没动过的
+/// 只可能是被强行结束的进程留下的。
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// 进程内自增序号：参与临时文件名，避免同一纳秒内的并发创建发生撞名。
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -146,9 +152,13 @@ impl std::fmt::Debug for AtomicWriter {
 impl AtomicWriter {
     /// 创建临时文件并准备写入。
     ///
-    /// 临时文件名为 `<target>.<pid>.<nonce><TMP_SUFFIX>`，与目标**同目录**——
+    /// 临时文件名为 `.omy-<pid>.<nonce>.tmp`，与目标**同目录**——
     /// 这是 rename 原子性的前提（跨文件系统的 rename 不是原子操作，且多数平台
     /// 直接失败）。
+    ///
+    /// 名字里**不能带目标文件名**：Linux 与 Android 的单个文件名上限是 255
+    /// 字节，在原名后面再加三十来个字节，七十多个汉字的文件名就创建不出来——
+    /// 能加密，却永远还原不回来。
     ///
     /// 名字必须每个实例唯一，不能固定为 `<target>.tmp`：两个并发写入者（例如
     /// 两个 Tauri 命令线程同时保存同一配置）会共用同一个 tmp 文件，先提交者
@@ -170,12 +180,8 @@ impl AtomicWriter {
             .map_or(0, |d| d.as_nanos());
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.{}.{:x}-{}{}",
-            target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+            "{TMP_PREFIX}{}.{nanos:x}-{seq}{TMP_SUFFIX}",
             std::process::id(),
-            nanos,
-            seq,
-            TMP_SUFFIX
         );
         let tmp = dir.join(tmp_name);
 
@@ -487,33 +493,29 @@ pub fn restrict_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 清理指定目录下遗留的 `.tmp` 与 `.progress` 文件。
+/// 清理指定目录下、被强行结束的进程留下的临时文件，返回删除的个数。
 ///
-/// 应在应用启动时调用，清除上次异常退出的残留。
-/// 返回被删除的文件数。
+/// 正常退出或出错时 [`AtomicWriter`] 会自己删掉临时文件；断电、强杀时不会，
+/// 而解密的临时文件是**明文**。调用方在往一个目录写东西之前顺手调一次。
 ///
-/// # Errors
-///
-/// 读取目录失败时返回 [`Error::Io`]。单个文件删除失败会被跳过，不中断整体清理。
-pub fn cleanup_stale(dir: &Path) -> Result<usize> {
-    if !dir.is_dir() {
-        return Ok(0);
-    }
-    let mut n: usize = 0;
-    let rd = fs::read_dir(dir).map_err(|e| io_err(dir, "read_dir", &e))?;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if (name.ends_with(TMP_SUFFIX) || name.ends_with(PROGRESS_SUFFIX))
-            && fs::remove_file(&path).is_ok()
-        {
-            n = n.saturating_add(1);
-        }
-    }
-    Ok(n)
+/// 只认自己的命名，且一天没动过才删——同目录可能有另一个进程正在写。
+/// 不返回错误：清理残留失败不该影响用户正在做的事。
+pub fn cleanup_stale(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let ours = name
+                .to_str()
+                .is_some_and(|n| n.starts_with(TMP_PREFIX) && n.ends_with(TMP_SUFFIX));
+            ours && e.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_AFTER)
+            })
+        })
+        .filter(|e| fs::remove_file(e.path()).is_ok())
+        .count()
 }
