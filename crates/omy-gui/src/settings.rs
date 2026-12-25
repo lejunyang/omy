@@ -78,8 +78,8 @@ pub(crate) fn clear_telegram_place_urls(config: &mut omy_config::Config) -> bool
 /// 设置页拿到的是「打开设置那一刻」的整份配置。直接整份写回的话，这期间
 /// CLI（`remote add-webdav`）刚加的位置会被前端快照里那份旧 `remote.places`
 /// 静默冲掉——这正是 `remote.places` 数组的丢失更新。所以这里进共享跨进程锁
-/// 后**重读磁盘最新配置**，只覆盖设置页管得了的标量组；位置数组、Telegram
-/// 自定义 `api_id`、密码管理器关联这三项由各自的入口维护，一律保留磁盘上的
+/// 后**重读磁盘最新配置**，只覆盖设置页管得了的标量组；位置数组（含移除过的
+/// 账号）、Telegram 自定义 `api_id`、密码管理器关联这三项由各自的入口维护，一律保留磁盘上的
 /// 最新值，不被前端快照回退。
 ///
 /// # Errors
@@ -115,6 +115,7 @@ pub fn config_set(
     // 锁内重读磁盘最新配置，再覆盖设置页管得了的组；保留三项别的入口拥有的子树。
     omy_config::Config::update(|fresh| {
         let disk_places = fresh.remote.places.clone();
+        let disk_detached = fresh.remote.detached.clone();
         let disk_api_id = fresh.remote.telegram_api_id;
         let disk_api_hash = fresh.remote.telegram_api_hash.clone();
         let disk_associations = fresh.password_managers.keepassxc.associations.clone();
@@ -124,6 +125,7 @@ pub fn config_set(
         fresh.file_keys = disk_file_keys;
         fresh.serve.last_dir = disk_share_dir;
         fresh.remote.places = disk_places;
+        fresh.remote.detached = disk_detached;
         fresh.remote.telegram_api_id = disk_api_id;
         fresh.remote.telegram_api_hash = disk_api_hash;
         fresh.password_managers.keepassxc.associations = disk_associations;
