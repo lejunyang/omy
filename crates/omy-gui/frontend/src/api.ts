@@ -134,16 +134,17 @@ export const videoInfo = (token: any): Promise<any> => invoke('video_info', { to
  * `req` 形如 `{ token, container, faststart, encode }`，`encode` 为 null
  * 时只转封装（`-c copy`，秒级完成、零画质损失）。
  *
- * 产物是 `.omytmp-` 前缀的临时文件，**调用方有责任**在用完或取消后调
- * `discardConverted` 删掉它——那可能是几个 GB。
+ * 产物是 `.omytmp-` 前缀的明文中间文件。加密成功、锁定、退出时后端会删，
+ * 放弃不用时由调用方调 `discardConverted`。
  */
 export const convertVideo = (req: any): Promise<any> => invoke('convert_video', { req });
 
-/** 删除转换产生的中间文件。
+/** 删除转换产生的中间文件；传 null 则中止正在进行的转换。
  *
- * 后端只删 `.omytmp-` 前缀的文件，所以这个接口不能被用来删任意文件。
+ * 后端只删它自己登记过的转换产物，所以这个接口不能被用来删任意文件。
  */
-export const discardConverted = (token: any): Promise<any> => invoke('discard_converted', { token });
+export const discardConverted = (token: string | null): Promise<void> =>
+  invoke('discard_converted', { token });
 
 /* ---------------- 加密 ---------------- */
 

@@ -303,65 +303,86 @@ fn write_keys_sidecar(
     Ok(())
 }
 
-/// 重写边车，保留认不出来的旧包裹。
+/// 改写一份边车里「谁能解开目录名」。
 ///
-/// 与文件槽位的 `OtherSlots::Carry` 对齐：改密码不该让挂在这棵树上的
-/// 恢复码失效。两处语义不一致的话，会出现「恢复码开得了每个文件、
-/// 却打不开目录名」这种半残状态。
-fn rewrite_keys_sidecar(
-    dir: &Path,
-    keep: &[Kek],
-    dk: &crate::dirsidecar::DirKey,
-    vault_salt: &[u8; 16],
-    cipher: CipherId,
-    others: crate::keyslot::OtherSlots,
-) -> Result<()> {
-    let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
-    // 无论 Carry 还是 Discard 都要读一次：**判断模式需要它**。
-    // 只在 Carry 时读的话，remove 会让整棵树静默退回可否认模式——
-    // 用户只是想踢掉一个人，却连带丢了「能看清有几把钥匙」这个能力
+/// 与文件的 slot 区走同一套判断（[`crate::keyslot::plan_slots`]）。两处语义不
+/// 一致时会出现半残状态：恢复码开得了每个文件，却打不开目录名；或者已经
+/// 作废的旧密码仍能列出全部目录名。
+fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
+    use crate::dirsidecar as sc;
+    let path = dir.join(sc::KEYS_SIDECAR);
     let raw = std::fs::read(&path).ok();
-    let was_managed = raw.as_deref().is_some_and(crate::dirsidecar::is_managed);
-    // Discard 时不搬旧包裹：remove 的语义就是不要旧的那些
-    let old = match others {
-        crate::keyslot::OtherSlots::Carry => raw.clone(),
-        crate::keyslot::OtherSlots::Discard => None,
-    };
-    // 原边车是可管理模式的话，新的也必须是——否则换一次密码整棵树就
-    // 静默退回可否认模式，用户收不到任何提示，只会在下次想精确删某个
-    // 协作者时发现能力没了。单文件的 reencrypt 犯过同样的错
-    let blob = if was_managed {
-        // 目录按 keep 重建，不能搬旧的：rekey 之后能解开边车的只有 keep
-        // 里那些，搬旧目录会让它谎称「恢复码还在」而其实已经废了
-        let mut sd = crate::slotdir::SlotDirectory::new();
-        for i in 0..keep.len().min(crate::header::SLOT_COUNT) {
-            sd.set(i, crate::slotdir::SlotEntry::of(crate::slotdir::SlotKind::Vault))?;
+    // 带公钥授权的边车坏了不能当成「没有边车」重建：那样会静默丢掉全部公钥
+    if raw.as_deref().is_some_and(|b| sc::has_public_access(b) && !sc::is_sidecar(b)) {
+        return Err(Error::HeaderMacMismatch);
+    }
+    let old = raw.filter(|b| sc::is_sidecar(b));
+
+    let blob = match old {
+        // 轮换换掉了每个文件的 FEK，能打开它们的只剩 keep，槽位也从 0 重排，
+        // 边车跟着重建。边车丢了或坏了时同样只能重建
+        None => fresh_sidecar(ctx)?,
+        // 密码操作不改变公钥授权，两种入口分别管理
+        Some(old) if ctx.rotate => {
+            sc::preserve_public_access(&old, fresh_sidecar(ctx)?, ctx.dk)?
         }
-        crate::dirsidecar::build_sidecar_managed(
-            keep,
-            &sd,
-            dk,
-            vault_salt,
-            &random_nonce(),
-            cipher,
-        )?
-    } else {
-        crate::dirsidecar::rebuild_sidecar_carrying(
-            old.as_deref(),
-            keep,
-            dk,
-            vault_salt,
-            &random_nonce(),
-            cipher,
-        )?
-    };
-    // 密码操作不改变公钥授权，两种入口分别管理；不能在 Discard 时丢公钥。
-    let blob = match raw.as_deref() {
-        Some(previous) => crate::dirsidecar::preserve_public_access(previous, blob, dk)?,
-        None => blob,
+        Some(old) => {
+            let open = |k: &Kek| {
+                sc::open_sidecar_at(&old, &[k.duplicate()], ctx.vault_salt, ctx.cipher).ok()
+            };
+            // 上次只改成一半的树，这份边车可能已经换成 keep 里的钥匙了
+            let (unlocked, dk) = ctx
+                .unlock
+                .iter()
+                .find_map(|k| open(k).map(|(dk, _, _)| (Some(k), dk)))
+                .or_else(|| ctx.keep.iter().find_map(|k| open(k).map(|(dk, _, _)| (None, dk))))
+                .ok_or(Error::NoMatchingSlot)?;
+            let directory = if sc::is_managed(&old) {
+                Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt, ctx.cipher)?)
+            } else {
+                None
+            };
+            let layout = crate::keyslot::plan_slots(
+                ctx.keep,
+                unlocked,
+                &|k, i| sc::opens_slot(&old, k, i, ctx.vault_salt, ctx.cipher),
+                directory.as_ref(),
+                ctx.others,
+                ctx.newcomer,
+            )?;
+            sc::rewrite_sidecar(
+                &old,
+                &layout.plans,
+                layout.directory.as_ref(),
+                &dk,
+                ctx.vault_salt,
+                &random_nonce(),
+                ctx.cipher,
+            )?
+        }
     };
     crate::fsatomic::write_atomic(&path, &blob)?;
     Ok(())
+}
+
+/// 只含 `keep` 的新边车，钥匙依次占 slot 0..n，与轮换后的文件一致。
+///
+/// 模式跟着整棵树走：可管理的树不能因此静默退回可否认模式，用户只会在下次
+/// 想精确删某个协作者时发现能力没了。
+fn fresh_sidecar(ctx: &RekeyCtx<'_>) -> Result<Vec<u8>> {
+    let nonce = random_nonce();
+    if !ctx.managed {
+        return crate::dirsidecar::build_sidecar(
+            ctx.keep, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+        );
+    }
+    let mut dir = crate::slotdir::SlotDirectory::new();
+    for i in 0..ctx.keep.len().min(crate::header::SLOT_COUNT) {
+        dir.set(i, crate::slotdir::SlotEntry::of(crate::slotdir::SlotKind::Vault))?;
+    }
+    crate::dirsidecar::build_sidecar_managed(
+        ctx.keep, &dir, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+    )
 }
 
 /// 从一个密文目录读出 DK。
@@ -370,7 +391,7 @@ fn rewrite_keys_sidecar(
 ///
 /// - 边车文件不存在或读不出来
 /// - [`Error::NoMatchingSlot`]：手头的钥匙都打不开它
-fn read_keys_sidecar(
+pub(crate) fn read_keys_sidecar(
     dir: &Path,
     keks: &[Kek],
     vault_salt: &[u8; 16],
@@ -416,23 +437,32 @@ pub fn tree_slots(
     Ok(TreeSlots { managed: true, directory: Some(dir), current: at })
 }
 
-/// 在可管理模式下精确清掉某一个槽位。
+/// 在可管理模式下精确撤销某一把钥匙。
 ///
-/// 整棵树的每个密文目录都有一份边车，所以要逐个改写——漏掉一个，那个
-/// 子目录被单独拷走时被删的钥匙仍然能解开它的名字。
+/// 边车与**每个文件**都要改。边车只管目录名：只清边车的话，对方看不到文件夹
+/// 名字，却照样能用原来的密码打开里面每一个文件。所以耗时与文件数成正比，
+/// 不过每个文件只改头部，不重写载荷。
+///
+/// 先改文件、最后改边车。中途有文件改不动就不碰边车：槽位清单里那把钥匙还在，
+/// 用户处理完原因可以再删一次。反过来的话清单里已经没有它，剩下的文件就再也
+/// 没有入口去撤销了。
+///
+/// 已经复制出去的旧文件不受影响，那是独立的密文。
 ///
 /// # Errors
 ///
 /// - 不是可管理模式、或手头钥匙解不开边车
 /// - `slot` 正是当前这把钥匙所在的槽（删掉自己之后就没法继续操作了）
 /// - 目标槽本来就是空的
+///
+/// 单个文件的失败记进 `failed`，此时撤销**没有完成**。
 pub fn tree_remove_slot(
     root: &Path,
     keks: &[Kek],
     slot: usize,
     vault_salt: &[u8; 16],
     cipher: CipherId,
-) -> Result<usize> {
+) -> Result<RekeyReport> {
     let info = tree_slots(root, keks, vault_salt, cipher)?;
     let Some(dir) = info.directory else {
         return Err(Error::MalformedTlv {
@@ -453,42 +483,82 @@ pub fn tree_remove_slot(
         });
     }
 
-    let mut after = dir;
-    after.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let mut rep = RekeyReport { root: root.to_path_buf(), ..RekeyReport::default() };
+    visit_tree(root, &mut |p, is_dir| {
+        if is_dir {
+            return;
+        }
+        match clear_file_slot(p, keks, slot) {
+            Ok(()) => rep.changed = rep.changed.saturating_add(1),
+            Err(e) => rep.failed.push((p.to_path_buf(), e.to_string())),
+        }
+    });
+    if !rep.is_complete() {
+        return Ok(rep);
+    }
 
     // 每个密文目录各改一份。逐个而不是只改根：任一子目录被单独拷走时
     // 也要拒绝那把被删的钥匙，否则「删掉了」只在根目录成立
-    let mut changed = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let path = cur.join(crate::dirsidecar::KEYS_SIDECAR);
-        if let Ok(blob) = std::fs::read(&path)
-            && crate::dirsidecar::is_managed(&blob)
-            && let Ok((dk, nonce, _)) =
-                crate::dirsidecar::open_sidecar_at(&blob, keks, vault_salt, cipher)
-        {
-            let mut plans: Vec<crate::dirsidecar::SidecarPlan> =
-                (0..crate::dirsidecar::SIDECAR_SLOTS)
-                    .map(|_| crate::dirsidecar::SidecarPlan::Keep)
-                    .collect();
-            if let Some(p) = plans.get_mut(slot) {
-                *p = crate::dirsidecar::SidecarPlan::Clear;
-            }
-            let out = crate::dirsidecar::rewrite_sidecar_managed(
-                &blob, &plans, &after, &dk, vault_salt, &nonce, cipher,
-            )?;
-            crate::fsatomic::write_atomic(&path, &out)?;
-            changed = changed.saturating_add(1);
+    visit_tree(root, &mut |p, is_dir| {
+        // 不是我们加密的目录没有边车可改
+        if !is_dir || !p.join(crate::dirsidecar::KEYS_SIDECAR).exists() {
+            return;
         }
-        let Ok(rd) = std::fs::read_dir(&cur) else { continue };
-        for ent in rd.flatten() {
-            let sub = ent.path();
-            if sub.is_dir() {
-                stack.push(sub);
-            }
+        if let Err(e) = clear_sidecar_slot(p, keks, slot, vault_salt, cipher) {
+            rep.failed.push((p.to_path_buf(), e.to_string()));
         }
+    });
+    Ok(rep)
+}
+
+/// 全部保留、只清掉一个槽的方案。
+fn plans_clearing(slot: usize) -> Vec<crate::keyslot::SlotPlan> {
+    use crate::keyslot::SlotPlan;
+    (0..crate::header::SLOT_COUNT)
+        .map(|i| if i == slot { SlotPlan::Clear } else { SlotPlan::Keep })
+        .collect()
+}
+
+/// 从一个文件里清掉指定的槽。
+///
+/// 不看文件自己的目录说那个槽占没占：旧版本改写树里的文件时没有同步目录，
+/// 它可能说是空的而其实有人。
+fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
+    let data = std::fs::read(path)?;
+    let opened = crate::file::open(&data, keks)?;
+    if usize::from(opened.slot_index) == slot {
+        return Err(Error::MalformedTlv {
+            tlv_type: 0,
+            reason: "this file has the key currently in use in that slot",
+        });
     }
-    Ok(changed)
+    let mut dir = opened.slot_directory()?;
+    dir.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let out = crate::keyslot::rewrite_slots_managed(&data, keks, &plans_clearing(slot), &dir)?;
+    // 顺序不能反：先确认当前钥匙还能打开，再覆盖原文件
+    crate::file::open(&out.bytes, keks)?;
+    crate::fsatomic::write_atomic(path, &out.bytes)?;
+    Ok(())
+}
+
+/// 从一个目录的边车里清掉指定的槽。
+fn clear_sidecar_slot(
+    dir: &Path,
+    keks: &[Kek],
+    slot: usize,
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<()> {
+    let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+    let blob = std::fs::read(&path)?;
+    let (dk, nonce) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
+    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    after.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let out = crate::dirsidecar::rewrite_sidecar(
+        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, &nonce, cipher,
+    )?;
+    crate::fsatomic::write_atomic(&path, &out)?;
+    Ok(())
 }
 
 /// 建目录并在需要时写入边车文件。
@@ -639,7 +709,7 @@ fn decrypt_into(
 }
 
 /// 解密一个目录的名字，必要时读它内部的长名边车文件。
-fn decrypt_dir_name_at(
+pub(crate) fn decrypt_dir_name_at(
     dir: &Path,
     disk_name: &str,
     dk: &crate::dirsidecar::DirKey,
@@ -846,7 +916,8 @@ pub fn rekey_tree(
     cipher: CipherId,
     others: crate::keyslot::OtherSlots,
 ) -> Result<RekeyReport> {
-    let params = RekeyParams { vault_salt, cipher, rotate: false, others };
+    let newcomer = crate::slotdir::SlotKind::Vault;
+    let params = RekeyParams { vault_salt, cipher, rotate: false, others, newcomer };
     rekey_tree_with_progress(root, unlock, keep, params, None)
 }
 
@@ -872,6 +943,10 @@ pub struct RekeyParams<'a> {
     pub rotate: bool,
     /// 认不出来的槽位怎么处理：只有 remove 该用 Discard。
     pub others: crate::keyslot::OtherSlots,
+    /// 新加的钥匙是什么类型，记进可管理模式的槽位目录。
+    ///
+    /// 恢复码若记成日常密码，之后「用恢复码重设密码」会把它当成旧密码清掉。
+    pub newcomer: crate::slotdir::SlotKind,
 }
 
 /// 同 [`rekey_tree`]，另外支持轮换文件密钥与进度上报。
@@ -902,7 +977,7 @@ pub fn rekey_tree_with_progress(
     params: RekeyParams<'_>,
     mut progress: Option<RekeyProgressFn<'_>>,
 ) -> Result<RekeyReport> {
-    let RekeyParams { vault_salt, cipher, rotate, others } = params;
+    let RekeyParams { vault_salt, cipher, rotate, others, newcomer } = params;
     if keep.is_empty() {
         return Err(Error::MalformedHeader {
             reason: "refusing to leave files with zero key slots; they could never be opened again",
@@ -922,7 +997,22 @@ pub fn rekey_tree_with_progress(
     // 改造之前目录名密钥由 keks[0] 派生，换密码就得把整棵树的目录名全部
     // 重新加密、逐个改名；增量备份要重传全部目录项，用户回到文件管理器
     // 还会发现文件夹「不见了」。现在这些都不再发生
-    let dk = read_keys_sidecar(root, unlock, vault_salt, cipher)?;
+    let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR))?;
+    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, unlock, vault_salt, cipher)?;
+    let managed = crate::dirsidecar::is_managed(&blob);
+
+    // 新钥匙要写进一个空槽时，先找一个**整棵树都空着**的下标。让每个文件各找
+    // 各的，会让同一把钥匙在不同文件里占不同的槽，之后按下标删除就会删错人。
+    // 放在动手之前：没有空槽要在改第一个文件之前就说
+    let opens_root = |k: &Kek| {
+        crate::dirsidecar::open_sidecar(&blob, &[k.duplicate()], vault_salt, cipher).is_ok()
+    };
+    let slot = if managed && !rotate && keep.iter().any(&opens_root) && !keep.iter().all(&opens_root)
+    {
+        Some(common_free_slot(root, unlock, vault_salt, cipher, others)?)
+    } else {
+        None
+    };
 
     let mut rep = RekeyReport { payload_rewritten: rotate, ..RekeyReport::default() };
     // 只有轮换才值得先数一遍：改密码是秒级的，为了显示「第 i / n 个」
@@ -935,6 +1025,8 @@ pub fn rekey_tree_with_progress(
         vault_salt,
         cipher,
         others,
+        newcomer: crate::keyslot::Newcomer { kind: newcomer, slot },
+        managed,
         rotate,
         total,
         done: 0,
@@ -942,7 +1034,7 @@ pub fn rekey_tree_with_progress(
     rekey_into(root, &mut ctx, &mut progress, &mut rep);
 
     // 根目录的边车也要重写——rekey_into 只处理子目录
-    if let Err(e) = rewrite_keys_sidecar(root, keep, &dk, vault_salt, cipher, others) {
+    if let Err(e) = rewrite_keys_sidecar(root, &ctx) {
         rep.failed.push((root.to_path_buf(), e.to_string()));
     }
 
@@ -1037,7 +1129,8 @@ pub fn retry_files(
                 cb(&shown, idx, total, done, bytes);
             }
         };
-        match rekey_one(path, unlock, keep, rotate, others, &mut on_bytes) {
+        let newcomer = crate::keyslot::Newcomer::PASSWORD;
+        match rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes) {
             Ok(written) => {
                 rep.changed = rep.changed.saturating_add(1);
                 rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
@@ -1081,6 +1174,10 @@ struct RekeyCtx<'a> {
     /// remove 承诺作废其它密码，实际第二个密码照样能解开整棵树——
     /// 用户以为撤销了访问权，实际没有。
     others: crate::keyslot::OtherSlots,
+    /// 新钥匙的类型与槽位。
+    newcomer: crate::keyslot::Newcomer,
+    /// 这棵树是不是可管理模式。
+    managed: bool,
     rotate: bool,
     /// 待处理的密文文件总数，用于「第 i / n 个」。
     total: usize,
@@ -1121,7 +1218,9 @@ fn rekey_into(
                 cb(&shown, idx, total, done, bytes_total);
             }
         };
-        match rekey_one(&p, ctx.unlock, ctx.keep, ctx.rotate, ctx.others, &mut on_bytes) {
+        match rekey_one(
+            &p, ctx.unlock, ctx.keep, ctx.rotate, ctx.others, ctx.newcomer, &mut on_bytes,
+        ) {
             Ok(written) => {
                 rep.changed = rep.changed.saturating_add(1);
                 rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
@@ -1141,8 +1240,75 @@ fn rekey_into(
         ) {
             continue;
         }
-        if let Err(e) = rewrite_keys_sidecar(&sub, ctx.keep, ctx.dk, ctx.vault_salt, ctx.cipher, ctx.others) {
+        if let Err(e) = rewrite_keys_sidecar(&sub, ctx) {
             rep.failed.push((sub, e.to_string()));
+        }
+    }
+}
+
+/// 找一个在整棵树的边车与文件里都空着的槽位下标。
+///
+/// 取并集而不只看根目录的边车：旧版本改密码时会把边车里的恢复码弄丢，而文件里
+/// 还留着。只看边车的话新钥匙会写进那个槽，把文件里的恢复码也盖掉。
+///
+/// # Errors
+///
+/// 没有这样的下标时返回 [`Error::TooManySlots`]。
+fn common_free_slot(
+    root: &Path,
+    keks: &[Kek],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+    others: crate::keyslot::OtherSlots,
+) -> Result<usize> {
+    use crate::header::SLOT_COUNT;
+    use crate::slotdir::{SlotDirectory, SlotKind};
+    let mut busy = [false; SLOT_COUNT];
+    let mut mark = |dir: &SlotDirectory, own: usize| {
+        for (i, b) in busy.iter_mut().enumerate() {
+            let kind = dir.get(i).map_or(SlotKind::Empty, |e| e.kind);
+            *b |= i == own
+                || match others {
+                    crate::keyslot::OtherSlots::Carry => kind.is_occupied(),
+                    // 这次操作会清掉的槽可以拿来用
+                    crate::keyslot::OtherSlots::KeepRecovery => kind == SlotKind::Recovery,
+                    crate::keyslot::OtherSlots::Discard => false,
+                };
+        }
+    };
+    visit_tree(root, &mut |p, is_dir| {
+        // 打不开的跳过：真正改写时会报出来，这里只是选下标
+        if is_dir {
+            if let Ok(info) = tree_slots(p, keks, vault_salt, cipher)
+                && let Some(d) = &info.directory
+            {
+                mark(d, info.current);
+            }
+        } else if let Ok(head) = crate::scan::read_header_area(p)
+            && let Ok(opened) = crate::file::open(&head, keks)
+            && let Ok(d) = opened.slot_directory()
+        {
+            mark(&d, usize::from(opened.slot_index));
+        }
+    });
+    busy.iter()
+        .position(|b| !b)
+        .ok_or(Error::TooManySlots { got: SLOT_COUNT.saturating_add(1), max: SLOT_COUNT })
+}
+
+/// 逐个走过一棵密文树里的目录（含根）与 `.omy` 文件。第二个参数表示是不是目录。
+fn visit_tree(root: &Path, f: &mut dyn FnMut(&Path, bool)) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        f(&dir, true);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "omy") {
+                f(&p, false);
+            }
         }
     }
 }
@@ -1153,18 +1319,12 @@ fn rekey_into(
 /// 轮换本身（那要把每个文件的载荷读写一遍），而没有总数的进度条只能转圈，
 /// 用户无从判断还要等多久。
 fn count_files(dir: &Path) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
     let mut n: usize = 0;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            n = n.saturating_add(count_files(&p));
-        } else if p.extension().is_some_and(|x| x == "omy") {
+    visit_tree(dir, &mut |_, is_dir| {
+        if !is_dir {
             n = n.saturating_add(1);
         }
-    }
+    });
     n
 }
 
@@ -1175,6 +1335,7 @@ fn rekey_one(
     keep: &[Kek],
     rotate: bool,
     others: crate::keyslot::OtherSlots,
+    newcomer: crate::keyslot::Newcomer,
     on_bytes: &mut dyn FnMut(u64, u64),
 ) -> core::result::Result<u64, String> {
     let data = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
@@ -1212,14 +1373,9 @@ fn rekey_one(
         (out.bytes, out.plaintext_size)
     } else {
         // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
-        // （典型是恢复码），只有 remove 用 Discard 清场。
-        //
-        // 「树只能有一个密码」的旧约束已经不存在了——目录名改用两层结构
-        // 之后，任一把钥匙都能解开它。这段注释以前写的是那个旧前提，
-        // 那是用 key add 或恢复码流程加上去的，与「树只能有一个浏览密码」
-        // 并不矛盾。填随机会把它们静默抹掉
-        let out = crate::keyslot::rewrite_slots(&data, unlock, keep, others)
-        .map_err(|e| e.to_string())?;
+        // （典型是恢复码），只有 remove 用 Discard 清场
+        let out = crate::keyslot::rewrite_slots_as(&data, unlock, keep, others, newcomer)
+            .map_err(|e| e.to_string())?;
         (out.bytes, 0)
     };
 
@@ -1832,7 +1988,7 @@ mod tests {
             &enc_root,
             &[old.duplicate()],
             &[new.duplicate()],
-            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry },
+            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault },
             None,
         )
         .unwrap();
@@ -1898,7 +2054,7 @@ mod tests {
         assert_eq!(before.len(), 1);
 
         let rep =
-            rekey_tree_with_progress(&enc_root, &[old], &[new], RekeyParams { vault_salt: &salt, cipher, rotate: false, others: crate::keyslot::OtherSlots::Carry }, None)
+            rekey_tree_with_progress(&enc_root, &[old], &[new], RekeyParams { vault_salt: &salt, cipher, rotate: false, others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault }, None)
                 .unwrap();
         assert!(!rep.payload_rewritten);
         assert_eq!(rep.bytes_rewritten, 0, "没轮换就不该报重写字节数");
@@ -1944,7 +2100,7 @@ mod tests {
             &enc_root,
             &[old.duplicate()],
             &[old],
-            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry },
+            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault },
             Some(&mut cb),
         )
         .unwrap();
@@ -1975,7 +2131,7 @@ mod tests {
             &enc_root,
             &[old.duplicate()],
             &[old.duplicate()],
-            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry },
+            RekeyParams { vault_salt: &salt, cipher, rotate: true, others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault },
             None,
         )
         .unwrap();

@@ -366,12 +366,27 @@ async function runConvert() {
           : null,
     };
     converted.value = await api.convertVideo(req);
+    // 等待期间对话框已经被关掉：没人会再用这份明文，也没人会再删它
+    if (closed) await discard();
   } catch (e) {
     convertError.value = i18n.te(api.errCode(e));
   } finally {
     converting.value = false;
   }
 }
+
+/** 对话框是否已经卸载。 */
+let closed = false;
+/** 产物是否已交给加密对话框，由它负责清理。 */
+let handedOver = false;
+
+/* 安卓返回键与锁定会绕过「取消」按钮直接卸载组件，所以清理放在卸载时。 */
+onBeforeUnmount(() => {
+  closed = true;
+  // 还在转换：产物的 token 还没拿到，只能让后端中止
+  if (converting.value) void api.discardConverted(null).catch(() => {});
+  if (!handedOver) void discard();
+});
 
 /** 丢弃已产生的中间文件。
  *
@@ -390,16 +405,20 @@ async function discard() {
 }
 
 async function cancel() {
+  if (busy.value) return;
   await discard();
   emit('cancel');
 }
 
 function apply() {
+  handedOver = true;
   emit('apply', {
     /** 封面帧秒数，null 表示自动。 */
     frame: framePicked.value ? at.value : null,
     /** 转换产物路径，null 表示用原文件。 */
     convertedPath: converted.value?.path ?? null,
+    /** 产物的 token，加密对话框关闭时用它清理。 */
+    convertedToken: converted.value?.token ?? null,
   });
 }
 

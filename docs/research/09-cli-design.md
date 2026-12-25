@@ -140,6 +140,8 @@ omy encrypt [选项] <路径>...
 输出
   -o, --output <PATH>        输出路径（默认同目录同名 .omy）
       --output-dir <DIR>     批量输出目录
+      --force                覆盖已存在的输出（默认报错；同一次命令里输出撞名
+                             或密文落在要删除的目录里时，加了也不放行）
 
 文件名（D-01）
       --name-mode <MODE>     encrypt | keep-ext | plain   [默认 encrypt]

@@ -360,7 +360,7 @@ struct UnlockState {
 }
 
 /// 落盘文件里的一个位置：明文名字 + 明文树或加密信封。
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredPlace {
     id: String,
     name: String,
@@ -451,6 +451,14 @@ pub struct VirtualRegistry {
     next_seq: std::sync::Mutex<u64>,
     /// 加密位置的解锁态。进程重启后 key 复位为 None，必须重新输密码。
     unlock: std::sync::Mutex<std::collections::HashMap<String, UnlockState>>,
+    /// 每个加密位置最近一次在磁盘上的原样记录。
+    ///
+    /// `save()` 每次都整文件重写，而锁定的位置手里没有密钥、封不出新信封，只能把
+    /// 这份原样写回。没有它的话，「锁着 A 时改了 B」会把 A 从磁盘上抹掉。
+    sealed: std::sync::Mutex<std::collections::HashMap<String, StoredPlace>>,
+    /// 上次载入读不懂现有文件。此时内存是空表，下一次保存前必须先把原文件挪开，
+    /// 否则一次新建就会用空表覆盖掉用户全部收藏。
+    unreadable: std::sync::atomic::AtomicBool,
     /// 落盘路径。`None` 表示纯内存、永不读写磁盘（测试用）。
     store: Option<PathBuf>,
     /// 必须在取快照前拿锁并持有到提交，单独串行化 write_atomic 仍会写回旧快照。
@@ -479,6 +487,8 @@ impl VirtualRegistry {
             places: std::sync::Mutex::new(Vec::new()),
             next_seq: std::sync::Mutex::new(0),
             unlock: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sealed: std::sync::Mutex::new(std::collections::HashMap::new()),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
             store,
             save_serial: std::sync::Mutex::new(()),
             #[cfg(test)]
@@ -524,6 +534,12 @@ impl VirtualRegistry {
     /// 文件存在但读/解析失败时返回，让调用方决定提示——不静默吞掉，否则用户的
     /// 收藏会「莫名其妙没了」。
     pub fn load(&self) -> std::io::Result<()> {
+        let result = self.load_inner();
+        self.unreadable.store(result.is_err(), std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    fn load_inner(&self) -> std::io::Result<()> {
         let Some(path) = self.store_path() else { return Ok(()) };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -543,6 +559,11 @@ impl VirtualRegistry {
         // unlock 时再从磁盘取。未加密位置直接恢复明文树。
         let mut pending: std::collections::HashMap<String, UnlockState> =
             std::collections::HashMap::new();
+        let sealed: std::collections::HashMap<String, StoredPlace> = stored
+            .iter()
+            .filter(|sp| sp.encrypted)
+            .map(|sp| (sp.id.clone(), sp.clone()))
+            .collect();
         let list: Vec<VirtualPlace> = stored
             .into_iter()
             .map(|sp| {
@@ -577,6 +598,9 @@ impl VirtualRegistry {
         if let Ok(mut u) = self.unlock.lock() {
             *u = pending;
         }
+        if let Ok(mut s) = self.sealed.lock() {
+            *s = sealed;
+        }
         Ok(())
     }
 
@@ -584,7 +608,8 @@ impl VirtualRegistry {
     ///
     /// # Errors
     ///
-    /// 序列化或写盘失败时返回。
+    /// 序列化或写盘失败时返回。锁定的加密位置找不到磁盘原记录时也返回错误、
+    /// 不写盘：少写一项等于永久删除它。
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = self.store_path() else { return Ok(()) };
         let _saving = match self.save_serial.try_lock() {
@@ -606,10 +631,26 @@ impl VirtualRegistry {
         let mut stored: Vec<StoredPlace> = Vec::with_capacity(list.len());
         for vp in list {
             if vp.encrypted {
-                // 只有已解锁（手里有 key）才把**当前内存树**重新封好写盘；
-                // 锁定态跳过这一项，绝不用空树覆盖已加密收藏。
-                let Some(st) = unlock.as_ref().and_then(|m| m.get(&vp.id)) else { continue };
-                let Some(key) = &st.key else { continue };
+                // 只有已解锁（手里有 key）才把**当前内存树**重新封好写盘。
+                //
+                // 锁定态的内存树是空的，不能拿去封；但也**不能跳过**——后面是整文件
+                // 覆盖，跳过就等于从磁盘上删掉它。所以把磁盘原记录原样写回，只更新
+                // 明文名字（改名不需要解锁）。
+                let unlocked = unlock
+                    .as_ref()
+                    .and_then(|m| m.get(&vp.id))
+                    .and_then(|st| st.key.as_ref().map(|key| (st, key)));
+                let Some((st, key)) = unlocked else {
+                    let kept = self.sealed.lock().ok().and_then(|m| m.get(&vp.id).cloned());
+                    let Some(mut sp) = kept else {
+                        return Err(std::io::Error::other(
+                            "锁定的虚拟位置缺少磁盘原记录，拒绝保存以免将其删除",
+                        ));
+                    };
+                    sp.name = vp.name;
+                    stored.push(sp);
+                    continue;
+                };
                 let json = serde_json::to_vec(&vp.root)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 let env = omy_secret::seal(key, &json)
@@ -639,8 +680,21 @@ impl VirtualRegistry {
         }
         let text = serde_json::to_string_pretty(&stored)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if self.unreadable.load(std::sync::atomic::Ordering::Acquire) {
+            set_aside_unreadable(path)?;
+        }
         omy_core::fsatomic::write_atomic(path, text.as_bytes())
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.unreadable.store(false, std::sync::atomic::Ordering::Release);
+        // 写盘成功后才更新：写失败时磁盘上仍是旧记录，锁定后要写回的也该是旧的
+        if let Ok(mut s) = self.sealed.lock() {
+            *s = stored
+                .into_iter()
+                .filter(|sp| sp.encrypted)
+                .map(|sp| (sp.id.clone(), sp))
+                .collect();
+        }
+        Ok(())
     }
 
     /// 新建一个虚拟位置，返回它的 id。落盘失败仍返回 id（内存已建），由调用方
@@ -979,6 +1033,19 @@ impl VirtualRegistry {
     }
 }
 
+/// 把读不懂的收藏文件改名留底，让新文件可以写进原路径。
+///
+/// 改名失败就返回错误、放弃这次保存：宁可新收藏没存上，也不能覆盖旧的。
+fn set_aside_unreadable(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::fs::rename(path, path.with_extension(format!("unreadable-{stamp}.json")))
+}
+
 /// 用一批 KEK 尝试解开虚拟位置信封并反序列化出文件夹树。纯函数、不碰磁盘。
 fn unseal_tree_with_keks(
     env: &omy_secret::Envelope,
@@ -1232,6 +1299,80 @@ mod tests {
         assert!(reg.is_encrypted(&a));
         assert!(reg.is_encrypted(&b));
         assert!(reg.is_unlocked(&plain));
+    }
+
+    /// 锁着一个加密收藏夹时去改别的收藏夹，锁着的那个必须原样留在磁盘上。
+    ///
+    /// 不这样会怎样：保存是整文件重写，以前锁定项被跳过，于是重启后随便新建一个
+    /// 收藏夹，加密的那个就从磁盘上永久消失，没有备份。
+    #[test]
+    fn saving_while_locked_keeps_the_sealed_place() {
+        let (reg, _dir) = test_reg();
+        let path = reg.store_path().expect("路径").to_path_buf();
+        let secret = reg.create("私密".into());
+        reg.with_place_mut(&secret, |vp| vp.root.refs.push(make_ref("r1")));
+        reg.encrypt(&secret, b"pw", Vec::new(), |_, _, _| {}).expect("加密");
+        drop(reg);
+
+        // 全新实例 = 重启后的锁定态（CLI 每条命令都是这样）
+        let reg = VirtualRegistry::with_path(path.clone());
+        reg.load().expect("载入");
+        assert!(!reg.is_unlocked(&secret));
+        let other = reg.create("另一个".into());
+        reg.with_place_mut(&other, |vp| vp.root.refs.push(make_ref("r2")));
+        assert!(reg.remove(&other));
+        // 改名不需要解锁：名字本来就是明文
+        assert!(reg.rename(&secret, "新名".into()));
+
+        let reg = VirtualRegistry::with_path(path);
+        reg.load().expect("再载入");
+        assert_eq!(reg.list(), vec![(secret.clone(), String::from("新名"))]);
+        reg.unlock_with_extra(&secret, b"pw", &[], |_, _, _| {}).expect("原密码仍能解锁");
+        reg.with_place(&secret, |vp| assert_eq!(vp.root.refs.len(), 1, "收藏内容必须还在"));
+    }
+
+    /// 同一实例里：解锁后改过内容、再锁定、再保存，写回的必须是**改过之后**那份。
+    ///
+    /// 不这样会怎样：若写回的是载入时的旧信封，用户解锁期间加的收藏会在锁定后的
+    /// 下一次保存里被悄悄回滚。
+    #[test]
+    fn relocking_keeps_edits_made_while_unlocked() {
+        let (reg, _dir) = test_reg();
+        let path = reg.store_path().expect("路径").to_path_buf();
+        let a = reg.create("甲".into());
+        reg.encrypt(&a, b"pw", Vec::new(), |_, _, _| {}).expect("加密");
+        reg.with_place_mut(&a, |vp| vp.root.refs.push(make_ref("late")));
+        reg.lock_all();
+        reg.create("乙".into());
+
+        let reg = VirtualRegistry::with_path(path);
+        reg.load().expect("载入");
+        reg.unlock_with_extra(&a, b"pw", &[], |_, _, _| {}).expect("解锁");
+        reg.with_place(&a, |vp| assert_eq!(vp.root.refs.len(), 1));
+    }
+
+    /// 收藏文件读不懂时，之后的保存不能覆盖它。
+    ///
+    /// 不这样会怎样：载入失败后内存是空表，新建一个收藏夹就把用户全部收藏换成
+    /// 只有一项的新文件；而原文件可能只是被手工改坏了一个逗号，本来能修好。
+    #[test]
+    fn unreadable_file_is_set_aside_not_overwritten() {
+        let (reg, dir) = test_reg();
+        let path = reg.store_path().expect("路径").to_path_buf();
+        std::fs::write(&path, b"[ broken").expect("写坏文件");
+        assert!(reg.load().is_err());
+        reg.create("新的".into());
+
+        let fresh = VirtualRegistry::with_path(path);
+        fresh.load().expect("新文件可读");
+        assert_eq!(fresh.list().len(), 1);
+        let kept = std::fs::read_dir(&dir)
+            .expect("列目录")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("unreadable"))
+            .map(|e| std::fs::read(e.path()).expect("读留底"))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![b"[ broken".to_vec()], "原文件必须原样留底");
     }
 
     /// 自动解锁的纯试解核心：对的 KEK 能解信封还原树，错 salt 的 KEK 不行。

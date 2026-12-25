@@ -161,6 +161,8 @@ pub struct AppState {
     /// 表里只有「所属容器 id + 载荷区间」，没有密钥也没有路径——
     /// 授权判断由协议层拿 id 回查会话完成，见 [`crate::citem`]。
     pub citem: crate::citem::ContainerRegistry,
+    /// 视频转换留在用户目录里的明文中间文件，见 [`crate::video::ConvertedFiles`]。
+    pub converted: crate::video::ConvertedFiles,
 }
 
 /// 受锁保护的内部状态。
@@ -191,6 +193,7 @@ impl AppState {
             }),
             plain: crate::plain::PlainRegistry::new(),
             citem: crate::citem::ContainerRegistry::new(),
+            converted: crate::video::ConvertedFiles::default(),
         }
     }
 
@@ -313,6 +316,9 @@ impl AppState {
         // 上面的 files.clear() 已经让协议层回查 entry id 时查不到，
         // 但两道防线里任何一道单独成立都不该被当成可以省掉另一道
         self.citem.clear();
+        // 转换产物是完整的明文视频。锁定会清空选择，加密对话框已经无事可做，
+        // 留着它们只会变成没人清理的残留
+        self.converted.discard_all();
     }
 
     /// 当前界面语言。

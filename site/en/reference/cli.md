@@ -66,7 +66,8 @@ omy encrypt [OPTIONS] <PATHS>...
 | Option | Notes |
 |---|---|
 | `-o, --output <PATH>` | Output path (single input only) |
-| `--output-dir <DIR>` | Batch output directory |
+| `--output-dir <DIR>` | Batch output directory, created if missing |
+| `--force` | Overwrite an existing output file; the default is to fail |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | Add a key slot, repeatable, up to 8. Interactive only |
 | `--public-key <TEXT_OR_ID>` | Public-key text or a saved fingerprint; repeats, at most 8 per object |
@@ -87,6 +88,14 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--no-moov-cache` | Do not cache the MP4 moov box |
 
 The output name **appends** `.omy` to the full filename: `note.txt` → `note.txt.omy`.
+
+These cases fail before anything is written:
+
+- The output file already exists and `--force` was not given.
+- Two inputs would write to the same output, for example encrypting `2023/cover.jpg` and `2024/cover.jpg` into `out/`. `--force` does not lift this one.
+- A folder is encrypted with `--original trash` / `delete` and the output lies inside that folder. In tree mode this is refused whatever happens to the original.
+
+With `--json`, every result carries a `skipped` array listing the entries that could not be encrypted: `path` is relative, `reason` is a code.
 
 ## decrypt
 

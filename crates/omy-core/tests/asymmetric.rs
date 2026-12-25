@@ -318,3 +318,67 @@ fn sidecar_tampering_is_rejected_for_password_and_private_open() {
     let empty = asymmetric::seal_access(&[], &Fek::random().as_key().duplicate(), &salt()).expect("保留区");
     assert_eq!(empty.len(), asymmetric::ACCESS_VALUE_LEN, "已启用但空公钥清单仍固定占用空间");
 }
+
+#[test]
+fn public_access_and_slot_rules_hold_together() {
+    // 公钥入口与「改密码只动命中的那个槽」是分头加进来的两套改写逻辑。
+    // 只要有一处按旧边车长度判断，带公钥的树改一次密码就会重建边车，
+    // 恢复码或公钥其中一个静默失效。
+    use omy_core::keyslot::OtherSlots;
+    use omy_core::slotdir::{SlotDirectory, SlotEntry, SlotKind};
+    let temp = Temp::new("slot-rules");
+    let src = tree_fixture(&temp);
+    let private = PrivateKey::generate();
+    let [owner, reco, mate, next] = [(); 4].map(|()| Kek::from_key(SecretKey::random()));
+    let mut dir = SlotDirectory::new();
+    for (i, kind) in [SlotKind::Vault, SlotKind::Recovery, SlotKind::Vault].into_iter().enumerate() {
+        dir.set(i, SlotEntry::of(kind)).expect("槽位");
+    }
+    let options = EncryptOptions { slot_directory: Some(dir.encode()), ..opts(vec![private.public_key().expect("公钥")]) };
+    let keks = [owner.duplicate(), reco.duplicate(), mate.duplicate()];
+    let root = omy_core::tree::encrypt_tree(&src, &temp.join("enc"), &keks, &salt(), &options, None).expect("加密").root;
+    let opens = |name: &str, keks: &[Kek], private: &[PrivateKey]| {
+        omy_core::tree::decrypt_tree_with_keys(&root, &temp.join(name), keks, private, &salt(), options.cipher, None).is_ok()
+    };
+
+    let rep = omy_core::tree::rekey_tree(&root, &[mate.duplicate()], &[next.duplicate()], &salt(), options.cipher, OtherSlots::Carry).expect("用第二个密码改密码");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+    assert!(opens("next", &[next.duplicate()], &[]), "新密码必须能打开");
+    assert!(opens("owner", &[owner.duplicate()], &[]), "没动过的主密码必须仍能打开");
+    assert!(opens("reco", &[reco.duplicate()], &[]), "恢复码必须仍能打开目录名和文件");
+    assert!(opens("private", &[], std::slice::from_ref(&private)), "公钥授权与密码改写无关");
+    assert!(!opens("mate", &[mate], &[]), "被换掉的密码必须真的失效");
+
+    let rep = omy_core::tree::tree_remove_slot(&root, &[owner.duplicate()], 2, &salt(), options.cipher).expect("删除密码");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+    assert!(!opens("removed", &[next], &[]), "删除后的密码不能再打开");
+    assert!(opens("private-after", &[], std::slice::from_ref(&private)), "删除密码不能连带丢掉公钥授权");
+    assert!(opens("reco-after", &[reco], &[]), "删除别人的密码不能动恢复码");
+}
+
+#[test]
+fn private_key_can_add_passwords_without_touching_managed_slots() {
+    // 用私钥打开时命中的是公钥访问槽，它的下标与密码槽无关。当成密码槽用的话，
+    // 会把占着同一下标的密码当成「当前密码」清掉。
+    use omy_core::keyslot::{OtherSlots, rewrite_slots_with_keys};
+    use omy_core::slotdir::{SlotDirectory, SlotEntry, SlotKind};
+    let private = PrivateKey::generate();
+    let owner = kek();
+    let next = Kek::from_key(SecretKey::random());
+    let mut dir = SlotDirectory::new();
+    dir.set(0, SlotEntry::of(SlotKind::Vault)).expect("槽位");
+    let options = EncryptOptions { slot_directory: Some(dir.encode()), ..opts(vec![private.public_key().expect("公钥")]) };
+    let bytes = file::encrypt(&data(4096), &[owner.duplicate()], &salt(), &options, &RandomMaterial::generate()).expect("加密").bytes;
+    let out = rewrite_slots_with_keys(&bytes, &[], std::slice::from_ref(&private), &[next.duplicate()], OtherSlots::Carry).expect("用私钥添加密码");
+    for k in [&owner, &next] {
+        assert!(file::open(&out.bytes, &[k.duplicate()]).is_ok(), "原密码与新密码都必须能打开");
+    }
+    let listed = file::open(&out.bytes, &[next]).expect("打开").slot_directory().expect("清单");
+    assert_eq!(listed.get(1).map(|e| e.kind), Some(SlotKind::Vault), "槽位清单必须如实多出一个密码");
+
+    // 可否认模式下从私钥进来没有「当前槽」，八个密码也得放得下
+    let bytes = file::encrypt(&data(4096), &[], &salt(), &opts(vec![private.public_key().expect("公钥")]), &RandomMaterial::generate()).expect("仅公钥加密").bytes;
+    let eight: Vec<Kek> = (0..8).map(|_| Kek::from_key(SecretKey::random())).collect();
+    let out = rewrite_slots_with_keys(&bytes, &[], &[private], &eight, OtherSlots::Carry).expect("八个密码");
+    assert!(eight.iter().all(|k| file::open(&out.bytes, &[k.duplicate()]).is_ok()), "每个密码都必须能打开");
+}

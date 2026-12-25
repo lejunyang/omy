@@ -66,7 +66,8 @@ omy encrypt [OPTIONS] <PATHS>...
 | 选项 | 说明 |
 |---|---|
 | `-o, --output <PATH>` | 输出路径（单个输入时有效） |
-| `--output-dir <DIR>` | 批量输出目录 |
+| `--output-dir <DIR>` | 批量输出目录，不存在会自动建 |
+| `--force` | 覆盖已存在的输出文件，默认报错 |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | 追加密码 slot，可重复，最多 8 个。仅交互式 |
 | `--public-key <TEXT_OR_ID>` | 公钥文本或已保存指纹，可重复，每对象最多 8 个 |
@@ -87,6 +88,14 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--no-moov-cache` | 不缓存 MP4 的 moov box |
 
 输出名是在原文件名后**整体追加** `.omy`：`note.txt` → `note.txt.omy`。
+
+以下情况会在写任何文件之前报错退出：
+
+- 输出文件已存在，且没加 `--force`。
+- 两个输入会写到同一个输出，比如把 `2023/cover.jpg` 和 `2024/cover.jpg` 一起加密到 `out/`。加了 `--force` 也不行。
+- 用 `--original trash` / `delete` 加密文件夹时，输出落在这个文件夹里面。树形模式下不论原件怎么处置都不允许。
+
+`--json` 的每个结果带 `skipped` 数组，列出没能加密进去的条目：`path` 是相对路径，`reason` 是原因码。
 
 ## decrypt
 

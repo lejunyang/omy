@@ -5,7 +5,7 @@
  * 以及决策 D-14（分块大小可自定义）、D-19（不提供安全擦除）。
  */
 
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import * as i18n from '../i18n';
 import * as api from '../api';
 import type { PasswordManagerCredential } from '../types';
@@ -66,6 +66,22 @@ const frameSeconds = ref(null);
 
 /** 视频处理产出的中间文件路径。非空时加密它而不是原文件。 */
 const convertedPath = ref(null);
+/** 上面那个文件的 token，用来清理它。 */
+let convertedToken: string | null = null;
+
+/** 丢弃还没用掉的中间文件。加密成功后由后端删，这里再调一次也无妨。 */
+function discardConversion() {
+  const tk = convertedToken;
+  convertedToken = null;
+  if (tk) void api.discardConverted(tk).catch(() => {});
+}
+
+/* 取消按钮、点遮罩、安卓返回键都会走到卸载，放在这里就不会漏掉哪一条。
+   正在加密时不能删，后端正读着它；用完后端会删。 */
+onBeforeUnmount(() => {
+  if (!props.busy) discardConversion();
+});
+
 /** 视频处理对话框是否打开。 */
 const videoOpen = ref(false);
 
@@ -118,7 +134,10 @@ function fmtTime(sec) {
 /** 视频处理对话框的结果。 */
 function onVideoApply(r) {
   frameSeconds.value = r.frame;
+  // 重新处理过一次：上一次的产物不会再被用到
+  discardConversion();
   convertedPath.value = r.convertedPath;
+  convertedToken = r.convertedToken;
   videoOpen.value = false;
 }
 
@@ -204,7 +223,7 @@ function submit() {
     slot_mode: slotMode.value,
     thumbnail: thumbnail.value ? 'auto' : 'none',
     thumbnail_frame: thumbnail.value ? frameSeconds.value : null,
-    /** 视频处理后的中间文件。非空时加密它，加密完由调用方清理。 */
+    /** 视频处理后的中间文件。非空时加密它，加密成功后由后端删除。 */
     converted_path: convertedPath.value,
   });
 }

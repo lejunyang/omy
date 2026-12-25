@@ -254,10 +254,7 @@ fn is_valid_filename(name: &str) -> bool {
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    if RESERVED.contains(&stem.as_str()) {
-        return false;
-    }
-    true
+    !RESERVED.contains(&stem.as_str())
 }
 
 #[cfg(test)]
