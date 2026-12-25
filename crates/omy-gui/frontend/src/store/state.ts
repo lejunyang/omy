@@ -144,6 +144,8 @@ export const state = reactive({
   /** 虚拟位置条目的剪贴板：{ mode:'cut'|'copy', placeId, items:[RemoteEntry] }。
    *  只在虚拟位置之间粘贴——真实远程不接受引用条目。 */
   virtualClipboard: null,
+  /** 正在编辑哪个 WebDAV 位置，存 id；null 表示没在编辑。 */
+  editPlaceFor: null as string | null,
   /** 正在为哪个 Telegram 位置弹加密对话框。{id,name} 或 null。 */
   tgEncryptFor: null,
   /** 加密对话框是否正在提交（跑 Argon2 派生 + 写盘时置忙）。 */

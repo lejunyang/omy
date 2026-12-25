@@ -826,6 +826,13 @@
     "about_build": "构建版本"
   },
   "rplace": {
+    "edit": "编辑…",
+    "edit_title": "编辑 WebDAV 位置",
+    "edit_failed": "保存失败",
+    "edited": "已保存",
+    "password_keep": "留空则沿用原来的密码",
+    "password_unopened": "存着密码，但系统钥匙串暂时打不开它。留空不会丢失，也可以在这里重新输入。",
+    "password_drop": "不使用密码，并删除已存的密码",
     "detached_title": "移除过的 Telegram 账号，登录态还在本机：",
     "reattach": "加回来",
     "reattach_failed": "没能加回来",

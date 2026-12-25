@@ -376,6 +376,7 @@ omy remote <COMMAND>
 | `list` | 列出已注册位置（id、读写、类型、名称；不显示密码） |
 | `show <位置>` | 显示一个位置的连接信息（不含密码） |
 | `add-webdav <名字> --url <URL>` | 添加一个 WebDAV 位置 |
+| `edit-webdav <位置>` | 修改 WebDAV 位置的地址、用户名、密码或读写权限 |
 | `remove <位置>` | 移除位置（只删本地注册，**不删云端文件**，有确认）。Telegram 位置的登录态会留在本机，用 `telegram attach` 加回来 |
 | `rename <位置> <新名字>` | 只改本地显示名，不碰服务端 |
 
@@ -391,6 +392,18 @@ omy remote <COMMAND>
 | `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | 密码来源，三选一 |
 
 除加 `--anonymous` 外**密码必填**（交互隐藏输入 / stdin / 文件 / 环境变量），不再接受「留空当匿名」。添加前会先构造客户端并列一次根目录探活：URL 非法或连不上时**不会保存位置**。和其它命令一样，**没有 `--password <明文>`**。
+
+`edit-webdav` 只改你给出的那几项，其余保持原样：
+
+| 选项 | 说明 |
+|---|---|
+| `--name` / `--url` / `--user` / `--vendor` | 新的显示名、地址、用户名、厂商 |
+| `--read-only` / `--writable` | 改成只读或可写 |
+| `--ask-password` | 交互输入新密码 |
+| `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | 新密码的来源 |
+| `--anonymous` | 改成匿名访问，并删除已存的密码 |
+
+没给密码就沿用原来的。`--url` 换到另一台服务器时必须同时给密码，否则报错：原来的密码不会发给新的服务器。改之前会用新设置列一次根目录，连不上就不修改。
 
 ### 浏览与文件操作
 

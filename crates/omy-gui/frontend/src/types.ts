@@ -319,6 +319,29 @@ export interface ExternalSyncSummary {
   failed: number;
 }
 
+/** WebDAV 位置的设置，用来预填编辑框。不含密码，只说有没有。 */
+export interface WebdavForm {
+  name: string;
+  url: string;
+  username: string;
+  vendor: string;
+  writable: boolean;
+  has_password: boolean;
+  /** 存着密码，但系统钥匙串这会儿打不开它。 */
+  password_unopened: boolean;
+}
+
+export interface WebdavEdit {
+  id: string;
+  name: string;
+  url: string;
+  username: string;
+  /** null 表示沿用原来的密码。 */
+  password: string | null;
+  vendor: string;
+  writable: boolean;
+}
+
 /** 从列表移除过、可以加回来的 Telegram 账号。 */
 export interface DetachedAccount {
   id: string;

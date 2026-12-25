@@ -79,6 +79,7 @@ const placeMenuItems = computed(() => {
   const items: any[] = [{ key: 'open', label: i18n.t('rplace.enter'), icon: 'folder-open' }];
   if (p.kind === 'feishu') items.push({ key: 'permissions', label: i18n.t('feishu.permission_check'), icon: 'key' });
   if (tg) items.push({ key: 'rename', label: i18n.t('rplace.rename'), icon: 'pencil' });
+  if (p.kind === 'webdav') items.push({ key: 'edit', label: i18n.t('rplace.edit'), icon: 'pencil' });
   items.push({ key: 'sep' });
   items.push({
     key: 'detach',
@@ -109,6 +110,7 @@ async function onPlaceMenuPick(key: string) {
   if (key === 'open') emit('open', p);
   else if (key === 'permissions') checkFeishu(p);
   else if (key === 'rename') await rename(p);
+  else if (key === 'edit') state.editPlaceFor = p.id;
   else if (key === 'detach') await remove(p);
   else if (key === 'delacct') await deleteAccount(p);
 }
@@ -179,6 +181,16 @@ function kindLabel(p) {
           :aria-label="i18n.t('rplace.rename')"
           :title="i18n.t('rplace.rename')"
           @click.stop="rename(p)"
+        >
+          <AppIcon name="pencil" />
+        </button>
+        <button
+          v-if="p.kind === 'webdav'"
+          class="iconbtn"
+          :data-pb-edit="p.id"
+          :aria-label="i18n.t('rplace.edit')"
+          :title="i18n.t('rplace.edit')"
+          @click.stop="state.editPlaceFor = p.id"
         >
           <AppIcon name="pencil" />
         </button>

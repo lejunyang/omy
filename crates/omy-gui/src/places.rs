@@ -583,6 +583,64 @@ impl PlaceRegistry {
         }
     }
 
+    /// 这个位置存着密码但还没打开。
+    #[must_use]
+    pub fn password_unopened(&self, id: &str) -> bool {
+        self.unopened.lock().is_ok_and(|s| s.contains(id))
+    }
+
+    /// 修改一个 WebDAV 位置并落盘。规则在 [`omy_remote::placebook::edit_webdav`]，
+    /// 命令行用的是同一份。
+    ///
+    /// # Errors
+    ///
+    /// 位置不存在、地址不合法、换了服务器却没重新输入密码、写配置失败时返回，
+    /// 这时位置保持原样。
+    pub fn edit_webdav(&self, id: &str, edit: omy_remote::placebook::WebdavEdit) -> crate::commands::CmdResult<()> {
+        use crate::commands::CmdError;
+        use omy_remote::placebook::EditError;
+        let key = Self::protect_key();
+        let mut edit = Some(edit);
+        let mut outcome = Err(CmdError::code("remote_no_such_place"));
+        omy_config::Config::update(|fresh| {
+            let Some(sp) = fresh.remote.places.iter_mut().find(|p| p.id == id) else {
+                return Ok::<(), omy_config::Error>(());
+            };
+            let mut next = sp.clone();
+            let new_password = edit.as_ref().is_some_and(|e| e.password.is_some());
+            outcome = omy_remote::placebook::edit_webdav(&mut next, edit.take().unwrap_or_default(), key.as_ref())
+                .map_err(|e| CmdError::code(match e {
+                    EditError::NotWebdav => "remote_unsupported",
+                    EditError::PasswordNeeded => "remote_password_needed",
+                }))
+                .and_then(|cfg| WebDavStore::new(cfg).map_err(|_| CmdError::code("remote_failed")));
+            if outcome.is_ok() {
+                *sp = next;
+                if new_password && let Ok(mut unopened) = self.unopened.lock() {
+                    unopened.remove(id);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| CmdError::with("config_write_failed", serde_json::json!({ "detail": e.to_string() })))?;
+        let store = outcome?;
+        let name = omy_config::Config::load()
+            .ok()
+            .and_then(|c| c.remote.places.into_iter().find(|p| p.id == id))
+            .map(|p| p.name);
+        let Ok(mut m) = self.places.lock() else { return Err(CmdError::code("remote_failed")) };
+        let old = m.get(id).cloned().ok_or_else(|| CmdError::code("remote_no_such_place"))?;
+        m.insert(id.to_owned(), Arc::new(Place {
+            id: old.id.clone(),
+            name: name.unwrap_or_else(|| old.name.clone()),
+            kind: old.kind.clone(),
+            connected_proxy: None,
+            user_id: None,
+            store: Arc::new(PlaceStore::from(store)),
+        }));
+        Ok(())
+    }
+
     fn preserve_latest_feishu(fresh: &[omy_config::SavedPlace], snapshot: &[omy_config::SavedPlace], removed: &std::collections::HashSet<String>) -> Vec<omy_config::SavedPlace> {
         let mut saved: Vec<_> = snapshot.iter().filter(|p| p.kind != "feishu").cloned().collect();
         saved.extend(fresh.iter().filter(|p| p.kind == "feishu" && !removed.contains(&p.id)).cloned());

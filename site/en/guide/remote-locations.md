@@ -27,6 +27,8 @@ At the bottom of the sidebar's **Remote locations** section, click **New remote 
 
 The app runs a read-only probe first: the location is added only if it can connect and list the directory. If the account lacks write permission, it is automatically marked **read-only**.
 
+To change the address, account, password or write access later, right-click the location in the sidebar and choose **Edit…**; on a phone, tap **More** in the location list. Leave the password blank to keep the current one. If you switch to another server you must type the password again: the old one is never sent to the new server.
+
 ## Browse, recognize, and stream
 
 Once inside, the app lists the directory and recognizes `.omy` files:
@@ -390,7 +392,7 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 | Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
 | Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |
 | Feishu: ordinary mkdir/delete; same-name overwrite and in-place rename | No general mkdir/delete UI; overwrite/rename unsupported | mkdir/delete available; overwrite/rename unsupported |
-| WebDAV location: add (with liveness probe) / list / show / rename / remove | ✅ | ✅ |
+| WebDAV location: add (with liveness probe) / list / show / edit / remove | ✅ | ✅ (`edit-webdav`) |
 | Telegram: QR-code login (terminal QR) | ✅ | ✅ |
 | Telegram: phone-number `phone`, import desktop `tdata` | ✅ | ✅ (wired, not tested against a real account) |
 | Telegram: detach (keep session) vs logout (destroy session), and attach to add it back | ✅ | ✅ |
@@ -443,7 +445,11 @@ system to keep.
 This means **copying the configuration file to another machine gets you
 nothing** — the key is not there. Equally, if you move to a new computer or
 clear your keychain, the locations are still listed but you have to enter the
-password again.
+password again (under **Edit…** on the location).
+
+If the keychain just cannot be opened right now (omy started with the system
+and it is still locked, for example), saved passwords are kept as they are and
+omy tries again when you use the location.
 
 ::: warning What it does and does not protect against
 It protects against: the configuration file being copied, the disk being pulled
@@ -459,7 +465,7 @@ needs a "verify your fingerprint every time" tier, which does not exist yet.
 On Linux something implementing Secret Service must be present (installing a
 desktop environment usually brings one). Without it omy does **not** fall back
 to storing the password in plain text — the location is still saved, the
-password is not, and you enter it each time you start. Settings shows which
+password is not, and you enter it under **Edit…** each time you start. Settings shows which
 state you are in.
 
 The kernel keyring (keyutils) would also work, but it is cleared on reboot,

@@ -216,6 +216,15 @@ async function onPlaceAdded(id) {
   await afterPlaceAdded(id);
 }
 
+/** 改完 WebDAV 位置。正在浏览它时重新载入，用的是新地址和新密码。 */
+async function onPlaceEdited() {
+  const id = state.editPlaceFor;
+  state.editPlaceFor = null;
+  await reloadRemotePlaces();
+  setNotice(i18n.t('rplace.edited'));
+  if (id && state.remotePlace === id) await openPlaceBrowserAt(id);
+}
+
 /** 移除过的 Telegram 账号加回来了，直接进去。 */
 async function onTelegramReattached(id: string) {
   showNewRemote.value = false;
@@ -1241,6 +1250,7 @@ function onAndroidBack(source: BackSource = 'back') {
   if (showTelegramLogin.value) { showTelegramLogin.value = false; return true; }
   if (showFeishuLogin.value) { showFeishuLogin.value = false; return true; }
   if (showAddPlace.value) { showAddPlace.value = false; return true; }
+  if (state.editPlaceFor) { state.editPlaceFor = null; return true; }
   if (showNewRemote.value) { showNewRemote.value = false; return true; }
   if (showDevices.value) { void onDevicePanelClose(); return true; }
   if (showPasswordManager.value) { void closePasswordManager(); return true; }
@@ -1762,6 +1772,12 @@ onBeforeUnmount(() => {
     v-if="showAddPlace"
     @cancel="showAddPlace = false"
     @added="onPlaceAdded"
+  />
+  <RemotePlaceDialog
+    v-if="state.editPlaceFor"
+    :place-id="state.editPlaceFor"
+    @cancel="state.editPlaceFor = null"
+    @edited="onPlaceEdited"
   />
 
   <FeishuLoginDialog v-if="showFeishuLogin" :place-id="reauthorizeFeishu" @cancel="showFeishuLogin = false" @done="onFeishuDone" />

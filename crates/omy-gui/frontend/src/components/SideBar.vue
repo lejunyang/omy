@@ -112,6 +112,7 @@ const rmenuItems = computed(() => {
   if (!p) return [];
   const tg = hasLocalSession(p);
   const items: any[] = [{ key: 'open', label: i18n.t('rplace.menu_open'), icon: '📂' }];
+  if (p.kind === 'webdav') items.push({ key: 'edit', label: i18n.t('rplace.edit'), icon: '✏️' });
   if (tg) {
     items.push({ key: 'rename', label: i18n.t('rplace.rename'), icon: '✏️' });
     // 加密/解锁状态直接用位置对象上的 encrypted/unlocked——与侧栏锁徽标同一个
@@ -215,6 +216,10 @@ async function onPlaceMenuPick(key) {
     const next = await askText({ title: i18n.t('rplace.rename_prompt', { name: p.name }), initial: p.name });
     if (next === null) return;
     await renameTelegramPlace(p.id, next);
+    return;
+  }
+  if (key === 'edit') {
+    state.editPlaceFor = p.id;
     return;
   }
   if (key === 'detach') {

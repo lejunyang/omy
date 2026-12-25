@@ -391,6 +391,7 @@ Exit codes: 2 for usage errors; **3 for a wrong password on an encrypted Telegra
 | `list` | List registered locations (id, r/w, kind, name; never the password) |
 | `show <location>` | Show one location's connection info (no password) |
 | `add-webdav <name> --url <URL>` | Add a WebDAV location |
+| `edit-webdav <location>` | Change a WebDAV location's address, username, password or write access |
 | `remove <location>` | Remove a location (registration only; **cloud files untouched**, with a confirm). A Telegram location keeps its sign-in on this machine; `telegram attach` adds it back |
 | `rename <location> <new-name>` | Change the local display name only; the server is not touched |
 
@@ -406,6 +407,18 @@ Exit codes: 2 for usage errors; **3 for a wrong password on an encrypted Telegra
 | `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | Password source, pick one |
 
 Unless you pass `--anonymous`, the password is **required** (interactive hidden input / stdin / file / env); leaving it blank to mean anonymous no longer works. Before saving, it builds the client and lists the root as a liveness probe: an invalid URL or an unreachable server means the location is **not saved**. Like every other command there is **no `--password <plaintext>`**.
+
+`edit-webdav` changes only what you pass and leaves the rest alone:
+
+| Option | Notes |
+|---|---|
+| `--name` / `--url` / `--user` / `--vendor` | New display name, address, username, vendor |
+| `--read-only` / `--writable` | Make it read-only or writable |
+| `--ask-password` | Type a new password interactively |
+| `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | Source of the new password |
+| `--anonymous` | Switch to anonymous access and delete the saved password |
+
+Without a password option the current password is kept. If `--url` points to another server you must supply the password as well, otherwise it fails: the old password is never sent to the new server. Before changing anything it lists the root with the new settings, and changes nothing if that fails.
 
 ### Browsing and file operations
 

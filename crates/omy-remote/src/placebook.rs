@@ -154,6 +154,73 @@ pub fn saved_to_webdav(sp: &SavedPlace, key: Option<&ProtectKey>) -> Option<(Web
     Some((cfg, need_relogin))
 }
 
+/// 对一个 WebDAV 位置的修改，没给的项保持原样。
+#[derive(Default)]
+pub struct WebdavEdit {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub username: Option<String>,
+    /// 新密码；空串表示改成不用密码。
+    pub password: Option<String>,
+    pub vendor: Option<String>,
+    pub writable: Option<bool>,
+}
+
+/// 没法修改的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EditError {
+    #[error("只有 WebDAV 位置可以修改地址和密码")]
+    NotWebdav,
+    /// 换了服务器。已存的密码是给原来那台的，不能不问一声就发给另一台。
+    #[error("换了服务器地址，请重新输入密码")]
+    PasswordNeeded,
+}
+
+/// 把修改写进配置记录，返回新的连接配置。
+///
+/// 没给新密码时原来的信封原样保留，打不开它也没关系：系统钥匙串暂时锁着的时候
+/// 改个名字，不能把密码弄丢。
+///
+/// # Errors
+///
+/// 见 [`EditError`]，这时记录不变。
+pub fn edit_webdav(
+    sp: &mut SavedPlace,
+    edit: WebdavEdit,
+    key: Option<&ProtectKey>,
+) -> Result<WebDavConfig, EditError> {
+    if sp.kind != "webdav" {
+        return Err(EditError::NotWebdav);
+    }
+    let server = |u: &str| url::Url::parse(u.trim()).ok().map(|u| u.origin());
+    if edit.password.is_none()
+        && sp.secret.is_some()
+        && edit.url.as_ref().is_some_and(|new| server(new) != server(&sp.url))
+    {
+        return Err(EditError::PasswordNeeded);
+    }
+    let WebdavEdit { name, url, username, password, vendor, writable } = edit;
+    sp.name = name.unwrap_or(std::mem::take(&mut sp.name));
+    sp.url = url.map_or_else(|| std::mem::take(&mut sp.url), |u| u.trim().to_owned());
+    sp.username = username.unwrap_or(std::mem::take(&mut sp.username));
+    sp.writable = writable.unwrap_or(sp.writable);
+    if let Some(v) = vendor {
+        sp.vendor = vendor_str(parse_vendor(&v)).to_owned();
+    }
+    if let Some(p) = &password {
+        sp.secret = seal_password(key, p);
+    }
+    let opened = password.unwrap_or_else(|| open_password(key, sp).0);
+    Ok(WebDavConfig {
+        base_url: sp.url.clone(),
+        username: sp.username.clone(),
+        password: opened,
+        writable: sp.writable,
+        vendor: parse_vendor(&sp.vendor),
+        ..WebDavConfig::default()
+    })
+}
+
 /// 从持久化位置导出跨机器稳定的远程身份。
 ///
 /// Telegram 使用服务端 user id；WebDAV 使用规范化 URL + username。显示名、本地
@@ -262,6 +329,34 @@ mod tests {
         let (pw, need) = open_password(Some(&other), &sp);
         assert!(need, "密钥对不上必须标记需要重新登录");
         assert!(pw.is_empty());
+    }
+
+    /// 打不开密码时也能改别的，密码还在；换了服务器则必须重新输入。
+    ///
+    /// 不这样会怎样：钥匙串锁着时改个名字，存着的密码就没了；或者把地址改成另一台
+    /// 服务器，原来的密码直接发了过去。
+    #[test]
+    fn editing_keeps_the_password_but_never_sends_it_elsewhere() {
+        let key = omy_secret::random_key();
+        let mut sp = webdav_to_saved("p1", "NAS", &cfg(true), Some(&key));
+        let sealed = sp.secret.clone();
+        let rename = WebdavEdit { name: Some(String::from("家")), ..WebdavEdit::default() };
+        edit_webdav(&mut sp, rename, None).expect("改名不需要密码");
+        assert_eq!((sp.name.as_str(), &sp.secret), ("家", &sealed));
+
+        let url = |u: &str| WebdavEdit { url: Some(String::from(u)), ..WebdavEdit::default() };
+        let same = edit_webdav(&mut sp, url("https://dav.example.com/other"), Some(&key));
+        assert_eq!(same.expect("同一台服务器").password, "secret-pw");
+        let before = sp.clone();
+        for elsewhere in ["https://evil.example/dav", "http://dav.example.com/dav"] {
+            let r = edit_webdav(&mut sp, url(elsewhere), Some(&key));
+            assert!(matches!(r, Err(EditError::PasswordNeeded)), "{elsewhere}");
+        }
+        assert_eq!(sp, before, "被拒绝时什么都不能改");
+
+        let fresh = WebdavEdit { password: Some(String::from("new")), ..url("https://b.example/") };
+        assert_eq!(edit_webdav(&mut sp, fresh, Some(&key)).expect("给了新密码").password, "new");
+        assert_eq!(open_password(Some(&key), &sp), (String::from("new"), false));
     }
 
     /// 匿名（无密码）位置不带 need_relogin。

@@ -313,6 +313,8 @@ pub fn run() {
             place_cmds::remote_place_list,
             place_cmds::remote_secret_status,
             place_cmds::remote_place_remove,
+            place_cmds::remote_place_form,
+            place_cmds::remote_place_edit,
             place_cmds::remote_browse,
             place_cmds::remote_search,
             place_cmds::remote_messages,

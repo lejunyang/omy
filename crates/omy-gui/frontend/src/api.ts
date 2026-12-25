@@ -59,6 +59,8 @@ import type {
   TgBatchTarget,
   TgSearchPage,
   TgSelection,
+  WebdavEdit,
+  WebdavForm,
 } from './types';
 
 /** 从后端错误里取出错误码。
@@ -521,6 +523,12 @@ export const remotePlaceAdd = (p: any): Promise<any> => invoke('remote_place_add
     vendor: p.vendor || 'generic',
     writable: !!p.writable,
   });
+
+/** 取一个 WebDAV 位置现在的设置，预填编辑框。不含密码。 */
+export const remotePlaceForm = (id: string): Promise<WebdavForm> => invoke('remote_place_form', { id });
+
+/** 修改一个 WebDAV 位置。`password` 传 null 表示沿用原来的。 */
+export const remotePlaceEdit = (p: WebdavEdit): Promise<void> => invoke('remote_place_edit', { ...p });
 
 /** 列出已注册的远程位置。返回项含 `caps` 能力位图。 */
 export const remotePlaceList = (): Promise<any> => invoke('remote_place_list');

@@ -826,6 +826,13 @@
     "about_build": "Build"
   },
   "rplace": {
+    "edit": "Edit…",
+    "edit_title": "Edit WebDAV location",
+    "edit_failed": "Could not save",
+    "edited": "Saved",
+    "password_keep": "Leave blank to keep the current password",
+    "password_unopened": "A password is saved, but the system keychain cannot open it right now. Leaving this blank keeps it; you can also type it again here.",
+    "password_drop": "Use no password and delete the saved one",
     "detached_title": "Telegram accounts you removed; their sign-in is still on this device:",
     "reattach": "Add back",
     "reattach_failed": "Could not add it back",

@@ -143,6 +143,70 @@ pub fn remote_place_add(
     Ok(id)
 }
 
+/// 编辑框要预填的内容。不含密码，只说有没有。
+#[derive(Debug, serde::Serialize)]
+pub struct WebdavForm {
+    pub name: String,
+    pub url: String,
+    pub username: String,
+    pub vendor: &'static str,
+    pub writable: bool,
+    pub has_password: bool,
+    /// 存着密码，但系统钥匙串这会儿打不开它。
+    pub password_unopened: bool,
+}
+
+/// 取一个 WebDAV 位置现在的设置，给编辑框用。
+///
+/// # Errors
+///
+/// 位置不存在，或不是 WebDAV 时返回。
+#[tauri::command]
+pub fn remote_place_form(reg: tauri::State<'_, Arc<PlaceRegistry>>, id: String) -> CmdResult<WebdavForm> {
+    reg.retry_password(&id);
+    let place = reg.get(&id).ok_or_else(|| CmdError::code("remote_no_such_place"))?;
+    let cfg = place.store.as_webdav().ok_or_else(|| CmdError::code("remote_unsupported"))?.config();
+    let password_unopened = reg.password_unopened(&id);
+    Ok(WebdavForm {
+        name: place.name.clone(),
+        url: cfg.base_url.clone(),
+        username: cfg.username.clone(),
+        vendor: omy_remote::placebook::vendor_str(cfg.vendor),
+        writable: cfg.writable,
+        has_password: password_unopened || !cfg.password.is_empty(),
+        password_unopened,
+    })
+}
+
+/// 修改一个 WebDAV 位置。`password` 为 `None` 表示沿用原来的。
+///
+/// # Errors
+///
+/// 见 [`PlaceRegistry::edit_webdav`]。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn remote_place_edit(
+    reg: tauri::State<'_, Arc<PlaceRegistry>>,
+    id: String,
+    name: String,
+    url: String,
+    username: String,
+    password: Option<String>,
+    vendor: String,
+    writable: bool,
+) -> CmdResult<()> {
+    reg.edit_webdav(&id, omy_remote::placebook::WebdavEdit {
+        name: Some(name),
+        url: Some(url),
+        username: Some(username),
+        password,
+        vendor: Some(vendor),
+        writable: Some(writable),
+    })?;
+    crate::applog::info("place", &format!("修改 WebDAV 位置 id={id}"));
+    Ok(())
+}
+
 /// 列出已注册的远程位置。
 #[tauri::command]
 pub fn remote_place_list(
