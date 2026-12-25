@@ -191,6 +191,8 @@ const text = ref('');
 /** 文本太长只显示了开头时的说明。 */
 const textNote = ref('');
 const mediaError = ref('');
+/** 图片显示不出来。HEIC 与 TIFF 多数 WebView 都不认。 */
+const imageFailed = ref(false);
 
 const src = computed(() => {
   if (props.inContainer) return containerItemUrl(props.file.id);
@@ -295,7 +297,7 @@ onBeforeUnmount(() => {
       <!-- SVG 也走 <img>：浏览器的受限模式会禁掉其中的脚本。
            绝不用 v-html 插入 SVG——那等于执行未知代码 -->
       <img
-        v-else-if="kind === 'image'"
+        v-else-if="kind === 'image' && !imageFailed"
         id="pv"
         ref="media"
         class="pv-img"
@@ -307,6 +309,7 @@ onBeforeUnmount(() => {
         draggable="false"
         @dblclick="toggleZoom"
         @pointerup="onImgPointerUp"
+        @error="imageFailed = true"
       />
 
       <!-- {{ }} 是 textContent 语义，文件内容不会被当成 HTML 解析 -->
@@ -318,7 +321,7 @@ onBeforeUnmount(() => {
       <!-- 应用内看不了的类型：给一条出路，而不是一句「不支持」就完事。
            PDF、压缩包、Office 文档都会走到这里（文档 §8 的既定设计） -->
       <div v-else class="overlay-msg">
-        <p>{{ i18n.t('playback.cannot_preview') }}</p>
+        <p>{{ i18n.t(imageFailed ? 'playback.image_failed' : 'playback.cannot_preview') }}</p>
         <button v-if="plain" class="btn primary" @click="$emit('external')">
           <AppIcon name="external" /> {{ i18n.t('file.open_external') }}
         </button>

@@ -20,9 +20,9 @@ Unlocked entries show the **decrypted original filename and thumbnail**, with a 
 
 Opening an unlocked media file previews it in place:
 
-- **Video**: scrub the timeline with a preview of the target frame, adjust volume and playback speed, or jump 10 seconds backward/forward. On mobile, swipe to seek with a frame preview and hold for 2× playback. Timeline thumbnails are generated in memory on demand; nothing is decrypted to disk first
+- **Video**: scrub the timeline with a preview of the target frame, adjust volume and playback speed, or jump 10 seconds backward/forward. On mobile, swipe to seek with a frame preview and hold for 2× playback. Timeline thumbnails are generated in memory on demand; nothing is decrypted to disk first. Videos on a cloud location get no thumbnails, which would otherwise download tens of extra megabytes each time
 - **Audio**: double-click an unlocked audio file on desktop or tap it on mobile to open the player. It shows the name, format, duration and buffered ranges, with play/pause, seeking, 10-second jumps, 0.5–2× speed, volume and mute. Closing, switching files or locking stops playback and releases media buffers
-- **Images and text**: displayed inline
+- **Images and text**: displayed inline. Most systems cannot show HEIC or TIFF; you will be told to open them in another program. Text shows at most the first 8 MB and may be UTF-8, UTF-16 or GBK
 
 Audio uses the same Range path as video to read and decrypt on demand, without making a plaintext copy first. Local standalone files and container entries no longer read the entire ciphertext into memory per request; local audio/video responses are capped at 2 MiB even for an initial request without Range. Common MP3, M4A/M4B, WAV, FLAC, Ogg/Opus and AAC files can be played directly when the current WebView supports their codecs and containers.
 

@@ -420,6 +420,7 @@
   },
   "playback": {
     "cannot_preview": "This format cannot be previewed in the app",
+    "image_failed": "This image can't be shown in the app. Formats such as HEIC and TIFF need another program; if it is encrypted, restore it first",
     "text_truncated": "Showing only the first {{shown}} of {{total}}",
     "loading": "Loading…",
     "rewind_10": "Rewind 10 seconds",
