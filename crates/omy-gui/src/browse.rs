@@ -399,8 +399,8 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
 
 /// 读出一个加密文件在 TLV 里记的真实文件名。
 ///
-/// 只读头部区域：文件名在 TLV 区，不需要把载荷读进来。1 MiB 与
-/// `enrich_file` 取同一个上限——那里的注释说明了它足够覆盖含缩略图的 TLV 区。
+/// 只读头部区域，按文件自己记的头部长度读，通常几 KB。文件名在 TLV 区，不需要
+/// 把载荷读进来。
 fn real_name_of(path: &Path, state: &Shared) -> Option<String> {
     let bytes = omy_core::scan::read_header_area(path).ok()?;
     let opened = state.open_file(&bytes).ok()?;
