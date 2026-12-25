@@ -66,8 +66,9 @@ fn cancelled_conversion_leaves_no_output() {
     let out = dir.join("out.mp4");
     let opts = ConvertOptions {
         container: Container::Mp4,
-        audio: AudioPlan::Drop,
+        audio: vec![AudioPlan::Drop],
         subtitles: SubtitlePlan::None,
+        source_video: None,
         faststart: false,
         video_encode: Some(VideoEncode { encoder, crf: 23, height: None, fps: None }),
     };
@@ -111,12 +112,12 @@ fn pcm_mov_to_mp4_keeps_audio_when_aac_available() {
     // 有 AAC：应当转码保留
     let plan = omy_media::convert::plan_audio(
         omy_media::convert::Container::Mp4,
-        src_audio.as_deref(),
+        &[src_audio.expect("有音轨")],
         caps.can_encode_aac(),
     );
     assert_eq!(
         plan,
-        omy_media::convert::AudioPlan::ToAac,
+        [omy_media::convert::AudioPlan::ToAac],
         "有 AAC 编码器时不该丢音轨"
     );
 
@@ -128,6 +129,7 @@ fn pcm_mov_to_mp4_keeps_audio_when_aac_available() {
             container: omy_media::convert::Container::Mp4,
             audio: plan,
             subtitles: omy_media::convert::SubtitlePlan::None,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -172,8 +174,9 @@ fn faststart_actually_moves_moov_to_front() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mp4,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: omy_media::convert::SubtitlePlan::None,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -218,8 +221,9 @@ fn remuxed_output_is_probeable_and_not_worse() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mp4,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: omy_media::convert::SubtitlePlan::None,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -321,8 +325,9 @@ fn srt_survives_into_mp4_as_mov_text() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mp4,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: plan,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -370,8 +375,9 @@ fn ass_keeps_its_codec_in_mkv() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mkv,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: plan,
+            source_video: None,
             faststart: false,
             video_encode: None,
         },
@@ -407,8 +413,9 @@ fn ass_into_mp4_keeps_the_text() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mp4,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: omy_media::convert::SubtitlePlan::ToMovText,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -450,8 +457,9 @@ fn dropping_subtitles_really_removes_them() {
         &out,
         &omy_media::convert::ConvertOptions {
             container: omy_media::convert::Container::Mp4,
-            audio: omy_media::convert::AudioPlan::Copy,
+            audio: vec![omy_media::convert::AudioPlan::Copy],
             subtitles: omy_media::convert::SubtitlePlan::Drop,
+            source_video: None,
             faststart: true,
             video_encode: None,
         },
@@ -463,5 +471,86 @@ fn dropping_subtitles_really_removes_them() {
         "选了丢弃字幕，产物里却还有：{:?}",
         subtitle_codecs(&out)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 奇数宽高、10 位、两条音轨里有一条装不进 MP4：压缩后都要能在浏览器内核里放。
+///
+/// 不这样会怎样：奇数宽高直接失败；10 位的转完仍然放不了，几十分钟白等；第二条
+/// 是 PCM 的整个转换失败。
+#[test]
+fn awkward_sources_become_playable() {
+    use omy_media::convert::{Container, ConvertOptions, SubtitlePlan, VideoEncode, plan_audio};
+    let caps = omy_media::caps::refresh();
+    if !caps.can_encode_aac() || !caps.video_encoders.iter().any(|e| e == "libx264") {
+        eprintln!("跳过：需要完整版 FFmpeg");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("omy-convert-odd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建目录");
+    let src = make_sample(
+        &dir,
+        "in.mkv",
+        &[
+            "-map", "0:v", "-map", "1:a", "-map", "1:a", "-vf", "scale=321:241,format=yuv420p10le",
+            "-c:v", "ffv1", "-c:a:0", "aac", "-c:a:1", "pcm_s16le",
+        ],
+    )
+    .expect("造样本");
+    let probe = |p: &Path| omy_media::probe::probe(omy_media::probe::Source::Path(p)).expect("探测");
+    let info = probe(&src);
+    let codecs: Vec<String> = info.audio.iter().map(|a| a.codec.clone()).collect();
+    assert_eq!(codecs, ["aac", "pcm_s16le"]);
+
+    let out = dir.join("out.mp4");
+    let opts = ConvertOptions {
+        container: Container::Mp4,
+        audio: plan_audio(Container::Mp4, &codecs, true),
+        subtitles: SubtitlePlan::None,
+        source_video: Some(String::from("ffv1")),
+        faststart: true,
+        video_encode: Some(VideoEncode {
+            encoder: String::from("libx264"),
+            crf: 30,
+            height: None,
+            fps: None,
+        }),
+    };
+    omy_media::convert::convert(&src, &out, &opts).expect("转换失败");
+    let got = probe(&out);
+    let v = got.primary_video().expect("有画面");
+    assert_eq!((v.width, v.height), (Some(320), Some(240)));
+    assert_eq!(v.pix_fmt.as_deref(), Some("yuv420p"));
+    assert!(got.audio.len() == 2 && got.audio.iter().all(|a| a.codec == "aac"), "{:?}", got.audio);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// HEVC 换进 MP4 时用苹果认得的标签。
+///
+/// 不这样会怎样：转换显示成功，在 Mac 和 iPhone 上却只有声音没有画面。
+#[test]
+fn hevc_in_mp4_uses_the_tag_apple_players_accept() {
+    use omy_media::convert::{AudioPlan, Container, ConvertOptions, SubtitlePlan};
+    let caps = omy_media::caps::refresh();
+    if !caps.video_encoders.iter().any(|e| e == "libx265") {
+        eprintln!("跳过：需要带 libx265 的 FFmpeg");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("omy-convert-hevc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建目录");
+    let src = make_sample(&dir, "in.mkv", &["-c:v", "libx265", "-c:a", "aac"]).expect("造样本");
+    let out = dir.join("out.mp4");
+    let opts = ConvertOptions {
+        container: Container::Mp4,
+        audio: vec![AudioPlan::Copy],
+        subtitles: SubtitlePlan::None,
+        source_video: Some(String::from("hevc")),
+        faststart: true,
+        video_encode: None,
+    };
+    omy_media::convert::convert(&src, &out, &opts).expect("转换失败");
+    let data = std::fs::read(&out).expect("读产物");
+    let has = |tag: &[u8]| data.windows(4).any(|w| w == tag);
+    assert!(has(b"hvc1") && !has(b"hev1"));
     let _ = std::fs::remove_dir_all(&dir);
 }

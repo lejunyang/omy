@@ -99,25 +99,28 @@ pub enum AudioPlan {
     Drop,
 }
 
-/// 决定音轨怎么处理。
+/// 决定每条音轨怎么处理，顺序与源文件一致。没有音轨时是空的。
+///
+/// 要逐条看：蓝光原盘常常一条 AAC 配一条 PCM，只看第一条的话会让 FFmpeg 把装不
+/// 进去的也拷贝过去，整次转换失败。
 ///
 /// 这个判断单独成函数是为了能被测试直接调用：它决定用户会不会拿到一个
 /// 无声的视频，而那种缺陷在产物上「看起来」完全正常——文件能播、画面正常，
 /// 只是没声音，很容易到用户手里才发现。
 #[must_use]
-pub fn plan_audio(container: Container, audio_codec: Option<&str>, has_aac_encoder: bool) -> AudioPlan {
-    let Some(codec) = audio_codec else {
-        // 本来就没有音轨，拷贝是空操作
-        return AudioPlan::Copy;
-    };
-    if container.accepts_audio(codec) {
-        return AudioPlan::Copy;
-    }
-    if has_aac_encoder {
-        AudioPlan::ToAac
-    } else {
-        AudioPlan::Drop
-    }
+pub fn plan_audio(container: Container, codecs: &[String], has_aac_encoder: bool) -> Vec<AudioPlan> {
+    codecs
+        .iter()
+        .map(|codec| {
+            if container.accepts_audio(codec) {
+                AudioPlan::Copy
+            } else if has_aac_encoder {
+                AudioPlan::ToAac
+            } else {
+                AudioPlan::Drop
+            }
+        })
+        .collect()
 }
 
 /// 字幕轨的处理方式。
@@ -200,10 +203,12 @@ pub fn plan_subtitles(container: Container, codecs: &[String], ass_to_text: bool
 pub struct ConvertOptions {
     /// 目标容器。
     pub container: Container,
-    /// 音轨处理方式。
-    pub audio: AudioPlan,
+    /// 每条音轨的处理方式，见 [`plan_audio`]。
+    pub audio: Vec<AudioPlan>,
     /// 字幕处理方式。
     pub subtitles: SubtitlePlan,
+    /// 源视频的编码名，原样拷贝时用来决定要不要改标签。
+    pub source_video: Option<String>,
     /// 是否把索引移到文件开头（MP4/MOV 才有意义）。
     pub faststart: bool,
     /// 重新编码的参数。`None` 表示只转封装（`-c:v copy`）。
@@ -262,9 +267,16 @@ fn build_args(input: &Path, output: &Path, opts: &ConvertOptions) -> Vec<std::ff
     // 不能写 `-map 0`：那会带上附件、章节等 MP4 装不下的东西
     push!("-map");
     push!("0:v:0?");
-    if opts.audio != AudioPlan::Drop {
+    let kept_audio: Vec<(usize, AudioPlan)> = opts
+        .audio
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, plan)| *plan != AudioPlan::Drop)
+        .collect();
+    for (track, _) in &kept_audio {
         push!("-map");
-        push!("0:a?");
+        push!(format!("0:a:{track}"));
     }
     // 字幕轨要显式映射。不映射的话 FFmpeg 的默认选流规则只挑「每种类型
     // 一条」，多语言字幕会静默只剩一条——用户看到的是「我的三条字幕怎么
@@ -285,12 +297,17 @@ fn build_args(input: &Path, output: &Path, opts: &ConvertOptions) -> Vec<std::ff
             push!(enc.encoder.as_str());
             push!("-crf");
             push!(enc.crf.to_string());
-            if let Some(h) = enc.height {
-                // -2 让宽度按比例自动算并保证是偶数：写 -1 时算出奇数宽度，
-                // yuv420p 要求偶数，编码器会直接报错
-                push!("-vf");
-                push!(format!("scale=-2:{h}"));
-            }
+            // 宽高都要是偶数，4:2:0 的编码器遇到奇数直接报错。-2 是按比例算并取偶；
+            // 不改分辨率时自己取偶，竖屏录屏常有奇数宽度。
+            //
+            // 像素格式固定为 8 位：源是 10 位时编码器会跟着输出 10 位，浏览器内核
+            // 放不了，转换就白做了。给两个候选是因为硬件编码器多半只认 nv12
+            let scale = enc.height.map_or_else(
+                || String::from("trunc(iw/2)*2:trunc(ih/2)*2"),
+                |h| format!("-2:{}", h & !1),
+            );
+            push!("-vf");
+            push!(format!("scale={scale},format=yuv420p|nv12"));
             if let Some(f) = enc.fps {
                 push!("-r");
                 push!(f.to_string());
@@ -298,19 +315,30 @@ fn build_args(input: &Path, output: &Path, opts: &ConvertOptions) -> Vec<std::ff
         }
     }
 
-    // 音频
-    match opts.audio {
-        AudioPlan::Copy => {
-            push!("-c:a");
+    // HEVC 在 MP4 里有两种标签，FFmpeg 默认写 hev1，苹果的播放器只认 hvc1：
+    // 不改的话在 Mac 和 iPhone 上只有声音没有画面
+    let hevc = opts.video_encode.as_ref().map_or_else(
+        || opts.source_video.as_deref() == Some("hevc"),
+        |enc| enc.encoder.contains("hevc") || enc.encoder.contains("265"),
+    );
+    if hevc && opts.container != Container::Mkv {
+        push!("-tag:v");
+        push!("hvc1");
+    }
+
+    // 音频。这里的序号是产物里的第几条，不是源文件里的
+    for (out, (_, plan)) in kept_audio.iter().enumerate() {
+        push!(format!("-c:a:{out}"));
+        if *plan == AudioPlan::ToAac {
+            push!("aac");
+            push!(format!("-b:a:{out}"));
+            push!("192k");
+        } else {
             push!("copy");
         }
-        AudioPlan::ToAac => {
-            push!("-c:a");
-            push!("aac");
-            push!("-b:a");
-            push!("192k");
-        }
-        AudioPlan::Drop => push!("-an"),
+    }
+    if kept_audio.is_empty() {
+        push!("-an");
     }
 
     // 字幕。
@@ -452,8 +480,9 @@ mod tests {
     fn base() -> ConvertOptions {
         ConvertOptions {
             container: Container::Mp4,
-            audio: AudioPlan::Copy,
+            audio: vec![AudioPlan::Copy],
             subtitles: SubtitlePlan::None,
+            source_video: None,
             faststart: true,
             video_encode: None,
         }
@@ -627,52 +656,48 @@ mod tests {
         assert!(!a.iter().any(|s| s == "-crf"));
     }
 
-    /// PCM 音轨进 MP4：有 AAC 编码器时转码，没有时丢弃。
+    /// 装不进 MP4 的音轨有 AAC 编码器时转码，没有时丢弃；装得进的原样拷贝，
+    /// 哪怕它旁边那条要转。
     ///
-    /// 这是整个转换里最容易让用户吃亏的判断——丢音轨的产物看起来完全正常。
+    /// 这是整个转换里最容易让用户吃亏的判断——丢音轨的产物看起来完全正常。把
+    /// 已经是 AAC 的再转一次则是白白损失音质。
     #[test]
-    fn pcm_into_mp4_needs_aac_or_gets_dropped() {
-        assert_eq!(
-            plan_audio(Container::Mp4, Some("pcm_s16le"), true),
-            AudioPlan::ToAac
-        );
-        assert_eq!(
-            plan_audio(Container::Mp4, Some("pcm_s16le"), false),
-            AudioPlan::Drop
-        );
+    fn every_audio_track_is_planned_on_its_own() {
+        use AudioPlan::{Copy, Drop, ToAac};
+        let tracks = subs(&["aac", "pcm_s16le"]);
+        assert_eq!(plan_audio(Container::Mp4, &tracks, true), [Copy, ToAac]);
+        assert_eq!(plan_audio(Container::Mp4, &tracks, false), [Copy, Drop]);
         // 同样的 PCM 进 MKV 则可以直接拷贝——容器能装下
-        assert_eq!(
-            plan_audio(Container::Mkv, Some("pcm_s16le"), false),
-            AudioPlan::Copy
-        );
+        assert_eq!(plan_audio(Container::Mkv, &tracks, false), [Copy, Copy]);
+        assert!(plan_audio(Container::Mp4, &[], false).is_empty());
     }
 
-    /// AAC 进 MP4 必须直接拷贝，不能白白重编码一遍。
+    /// 只映射留下的音轨，编码参数按产物里的序号给。
     ///
-    /// 不这样断言会怎样：把已经是 AAC 的音轨再转一次 AAC，是无谓的质量损失
-    /// （有损转有损），而且用户完全看不出来。
+    /// 不这样会怎样：序号用错时，该转码的那条被原样拷贝，整次转换失败。
     #[test]
-    fn aac_into_mp4_is_copied_not_reencoded() {
-        assert_eq!(plan_audio(Container::Mp4, Some("aac"), true), AudioPlan::Copy);
+    fn dropped_audio_tracks_are_not_mapped() {
+        let mut o = base();
+        o.audio = vec![AudioPlan::Drop, AudioPlan::Copy, AudioPlan::ToAac];
+        let a = args_of(&o);
+        assert!(!a.iter().any(|s| s == "0:a:0"), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-map", "0:a:1"]));
+        assert!(a.windows(2).any(|w| w == ["-c:a:0", "copy"]));
+        assert!(a.windows(2).any(|w| w == ["-c:a:1", "aac"]));
+        assert!(!a.iter().any(|s| s == "-an"));
     }
 
-    /// 没有音轨时不应该试图转码。
-    #[test]
-    fn missing_audio_track_plans_copy() {
-        assert_eq!(plan_audio(Container::Mp4, None, false), AudioPlan::Copy);
-    }
-
-    /// 丢弃音轨时要给 -an，且不能再出现 -map 0:a。
+    /// 丢弃音轨时要给 -an，且不能再出现音轨映射。
     ///
     /// 不这样断言会怎样：既映射了音轨又加 -an，FFmpeg 的行为取决于参数顺序，
     /// 可能产出一条空音轨——播放器显示"有音轨但没声音"，比干脆没有更费解。
     #[test]
     fn dropping_audio_omits_the_mapping() {
         let mut o = base();
-        o.audio = AudioPlan::Drop;
+        o.audio = vec![AudioPlan::Drop];
         let a = args_of(&o);
         assert!(a.iter().any(|s| s == "-an"));
-        assert!(!a.windows(2).any(|w| w == ["-map", "0:a?"]), "仍映射了音轨: {a:?}");
+        assert!(!a.iter().any(|s| s.starts_with("0:a")), "仍映射了音轨: {a:?}");
     }
 
     /// 缩放必须用 -2 而不是 -1。
@@ -691,7 +716,7 @@ mod tests {
         });
         let a = args_of(&o);
         let i = a.iter().position(|s| s == "-vf").expect("缺少 -vf");
-        assert_eq!(a.get(i + 1).map(String::as_str), Some("scale=-2:1080"));
+        assert_eq!(a.get(i + 1).map(String::as_str), Some("scale=-2:1080,format=yuv420p|nv12"));
     }
 
     /// faststart 只对 MP4/MOV 有意义，不该出现在 mkv 的参数里。

@@ -233,6 +233,10 @@ const canCompress = computed(() => (caps.value?.video_encoders?.length ?? 0) > 0
 const audioWillDrop = computed(
   () => container.value !== 'mkv' && info.value?.mp4_audio_plan === 'drop',
 );
+/** 有几条音轨、只丢其中一部分。 */
+const audioPartlyDropped = computed(
+  () => container.value !== 'mkv' && info.value?.mp4_audio_plan === 'partial',
+);
 
 /* ---------------- 字幕 ---------------- */
 
@@ -613,6 +617,9 @@ const needsConvert = computed(() => proc.value !== 'none' && !converted.value);
             <div v-if="audioWillDrop" class="warnbox">
               {{ i18n.t('video.audio_drop_warn', { codec: info?.audio_codec || '' }) }}
             </div>
+            <div v-else-if="audioPartlyDropped" class="warnbox">
+              {{ i18n.t('video.audio_partial_warn') }}
+            </div>
             <!-- 字幕：按实际情况说话，而不是一句写死的「会丢弃字幕」。
                  没有字幕时整段不显示——对一个没字幕的文件解释字幕怎么处理
                  只会让人以为自己漏看了什么 -->
@@ -728,6 +735,9 @@ const needsConvert = computed(() => proc.value !== 'none' && !converted.value);
             }}
             <div v-if="converted.audio_plan === 'drop'" class="d">
               {{ i18n.t('video.converted_no_audio') }}
+            </div>
+            <div v-else-if="converted.audio_plan === 'partial'" class="d">
+              {{ i18n.t('video.converted_less_audio') }}
             </div>
             <!-- 字幕的实际结局以后端返回为准：用户选了「转文本」但源里是
                  位图时仍然只能丢，这里要说真话而不是复述他的选择 -->
