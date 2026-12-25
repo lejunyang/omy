@@ -1117,16 +1117,28 @@ pub async fn ensure_connected(
     place_id: &str,
     keks: &[omy_core::crypto::Kek],
 ) -> CmdResult<()> {
-    let Some(p) = reg.get(place_id) else {
-        return Ok(()); // 位置不存在由调用方自己报，这里不越俎代庖
-    };
-    if p.kind != "telegram" {
+    // 位置不存在由调用方自己报，这里不越俎代庖
+    if reg.get(place_id).is_none_or(|p| p.kind != "telegram") {
         return Ok(());
     }
     let proxy = global_proxy()?;
-    if telegram_store_connected(&p.store) && p.connected_proxy == proxy {
-        return Ok(());
-    }
+    let ready = || {
+        reg.get(place_id)
+            .is_none_or(|p| telegram_store_connected(&p.store) && p.connected_proxy == proxy)
+    };
+    reg.connecting
+        .once(place_id, ready, || connect_place(reg, place_id, proxy.clone(), keks))
+        .await
+}
+
+/// 真正建连并换掉占位。只由 [`ensure_connected`] 在排到队之后调用。
+async fn connect_place(
+    reg: &Arc<crate::places::PlaceRegistry>,
+    place_id: &str,
+    proxy: Option<String>,
+    keks: &[omy_core::crypto::Kek],
+) -> CmdResult<()> {
+    let Some(p) = reg.get(place_id) else { return Ok(()) };
     // 每次建连都解析全局策略。自动模式会重新读取当前系统代理，因此端口变化
     // 不需要修改任何 Telegram 位置；已有连接使用的代理不同则在这里换新。
     // api_id 必须与当初登录落盘时同源，否则 SessionMismatch 拒用旧 session。
@@ -1175,15 +1187,9 @@ pub async fn ensure_connected(
     };
     let backfilled = p.user_id.is_none() && user_id.is_some();
     let store = TelegramStore::from_connection(conn.client, conn.runner);
-    // 换掉占位：先摘再加，否则会并存两条。
-    reg.remove(place_id);
-    reg.add_telegram_with_id(
-        String::from(place_id),
-        p.name.clone(),
-        store,
-        proxy,
-        user_id,
-    );
+    // 原地换掉占位。不能先摘再加：摘掉的那一瞬别的命令会报「没有这个位置」，
+    // 重新加还会把它挪到侧栏最后；连接期间用户改的名字也会被冲掉
+    reg.update_telegram_connection(place_id, store, proxy, user_id);
     // 补取了 user id 就落盘一次，让它下次启动也在（否则每次进都要重取）
     if backfilled
         && let Err(e) = reg.persist() {

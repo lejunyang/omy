@@ -107,6 +107,8 @@ pub struct PlaceRegistry {
     /// 依赖当下的内存与磁盘状态，而那两者都可能刚好为空；
     /// 单调递增则不依赖任何外部事实。
     next_seq: Mutex<usize>,
+    /// 建连排队，见 [`crate::connect_gate`]。
+    pub connecting: crate::connect_gate::ConnectGate,
 }
 
 impl PlaceRegistry {
@@ -244,34 +246,6 @@ impl PlaceRegistry {
         m.insert(id.clone(), place);
         o.push(id.clone());
         Ok(id)
-    }
-
-    /// 用**指定的 id** 添加一个 Telegram 位置。
-    ///
-    /// 给「把未连接的占位换成真连接」用：必须保住原来那个 id，
-    /// 否则前端手里的 id 会失效，表现是刚点进去就报「找不到该远程位置」——
-    /// 而位置明明就在那儿。
-    pub fn add_telegram_with_id(
-        &self,
-        id: String,
-        name: String,
-        store: TelegramStore,
-        connected_proxy: Option<String>,
-        user_id: Option<i64>,
-    ) {
-        let store = Arc::new(PlaceStore::from(store));
-        let place = Arc::new(Place {
-            id: id.clone(),
-            name,
-            kind: String::from(store.kind()),
-            connected_proxy,
-            user_id,
-            store,
-        });
-        if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock())
-            && m.insert(id.clone(), place).is_none() {
-                o.push(id);
-            }
     }
 
     /// 已注册的**全部** Telegram 位置 id，按注册顺序。

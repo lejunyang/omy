@@ -693,8 +693,8 @@ mod tests {
         let vreg = VirtualRegistry::new_in_memory();
         let dest = vreg.create(String::from("目标"));
         let reg = PlaceRegistry::new();
-        reg.add_telegram_with_id(String::from("p1"), String::from("测试源"), omy_remote::telegram::TelegramStore::with_conversations(Vec::new()), None, Some(123));
-        let req = || AddRefReq { place_id: dest.clone(), folder: String::new(), source_place_id: String::from("p1"), dir_id: String::from("tg:1"), file_id: String::from("tg:1:7"), snapshot_name: String::from("a.mp4"), snapshot_size: Some(42), source_media_tab: Some(String::from("media")) };
+        let source = reg.add_telegram(String::from("测试源"), omy_remote::telegram::TelegramStore::with_conversations(Vec::new()), None, Some(123)).expect("登记");
+        let req = || AddRefReq { place_id: dest.clone(), folder: String::new(), source_place_id: source.clone(), dir_id: String::from("tg:1"), file_id: String::from("tg:1:7"), snapshot_name: String::from("a.mp4"), snapshot_size: Some(42), source_media_tab: Some(String::from("media")) };
         let first = add_ref_with_id(&vreg, &reg, req(), String::from("vr-retry"));
         let second = add_ref_with_id(&vreg, &reg, req(), String::from("vr-retry"));
         assert_eq!(first.ok(), second.ok(), "重试必须沿用相同引用标识，不能创建另一条");

@@ -43,6 +43,7 @@ pub mod applog;
 mod browse;
 mod citem;
 mod commands;
+mod connect_gate;
 mod decrypt;
 mod device_cmds;
 mod device_key;
