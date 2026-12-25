@@ -54,6 +54,7 @@ mod fileops;
 mod file_keys;
 mod keymgmt;
 mod lan;
+mod lan_android;
 mod mime;
 mod place_cmds;
 mod place_files;
@@ -184,7 +185,8 @@ pub fn run() {
     let builder = builder
         .plugin(storage::init())
         .plugin(external_edit::init())
-        .plugin(password_manager::init());
+        .plugin(password_manager::init())
+        .plugin(lan_android::init());
 
     let app = match builder
         .manage(Arc::clone(&shared))

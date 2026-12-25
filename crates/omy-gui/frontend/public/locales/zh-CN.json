@@ -503,6 +503,7 @@
     "share_files_one": "{{count}} 个文件",
     "share_files_other": "{{count}} 个文件",
     "share_no_peer": "还没有配对任何设备，目前没有人能连进来。",
+    "share_foreground_only": "系统没有允许 omy 在后台共享。请让应用留在前台，切走后对方可能连不上。",
     "browse": "浏览"
   },
   "theme": {

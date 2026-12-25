@@ -6,6 +6,13 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
+    <!-- 局域网共享切到后台后继续传，见 ShareService。CONNECTED_DEVICE 类型还要求声明
+         一个网络类权限，上面的 CHANGE_WIFI_MULTICAST_STATE 就是，删它会连带让共享失败。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- 全文件访问。omy 的整个核心（BlockSource 的 seek 读、fsatomic 的
          「写 tmp → fsync → rename → fsync 目录」原子写、tree/pack 的目录遍历）
          都建立在 std::fs 的**路径**语义上，而 SAF 只给 content:// URI：
@@ -75,6 +82,13 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- stopWithTask：从最近任务里划掉应用时共享随进程一起结束，通知也要跟着消失。 -->
+        <service
+            android:name=".ShareService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="true" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

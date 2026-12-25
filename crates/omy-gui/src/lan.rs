@@ -135,11 +135,14 @@ pub struct ShareStatus {
     pub files: usize,
     /// 已服务过的连接数。
     pub connections: usize,
+    /// 只有应用开着时才能连：手机没让它在后台继续。其他平台恒为 `false`。
+    pub foreground_only: bool,
 }
 
 /// 正在运行的共享服务。
 pub struct ShareTask {
     inner: Mutex<Option<RunningShare>>,
+    foreground_only: std::sync::atomic::AtomicBool,
 }
 
 struct RunningShare {
@@ -156,7 +159,13 @@ impl ShareTask {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            foreground_only: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// 记下切到后台后还能不能继续共享。
+    pub fn set_foreground_only(&self, yes: bool) {
+        self.foreground_only.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 当前状态。
@@ -169,6 +178,7 @@ impl ShareTask {
                     addr: Some(r.addr.clone()),
                     files: r.files,
                     connections: r.connections.load(std::sync::atomic::Ordering::Relaxed),
+                    foreground_only: self.foreground_only.load(std::sync::atomic::Ordering::Relaxed),
                 },
                 None => ShareStatus {
                     running: false,
@@ -176,6 +186,7 @@ impl ShareTask {
                     addr: None,
                     files: 0,
                     connections: 0,
+                    foreground_only: false,
                 },
             },
             Err(_) => ShareStatus {
@@ -184,6 +195,7 @@ impl ShareTask {
                 addr: None,
                 files: 0,
                 connections: 0,
+                foreground_only: false,
             },
         }
     }

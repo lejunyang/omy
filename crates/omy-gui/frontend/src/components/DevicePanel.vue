@@ -370,6 +370,9 @@ onBeforeUnmount(() => window.clearInterval(timer as unknown as number));
               <button class="btn small" @click="stopSharing">{{ i18n.t('device.stop_share') }}</button>
             </div>
             <div v-if="!paired.length" class="note">{{ i18n.t('device.share_no_peer') }}</div>
+            <div v-if="share.foreground_only" class="note" data-share="foreground-only">
+              {{ i18n.t('device.share_foreground_only') }}
+            </div>
           </template>
           <button v-else class="btn" :disabled="busy" @click="pickAndShare">
             <AppIcon name="folder-open" /> {{ i18n.t('device.pick_share_dir') }}

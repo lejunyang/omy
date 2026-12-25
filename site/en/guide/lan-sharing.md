@@ -108,6 +108,8 @@ Stopping a share and revoking a device take effect immediately, and connected de
 
 While you browse another device, a dropped connection is re-established automatically. If the other side has revoked access, you are told to pair again.
 
+On Android an ongoing notification is shown while you share, and other devices can still connect and download after you switch apps or turn the screen off. The first share asks for the notification permission; sharing works without it, you just do not see the notification. The phone does not go into deep sleep while sharing, which uses more battery, so stop when you are done. Swiping omy away from the recent apps screen also stops sharing.
+
 In Settings you can change this device's name, and have omy resume sharing the last folder once the device store is opened.
 
 Remote content is **read only**; the interface offers no encryption, deletion or password changes against remote files.

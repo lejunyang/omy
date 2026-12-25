@@ -503,6 +503,7 @@
     "share_files_one": "{{count}} file",
     "share_files_other": "{{count}} files",
     "share_no_peer": "No devices paired yet, so nobody can connect.",
+    "share_foreground_only": "The system did not allow omy to keep sharing in the background. Keep the app open; other devices may lose the connection when you switch away.",
     "browse": "Browse"
   },
   "theme": {
