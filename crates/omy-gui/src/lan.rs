@@ -484,17 +484,9 @@ pub async fn share_start(
         return Err(DeviceError::Internal);
     }
 
-    let (store, keypair, device_name) = session.read(|s| {
-        // 服务端主循环要独立持有一份身份与设备列表：它跑在另一个任务里，
-        // 生命周期与这里的会话锁无关。`duplicate_for_serve` 的名字
-        // 说明了这份副本的去向——不是随手 clone 私钥
-        let copy = s.duplicate_for_serve();
-        let kp = omy_net::channel::StaticKeypair::from_parts(
-            s.public_key().to_vec(),
-            s.keypair().private_bytes().to_vec(),
-        );
-        (copy, kp, s.device_name().to_owned())
-    })?;
+    // 服务端主循环要独立持有一份身份：它跑在另一个任务里，生命周期与这里的
+    // 会话锁无关。设备名单则是共用的，吊销与新配对才能立即生效
+    let (keypair, device_name) = session.read(identity)?;
 
     let share = omy_net::serve::Share::from_dir(&path).map_err(|_| DeviceError::Internal)?;
     let files = share.len();
@@ -511,7 +503,7 @@ pub async fn share_start(
     let running = omy_net::server_loop::serve(
         cfg,
         Arc::new(omy_net::serve::Server::new(share)),
-        Arc::new(store),
+        session.access(),
         Arc::new(keypair),
         move |ev| {
             if matches!(ev, omy_net::server_loop::ConnOutcome::Served { .. }) {

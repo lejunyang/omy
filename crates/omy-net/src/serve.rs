@@ -29,7 +29,8 @@
 
 use crate::error::{NetError, Result};
 use crate::wire::{Entry, ErrCode, FileInfo, Handle, MAX_READ_LEN, Request, Response};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 /// 服务端读取数据的唯一途径。
@@ -107,7 +108,8 @@ pub struct Share {
     /// handle → 文件路径。
     ///
     /// **在开启共享时固化**，不随 vault 解锁状态变化（DEC-16 约束 2）。
-    files: HashMap<Handle, PathBuf>,
+    /// 有序是为了能从任意一个句柄接着往下列。
+    files: BTreeMap<Handle, PathBuf>,
 }
 
 impl Share {
@@ -120,7 +122,7 @@ impl Share {
     /// # Errors
     /// 目录读取失败时返回错误。
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
-        let mut files = HashMap::new();
+        let mut files = BTreeMap::new();
         for e in std::fs::read_dir(dir.as_ref())? {
             let Ok(e) = e else { continue };
             let p = e.path();
@@ -225,39 +227,32 @@ impl Server {
         match req {
             Request::Ping => Response::Pong,
             Request::List => self.do_list(),
+            Request::ListPage { after } => self.do_list_page(after.as_ref()),
             Request::Stat { handle } => self.do_stat(handle),
             Request::Read { handle, offset, len } => self.do_read(handle, *offset, *len),
         }
     }
 
     fn do_list(&self) -> Response {
-        let mut entries = Vec::new();
-        for (h, p) in &self.share.files {
-            let src = FileSource::new(p.clone());
-            let Ok(size) = src.len() else { continue };
-            // 读固定头拿 header_len。这一步不需要密钥
-            let Ok(head) = src.read_at(0, 4096) else { continue };
-            let Ok(fixed) = omy_core::file::peek_header(&head) else {
-                continue;
-            };
-            let hl = fixed.header_len;
-            // 把完整头部读出来随 LIST 一起返回，省掉客户端逐个 STAT 的往返。
-            // 头部是加密的，转发密文不构成泄露
-            let Ok(hl_usize) = usize::try_from(hl) else { continue };
-            let header = if hl_usize <= head.len() {
-                head.get(..hl_usize).unwrap_or(&[]).to_vec()
-            } else {
-                match src.read_at(0, hl_usize) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                }
-            };
-            entries.push(Entry { handle: *h, size, header_len: hl, header });
-        }
-        // 按 handle 排序，让输出稳定。HashMap 的迭代顺序是随机的，
-        // 不排序会导致每次 LIST 顺序不同，界面上文件跳来跳去
-        entries.sort_by_key(|e| e.handle);
+        let entries = self.share.files.iter().filter_map(|(h, p)| describe(h, p, usize::MAX)).collect();
         Response::ListOk { entries }
+    }
+
+    /// 从 `after` 之后开始，装满一条消息为止。只读这一页要用到的文件。
+    fn do_list_page(&self, after: Option<&Handle>) -> Response {
+        let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut used = 0usize;
+        for (h, p) in self.share.files.range::<Handle, _>((start, Bound::Unbounded)) {
+            let Some(e) = describe(h, p, MAX_INLINE_HEADER) else { continue };
+            let cost = e.header.len().saturating_add(ENTRY_OVERHEAD);
+            if used.saturating_add(cost) > PAGE_BUDGET {
+                return Response::ListPage { entries, more: true };
+            }
+            used = used.saturating_add(cost);
+            entries.push(e);
+        }
+        Response::ListPage { entries, more: false }
     }
 
     fn do_stat(&self, h: &Handle) -> Response {
@@ -309,6 +304,39 @@ impl Server {
     }
 }
 
+/// 告诉对方授权无效。
+///
+/// 有意不区分「不认识」「已过期」「被吊销」：那会帮陌生设备判断自己是否曾被配对过。
+pub(crate) fn not_authorized() -> Response {
+    Response::Err { code: ErrCode::Revoked, msg: "授权已失效，需要重新配对".into() }
+}
+
+/// 随列表一起给出的头部上限，再大的由访问端单独去取。
+const MAX_INLINE_HEADER: usize = 24 * 1024;
+/// 一个条目除头部外占的字节：句柄 16、大小 8、头部长度 4、长度前缀 4。
+const ENTRY_OVERHEAD: usize = 32;
+/// 一页能装多少，给标签与计数留出余量。
+const PAGE_BUDGET: usize = crate::wire::MAX_FRAME - 64;
+
+/// 一个文件的列表条目。读不出来或不再是 omy 文件时跳过。
+///
+/// 头部是加密的，转发密文不构成泄露；不超过 `inline` 字节就一起给，省掉一次往返。
+fn describe(h: &Handle, p: &Path, inline: usize) -> Option<Entry> {
+    let src = FileSource::new(p);
+    let size = src.len().ok()?;
+    let mut head = src.read_at(0, 4096).ok()?;
+    // 读固定头拿 header_len。这一步不需要密钥
+    let header_len = omy_core::file::peek_header(&head).ok()?.header_len;
+    let want = usize::try_from(header_len).ok()?;
+    if want > inline {
+        head.clear();
+    } else if want > head.len() {
+        head = src.read_at(0, want).ok()?;
+    }
+    head.truncate(want);
+    Some(Entry { handle: *h, size, header_len, header: head })
+}
+
 /// 把 [`Response::Err`] 转成 [`NetError`]，供客户端使用。
 ///
 /// # Errors
@@ -336,15 +364,19 @@ pub fn check_response(r: Response) -> Result<Response> {
 /// let resp = server.handle_for(&channel, &req);
 ///
 /// // 唯一路径：先核对，再服务
-/// let session = Session::authorize(&store, channel.peer_public())?;
+/// let session = Session::authorize(&access, channel.peer_public())?;
 /// let resp = session.handle(&server, &req);
 /// ```
-pub struct Session {
-    /// 对方公钥，仅用于日志与吊销时匹配。
+///
+/// 每个请求都会再核对一次：吊销往往就是冲着正连着的那台设备去的，只在建立会话时
+/// 查一遍的话，它还能继续读到自己断开为止。
+pub struct Session<'a> {
+    access: &'a crate::store::AccessList,
+    /// 对方公钥，用于日志与每次请求时的核对。
     peer_public: Vec<u8>,
 }
 
-impl Session {
+impl<'a> Session<'a> {
     /// 核对对方身份，通过则建立会话。
     ///
     /// 同时检查「是已配对设备」与「授权未过期」——分成两步判断
@@ -352,11 +384,17 @@ impl Session {
     ///
     /// # Errors
     /// 对方不是已配对设备，或授权已过期时返回 [`NetError::SessionInvalid`]。
-    pub fn authorize(store: &crate::store::Store, peer_public: &[u8]) -> Result<Self> {
-        if !store.is_authorized(peer_public) {
+    pub fn authorize(access: &'a crate::store::AccessList, peer_public: &[u8]) -> Result<Self> {
+        if !access.allows(peer_public) {
             return Err(NetError::SessionInvalid);
         }
-        Ok(Self { peer_public: peer_public.to_vec() })
+        Ok(Self { access, peer_public: peer_public.to_vec() })
+    }
+
+    /// 授权是否仍然有效。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.access.allows(&self.peer_public)
     }
 
     /// 对方公钥。
@@ -374,9 +412,12 @@ impl Session {
         crate::discovery::fingerprint(&self.peer_public)
     }
 
-    /// 在本会话中处理一个请求。
+    /// 在本会话中处理一个请求。授权已失效时一律答 [`ErrCode::Revoked`]。
     #[must_use]
     pub fn handle(&self, server: &Server, req: &Request) -> Response {
+        if !self.is_valid() {
+            return not_authorized();
+        }
         server.handle(req)
     }
 }
@@ -673,7 +714,7 @@ mod tests {
     /// 只有已配对且未过期的设备才能建立会话。
     #[test]
     fn session_requires_authorized_peer() {
-        use crate::store::{DeviceRecord, Store};
+        use crate::store::{AccessList, DeviceRecord, Store};
 
         let mut store = Store::create("本机").expect("创建应成功");
         let known = vec![0x11u8; 32];
@@ -693,24 +734,25 @@ mod tests {
             expires_at: 1, // 1970 年就过期了
         });
 
+        let access = AccessList::new(store.devices());
         assert!(
-            Session::authorize(&store, &known).is_ok(),
+            Session::authorize(&access, &known).is_ok(),
             "已配对且未过期的设备应能建立会话"
         );
         assert!(
-            Session::authorize(&store, &expired).is_err(),
+            Session::authorize(&access, &expired).is_err(),
             "过期设备必须拒绝——握手成功不等于授权仍然有效"
         );
         assert!(
-            Session::authorize(&store, &stranger).is_err(),
+            Session::authorize(&access, &stranger).is_err(),
             "陌生设备必须拒绝"
         );
     }
 
-    /// 吊销后立即失效。
+    /// 吊销后立即失效，已经建立的会话也一样。
     #[test]
-    fn revoked_device_cannot_open_session() {
-        use crate::store::{DeviceRecord, Store};
+    fn revoked_device_cannot_open_or_keep_a_session() {
+        use crate::store::{AccessList, DeviceRecord, Store};
 
         let mut store = Store::create("本机").expect("创建应成功");
         let pk = vec![0x44u8; 32];
@@ -720,19 +762,27 @@ mod tests {
             paired_at: 0,
             expires_at: 0,
         });
-        assert!(Session::authorize(&store, &pk).is_ok(), "吊销前应可用");
+        let access = AccessList::new(store.devices());
+        let srv = Server::new(Share::from_files([]));
+        let sess = Session::authorize(&access, &pk).expect("吊销前应可用");
+        assert_eq!(sess.handle(&srv, &Request::Ping), Response::Pong);
 
         assert!(store.revoke(&pk), "应确实吊销");
+        access.replace(store.devices());
         assert!(
-            Session::authorize(&store, &pk).is_err(),
+            Session::authorize(&access, &pk).is_err(),
             "吊销后必须立即无法建立新会话"
+        );
+        assert!(
+            matches!(sess.handle(&srv, &Request::Ping), Response::Err { code: ErrCode::Revoked, .. }),
+            "正连着的那台也必须立刻读不到东西"
         );
     }
 
     /// 会话上的请求处理与直接调用等价。
     #[test]
     fn session_handle_matches_direct() {
-        use crate::store::{DeviceRecord, Store};
+        use crate::store::{AccessList, DeviceRecord, Store};
 
         let d = tmpdir("session");
         make_omy(&d, "x.omy", b"data", b"pw");
@@ -746,7 +796,8 @@ mod tests {
             paired_at: 0,
             expires_at: 0,
         });
-        let sess = Session::authorize(&store, &pk).expect("授权应成功");
+        let access = AccessList::new(store.devices());
+        let sess = Session::authorize(&access, &pk).expect("授权应成功");
 
         assert_eq!(sess.handle(&srv, &Request::Ping), srv.handle(&Request::Ping));
         assert_eq!(sess.peer_fingerprint().len(), 8);

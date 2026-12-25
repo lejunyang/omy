@@ -336,7 +336,8 @@ async fn run() {
             let (sock, _) = listener3.accept().await.expect("accept 应成功");
             let ch = Channel::accept(sock, reloaded.keypair()).await?;
             // 用重新加载的 store 做授权判断
-            let sess = omy_net::serve::Session::authorize(&reloaded, ch.peer_public())?;
+            let access = omy_net::store::AccessList::new(reloaded.devices());
+            let sess = omy_net::serve::Session::authorize(&access, ch.peer_public())?;
             Ok::<_, omy_net::NetError>(sess.peer_fingerprint())
         });
 
@@ -370,7 +371,11 @@ async fn run() {
             "吊销后必须立即拒绝"
         );
         check!(
-            omy_net::serve::Session::authorize(&after_revoke, &guest_pub).is_err(),
+            omy_net::serve::Session::authorize(
+                &omy_net::store::AccessList::new(after_revoke.devices()),
+                &guest_pub,
+            )
+            .is_err(),
             "吊销后无法建立新会话"
         );
 
@@ -440,7 +445,7 @@ async fn run() {
         let running = serve(
             cfg,
             Arc::new(Server::new(share2)),
-            Arc::new(store),
+            Arc::new(omy_net::store::AccessList::new(store.devices())),
             Arc::new(loop_host),
             move |o| {
                 if let Ok(mut g) = ev.lock() {

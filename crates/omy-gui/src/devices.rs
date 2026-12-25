@@ -27,14 +27,19 @@
 //!   不用再问一遍——保存发生在配对成功之后，那时再弹密码框，
 //!   用户会以为配对失败了。
 
-use omy_net::store::{DeviceRecord, Store};
+use omy_net::store::{AccessList, DeviceRecord, Store};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// 设备库会话：解开后的 `Store` 与用于保存的密码。
 pub struct DeviceSession {
     inner: Mutex<Option<Opened>>,
+    /// 谁能访问本机的共享，与正在运行的共享服务共用一份。
+    ///
+    /// 会话关闭时不清空：共享不依赖任何文件密钥，锁定之后继续服务是既定行为
+    /// （DEC-16），清空等于顺手把共享也停了。
+    access: Arc<AccessList>,
     /// 设备库路径的显式覆盖。
     ///
     /// 安卓上必须有这条路：`omy_net::store::default_path()` 最终落到
@@ -112,6 +117,7 @@ impl DeviceSession {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            access: Arc::new(AccessList::default()),
             override_path: std::sync::OnceLock::new(),
         }
     }
@@ -124,6 +130,12 @@ impl DeviceSession {
     #[cfg(target_os = "android")]
     pub fn set_default_path(&self, path: PathBuf) {
         let _ = self.override_path.set(path);
+    }
+
+    /// 正在运行的共享服务用它核对来访设备。
+    #[must_use]
+    pub fn access(&self) -> Arc<AccessList> {
+        Arc::clone(&self.access)
     }
 
     /// 设备库文件应当在哪。
@@ -161,6 +173,7 @@ impl DeviceSession {
         };
 
         let status = status_of(&store, true);
+        self.access.replace(store.devices());
         if let Ok(mut g) = self.inner.lock() {
             *g = Some(Opened {
                 store,
@@ -232,6 +245,8 @@ impl DeviceSession {
         o.store
             .save(&o.path, &o.password)
             .map_err(|_| DeviceError::SaveFailed)?;
+        // 正在运行的共享立即按新名单放行或拒绝
+        self.access.replace(o.store.devices());
         Ok(out)
     }
 

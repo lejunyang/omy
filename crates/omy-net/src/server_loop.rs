@@ -25,7 +25,7 @@
 //! # 锁屏不影响服务（DEC-16）
 //!
 //! 本模块**不持有任何密钥**：`Server` 只有 [`CiphertextSource`]，
-//! `Store` 只用于查已配对设备。共享方 vault 锁定与否对这里没有影响，
+//! [`AccessList`] 只用于查已配对设备。共享方 vault 锁定与否对这里没有影响，
 //! 这正是决策 DEC-16 的实现体现。
 //!
 //! [`CiphertextSource`]: crate::serve::CiphertextSource
@@ -33,7 +33,7 @@
 use crate::channel::{Channel, StaticKeypair};
 use crate::error::{NetError, Result};
 use crate::serve::{Server, Session};
-use crate::store::Store;
+use crate::store::AccessList;
 use crate::wire::{Request, Response};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -56,6 +56,11 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 局域网场景下几台设备而已，32 远超实际需要。设上限是为了防止
 /// 恶意端无限建连——没有上限的话，接受连接这个动作本身就是攻击面。
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// 同一地址最多同时有几条还没通过身份核对的连接。
+///
+/// 总数上限挡不住「一台陌生设备占满全部名额」，那样已配对的设备就进不来了。
+const MAX_UNVERIFIED_PER_ADDR: usize = 4;
 
 /// 服务端配置。
 pub struct ServeConfig {
@@ -129,7 +134,7 @@ impl RunningServer {
         self.local_addr
     }
 
-    /// 请求停止并等待主循环退出。
+    /// 请求停止，断开所有正在服务的连接，并等待主循环退出。
     ///
     /// # Errors
     /// 主循环任务 panic 时返回错误。
@@ -144,7 +149,42 @@ impl RunningServer {
     }
 }
 
+/// 各地址有几条还没通过身份核对的连接。
+type Unverified = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// 一条未核对连接占的名额，drop 时归还。
+struct UnverifiedSlot {
+    all: Unverified,
+    ip: std::net::IpAddr,
+}
+
+impl UnverifiedSlot {
+    fn take(all: &Unverified, ip: std::net::IpAddr) -> Option<Self> {
+        let mut g = all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = g.entry(ip).or_insert(0);
+        if *n >= MAX_UNVERIFIED_PER_ADDR {
+            return None;
+        }
+        *n = n.saturating_add(1);
+        Some(Self { all: Arc::clone(all), ip })
+    }
+}
+
+impl Drop for UnverifiedSlot {
+    fn drop(&mut self) {
+        let mut g = self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = g.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// 启动服务端。
+///
+/// `access` 与设备库共用：运行期间更新它，吊销与新配对立即生效。
 ///
 /// 立即返回，服务在后台运行。用 [`RunningServer::shutdown`] 停止。
 ///
@@ -156,7 +196,7 @@ impl RunningServer {
 pub async fn serve<F>(
     cfg: ServeConfig,
     server: Arc<Server>,
-    store: Arc<Store>,
+    access: Arc<AccessList>,
     keypair: Arc<StaticKeypair>,
     mut on_event: F,
 ) -> Result<RunningServer>
@@ -196,6 +236,7 @@ where
     let sem = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections));
     let handshake_timeout = cfg.handshake_timeout;
     let idle_timeout = cfg.idle_timeout;
+    let unverified = Unverified::default();
 
     let task = tokio::spawn(async move {
         loop {
@@ -210,7 +251,7 @@ where
                 }
 
                 accepted = listener.accept() => {
-                    let Ok((sock, _peer)) = accepted else {
+                    let Ok((sock, peer)) = accepted else {
                         // accept 失败通常是临时的（文件描述符耗尽等）。
                         // 直接退出会让服务静默消失，稍等再试更合适
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -225,8 +266,15 @@ where
                         continue;
                     };
 
+                    let Some(slot) = UnverifiedSlot::take(&unverified, peer.ip()) else {
+                        drop(sock);
+                        let _ = ev_tx.send(ConnOutcome::Rejected);
+                        continue;
+                    };
+
                     let srv = Arc::clone(&server);
-                    let st = Arc::clone(&store);
+                    let acl = Arc::clone(&access);
+                    let mut stop = rx.clone();
                     let kp = Arc::clone(&keypair);
                     let etx = ev_tx.clone();
 
@@ -237,13 +285,20 @@ where
                     // enforces_connection_limit 会失败，其余 7 条
                     // 单连接测试照样全绿——已实测验证过
                     tokio::spawn(async move {
-                        let outcome = handle_conn(
-                            sock, &srv, &st, &kp, handshake_timeout, idle_timeout,
-                        )
-                        .await;
+                        tokio::select! {
+                            // 停止共享必须立刻断开正连着的设备：界面已经写着
+                            // 「未共享」，对方却还能一直读下去。发送端没了（服务
+                            // 整个被丢弃）也算停止
+                            biased;
+                            _ = stop.wait_for(|s| *s) => {}
+                            outcome = handle_conn(
+                                sock, slot, &srv, &acl, &kp, handshake_timeout, idle_timeout,
+                            ) => {
+                                let _ = etx.send(outcome);
+                            }
+                        }
                         // permit 在此 drop，连接槽自动归还
                         drop(permit);
-                        let _ = etx.send(outcome);
                     });
                 }
             }
@@ -264,8 +319,9 @@ where
 /// 处理单个连接。
 async fn handle_conn(
     sock: tokio::net::TcpStream,
+    unverified: UnverifiedSlot,
     server: &Server,
-    store: &Store,
+    access: &AccessList,
     keypair: &StaticKeypair,
     handshake_timeout: Duration,
     idle_timeout: Duration,
@@ -284,11 +340,17 @@ async fn handle_conn(
     // 握手成功只证明对方持有某个私钥。必须核对是不是**已配对且未过期**
     // 的设备——这一步由 Session::authorize 强制
     let peer_fp = ch.peer_fingerprint();
-    let Ok(session) = Session::authorize(store, ch.peer_public()) else {
-        // 不给出"你没被授权"之外的任何信息：区分"不认识"和"已过期"
-        // 会帮助攻击者判断自己是否曾被配对过
+    let Ok(session) = Session::authorize(access, ch.peer_public()) else {
+        // 说一声再断开。直接断的话对方只看到「连不上」，会去查网络，而真正
+        // 要做的是重新配对
+        let _ = tokio::time::timeout(handshake_timeout, async {
+            ch.recv().await?;
+            ch.send(&crate::serve::not_authorized().encode()?).await
+        })
+        .await;
         return ConnOutcome::Unauthorized { peer: peer_fp };
     };
+    drop(unverified);
 
     let mut requests = 0usize;
     loop {
@@ -312,8 +374,20 @@ async fn handle_conn(
             },
         };
 
-        let Ok(enc) = resp.encode() else { break };
-        if ch.send(&enc).await.is_err() {
+        // 旧版访问端用一条消息要全部文件，装不下时说明白，不要默默断开
+        let enc = resp.encode().or_else(|_| {
+            Response::Err {
+                code: crate::wire::ErrCode::ReadTooLarge,
+                msg: "共享的文件太多，请把访问端升级到新版本".into(),
+            }
+            .encode()
+        });
+        let Ok(enc) = enc else { break };
+        // 发送也要限时：对方连着却不收，这条连接会一直占着名额
+        if !matches!(tokio::time::timeout(idle_timeout, ch.send(&enc)).await, Ok(Ok(()))) {
+            break;
+        }
+        if !session.is_valid() {
             break;
         }
     }
@@ -324,7 +398,7 @@ async fn handle_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::DeviceRecord;
+    use crate::store::{DeviceRecord, Store};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -420,7 +494,7 @@ mod tests {
         let running = serve(
             cfg,
             server,
-            Arc::new(store),
+            Arc::new(AccessList::new(store.devices())),
             Arc::new(host_kp),
             move |o| ev.push(o),
         )
@@ -610,7 +684,7 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
             max_connections: 4,
         };
-        let running = serve(cfg, server, Arc::new(store), Arc::new(host_kp), |_| {})
+        let running = serve(cfg, server, Arc::new(AccessList::new(store.devices())), Arc::new(host_kp), |_| {})
             .await
             .expect("启动应成功");
         let addr = running.local_addr();
@@ -669,7 +743,7 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
             max_connections: 1, // 只允许一条
         };
-        let running = serve(cfg, server, Arc::new(store), Arc::new(host_kp), move |o| {
+        let running = serve(cfg, server, Arc::new(AccessList::new(store.devices())), Arc::new(host_kp), move |o| {
             ev.push(o);
         })
         .await
@@ -754,5 +828,132 @@ mod tests {
         drop(ch);
         running.shutdown().await.expect("停止应成功");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 起一个共用授权名单的服务，超时放宽到不影响断言。
+    async fn live_server(dir: &Path) -> (RunningServer, Arc<AccessList>, StaticKeypair, Vec<u8>) {
+        let host = StaticKeypair::generate().expect("生成应成功");
+        let host_pub = host.public.clone();
+        let guest = StaticKeypair::generate().expect("生成应成功");
+        let access = Arc::new(AccessList::new(&[record(&guest)]));
+        let cfg = ServeConfig { bind: SocketAddr::from(([127, 0, 0, 1], 0)), ..ServeConfig::default() };
+        let share = crate::serve::Share::from_dir(dir).expect("扫描应成功");
+        let running = serve(cfg, Arc::new(Server::new(share)), Arc::clone(&access), Arc::new(host), |_| {})
+            .await
+            .expect("启动应成功");
+        (running, access, guest, host_pub)
+    }
+
+    fn record(kp: &StaticKeypair) -> DeviceRecord {
+        DeviceRecord { public_key: kp.public.clone(), name: "访客".into(), paired_at: 0, expires_at: 0 }
+    }
+
+    async fn dial(
+        running: &RunningServer,
+        kp: &StaticKeypair,
+        host_pub: &[u8],
+    ) -> Channel<tokio::net::TcpStream> {
+        let sock = tokio::net::TcpStream::connect(running.local_addr()).await.expect("连接应成功");
+        Channel::connect(sock, kp, host_pub).await.expect("握手应成功")
+    }
+
+    /// 不这样会怎样：界面写着「未共享」，已连上的设备却还能一直读下去。
+    #[tokio::test]
+    async fn stopping_disconnects_devices_already_reading() {
+        let d = tmpdir("stop-live");
+        make_omy(&d, "a.omy");
+        let (running, _access, guest, host_pub) = live_server(&d).await;
+        let mut ch = dial(&running, &guest, &host_pub).await;
+        ch.request(&Request::Ping).await.expect("停止前应可用");
+
+        // 空闲超时有 60 秒，等它自己断开说明没有主动断
+        tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+            .await
+            .expect("不能等到空闲超时才停下来")
+            .expect("停止应成功");
+        assert!(ch.request(&Request::Ping).await.is_err(), "停止之后必须读不到");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 不这样会怎样：丢了手机去吊销它，它却能一直读到下次重启共享；反过来，
+    /// 共享着的时候新配对一台设备，那台怎么都连不上。
+    #[tokio::test]
+    async fn revoking_and_pairing_take_effect_while_sharing() {
+        let d = tmpdir("live-access");
+        make_omy(&d, "a.omy");
+        let (running, access, guest, host_pub) = live_server(&d).await;
+        let newcomer = StaticKeypair::generate().expect("生成应成功");
+        let mut ch = dial(&running, &guest, &host_pub).await;
+        ch.request(&Request::List).await.expect("吊销前应可用");
+
+        access.replace(&[record(&newcomer)]);
+
+        let e = ch.request(&Request::List).await.expect_err("正连着的也要立刻失效");
+        assert_eq!(e.code(), "REVOKED", "要说清是授权没了，而不是网络断了");
+        let mut again = dial(&running, &guest, &host_pub).await;
+        let e = again.request(&Request::List).await.expect_err("重连也不行");
+        assert_eq!(e.code(), "REVOKED");
+        let mut fresh = dial(&running, &newcomer, &host_pub).await;
+        fresh.request(&Request::List).await.expect("新配对的应当能连上");
+
+        running.shutdown().await.expect("停止应成功");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 几个带缩略图的文件，头部合计远超单条消息上限。
+    ///
+    /// 不这样会怎样：列表那条消息编不出来，服务端直接断开，对方看到「连不上」。
+    #[tokio::test]
+    async fn listing_files_with_big_headers_works() {
+        use omy_core::crypto::{Argon2Params, Kek};
+        use omy_core::file::{EncryptOptions, RandomMaterial, encrypt};
+        let d = tmpdir("big-headers");
+        let salt = [1u8; 16];
+        let kek = Kek::from_password(b"pw", &salt, Argon2Params::TEST_WEAK).expect("派生应成功");
+        // 小的随列表给出，大的要单独取，最后一个比单条消息还长
+        for (i, thumb) in [100usize, 16_000, 16_000, 16_000, 16_000, 40_000, 150_000].into_iter().enumerate() {
+            let opts = EncryptOptions {
+                filename: Some(format!("{i}.jpg")),
+                argon2: Argon2Params::TEST_WEAK,
+                thumbnail: Some((0..=250u8).cycle().take(thumb).collect()),
+                ..EncryptOptions::default()
+            };
+            let enc = encrypt(b"x", std::slice::from_ref(&kek), &salt, &opts, &RandomMaterial::generate())
+                .expect("加密应成功");
+            std::fs::write(d.join(format!("{i}.omy")), enc.bytes).expect("写文件应成功");
+        }
+        let (running, _access, guest, host_pub) = live_server(&d).await;
+        let mut ch = dial(&running, &guest, &host_pub).await;
+
+        let mut all = crate::client::list(&mut ch).await.expect("列表应成功");
+        assert_eq!(all.len(), 7);
+        let mut names = Vec::new();
+        for e in &mut all {
+            crate::client::fill_header(&mut ch, e).await.expect("取头部应成功");
+            let opened = omy_core::file::open(&e.header, std::slice::from_ref(&kek)).expect("头部必须完整");
+            names.push(opened.filename().expect("文件名"));
+        }
+        names.sort();
+        assert_eq!(names, (0..7).map(|i| format!("{i}.jpg")).collect::<Vec<_>>());
+
+        // 旧版访问端用老请求：装不下也要回话，信道仍然可用
+        let e = ch.request(&Request::List).await.expect_err("一条消息装不下");
+        assert_eq!(e.code(), "READ_TOO_LARGE");
+        ch.request(&Request::Ping).await.expect("之后仍可用");
+
+        running.shutdown().await.expect("停止应成功");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 不这样会怎样：一台陌生设备开几十条连接不说话，已配对的就再也连不进来。
+    #[tokio::test]
+    async fn one_address_cannot_take_every_connection() {
+        let all = Unverified::default();
+        let ip = std::net::IpAddr::from([192, 168, 1, 9]);
+        let held: Vec<_> = (0..10).filter_map(|_| UnverifiedSlot::take(&all, ip)).collect();
+        assert_eq!(held.len(), MAX_UNVERIFIED_PER_ADDR);
+        assert!(UnverifiedSlot::take(&all, std::net::IpAddr::from([192, 168, 1, 10])).is_some());
+        drop(held);
+        assert!(UnverifiedSlot::take(&all, ip).is_some(), "断开之后要还回来");
     }
 }
