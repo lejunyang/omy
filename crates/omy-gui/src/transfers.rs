@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::Emitter as _;
+use tauri::{Emitter as _, Manager as _};
 
 /// 任务表变化时推送的事件名。
 ///
@@ -232,6 +232,52 @@ pub struct Transfers {
     handles: Mutex<Vec<Arc<TaskHandle>>>,
     // 子任务可能先完成，扫描是否结束不能从子任务数量猜，否则总任务过早 Done。
     scanning: Mutex<std::collections::BTreeSet<u64>>,
+    pacer: Mutex<Pacer>,
+}
+
+/// 两次通知界面之间至少隔多久。
+const NOTIFY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 把密集的变化合并成每 [`NOTIFY_GAP`] 最多一次通知。
+///
+/// 每次通知都要把整张表发给界面。几千个任务的批次里，每个任务开始、结束、进度各
+/// 一次，开销按平方增长，界面会卡住好几秒。
+#[derive(Debug, Default)]
+struct Pacer {
+    last: Option<std::time::Instant>,
+    /// 已经约好了补一次。最后一次变化一定要送到，否则进度停在 99%。
+    scheduled: bool,
+}
+
+/// 现在该不该通知。
+#[derive(Debug, PartialEq, Eq)]
+enum Pace {
+    Now,
+    /// 等这么久再补一次。
+    After(std::time::Duration),
+    /// 已经约好了，什么都不用做。
+    Covered,
+}
+
+impl Pacer {
+    fn ask(&mut self, now: std::time::Instant) -> Pace {
+        if self.scheduled {
+            return Pace::Covered;
+        }
+        let since = self.last.map_or(NOTIFY_GAP, |t| now.saturating_duration_since(t));
+        if since >= NOTIFY_GAP {
+            self.last = Some(now);
+            return Pace::Now;
+        }
+        self.scheduled = true;
+        Pace::After(NOTIFY_GAP.saturating_sub(since))
+    }
+
+    /// 补的那一次要发出去了。
+    fn fire(&mut self, now: std::time::Instant) {
+        self.scheduled = false;
+        self.last = Some(now);
+    }
 }
 
 impl Transfers {
@@ -405,55 +451,51 @@ impl Transfers {
 
     /// 按子任务实时汇总父任务状态与进度。
     pub fn refresh_group(&self, app: &tauri::AppHandle, parent_id: u64) {
-        self.refresh_group_state(parent_id);
-        let terminal = self.list().iter().find(|t| t.id == parent_id).is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::Failed { .. } | TaskState::Canceled));
-        if terminal && let Ok(mut handles) = self.handles.lock() { handles.retain(|h| h.id != parent_id); }
+        if self.refresh_group_state(parent_id)
+            && let Ok(mut handles) = self.handles.lock()
+        {
+            handles.retain(|h| h.id != parent_id);
+        }
         self.notify(app);
     }
 
-    fn refresh_group_state(&self, parent_id: u64) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            let children: Vec<Task> = tasks
-                .iter()
-                .filter(|task| task.parent_id == Some(parent_id))
-                .cloned()
-                .collect();
-            if let Some(parent) = tasks.iter_mut().find(|task| task.id == parent_id) {
-                parent.total = children.len() as u64;
-                parent.done = children
-                    .iter()
-                    .filter(|task| matches!(task.state, TaskState::Done))
-                    .count() as u64;
-                let has_active = children.iter().any(|task| {
-                    matches!(
-                        task.state,
-                        TaskState::Running | TaskState::Waiting { .. } | TaskState::Paused
-                    )
-                });
-                let scanning = self.scanning.lock().is_ok_and(|s| s.contains(&parent_id));
-                let has_failed = children
-                    .iter()
-                    .any(|task| matches!(task.state, TaskState::Failed { .. }));
-                let has_canceled = children
-                    .iter()
-                    .any(|task| matches!(task.state, TaskState::Canceled));
-                parent.state = if matches!(parent.state, TaskState::Canceled | TaskState::Paused)
-                    || (scanning && matches!(parent.state, TaskState::Failed { .. })) {
-                    parent.state.clone()
-                } else if has_active || scanning {
-                    TaskState::Running
-                } else if has_failed {
-                    TaskState::Failed {
-                        code: String::from("remote_batch_partial"),
-                        retryable: children.iter().any(|t| matches!(t.state, TaskState::Failed { retryable: true, .. })),
-                    }
-                } else if has_canceled && parent.done == 0 {
-                    TaskState::Canceled
-                } else {
-                    TaskState::Done
-                };
+    /// [`Self::refresh_group`] 的状态部分，返回父任务是否已经结束。
+    ///
+    /// 每个子任务每次变化都会走到这里，只数数，不复制任务。
+    fn refresh_group_state(&self, parent_id: u64) -> bool {
+        let Ok(mut tasks) = self.tasks.lock() else { return false };
+        let (mut total, mut done, mut active, mut failed, mut retryable, mut canceled) =
+            (0u64, 0u64, false, false, false, false);
+        for task in tasks.iter().filter(|task| task.parent_id == Some(parent_id)) {
+            total = total.saturating_add(1);
+            match &task.state {
+                TaskState::Done => done = done.saturating_add(1),
+                TaskState::Running | TaskState::Waiting { .. } | TaskState::Paused => active = true,
+                TaskState::Failed { retryable: again, .. } => {
+                    failed = true;
+                    retryable |= *again;
+                }
+                TaskState::Canceled => canceled = true,
             }
         }
+        let scanning = self.scanning.lock().is_ok_and(|s| s.contains(&parent_id));
+        let Some(parent) = tasks.iter_mut().find(|task| task.id == parent_id) else { return false };
+        parent.total = total;
+        parent.done = done;
+        let keep = matches!(parent.state, TaskState::Canceled | TaskState::Paused)
+            || (scanning && matches!(parent.state, TaskState::Failed { .. }));
+        if !keep {
+            parent.state = if active || scanning {
+                TaskState::Running
+            } else if failed {
+                TaskState::Failed { code: String::from("remote_batch_partial"), retryable }
+            } else if canceled && done == 0 {
+                TaskState::Canceled
+            } else {
+                TaskState::Done
+            };
+        }
+        matches!(parent.state, TaskState::Done | TaskState::Failed { .. } | TaskState::Canceled)
     }
 
     /// 把任务标成等待/运行。批量任务在等待并发额度时使用。
@@ -682,7 +724,9 @@ impl Transfers {
                 keep
             });
         }
-        if let Ok(mut scanning) = self.scanning.lock() { for id in &removed { scanning.remove(id); } }
+        if let Ok(mut scanning) = self.scanning.lock() {
+            scanning.retain(|id| !removed.contains(id));
+        }
         self.notify(app);
         removed
     }
@@ -697,14 +741,52 @@ impl Transfers {
         })
     }
 
+    /// 告诉界面表变了，密集时合并，见 [`Pacer`]。
     fn notify(&self, app: &tauri::AppHandle) {
-        let _ = app.emit(TRANSFER_EVENT, self.list());
+        let pace = self.pacer.lock().map_or(Pace::Now, |mut p| p.ask(std::time::Instant::now()));
+        match pace {
+            Pace::Covered => {}
+            Pace::Now => {
+                let _ = app.emit(TRANSFER_EVENT, self.list());
+            }
+            Pace::After(wait) => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let Some(me) = app.try_state::<Arc<Self>>() else { return };
+                    // 先记下「已发」再取表：反过来的话，取表之后、记下之前的那次变化
+                    // 会以为有人替它发，结果谁也没发
+                    if let Ok(mut p) = me.pacer.lock() {
+                        p.fire(std::time::Instant::now());
+                    }
+                    let _ = app.emit(TRANSFER_EVENT, me.list());
+                });
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 密集的变化合并成一次，但最后一次一定送到。
+    ///
+    /// 不这样会怎样：几千个文件的批次把界面卡住好几秒；只合并不补发的话，进度会
+    /// 停在 99% 不动。
+    #[test]
+    fn notifications_are_paced_but_the_last_one_arrives() {
+        let mut p = Pacer::default();
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(p.ask(at(0)), Pace::Now);
+        assert_eq!(p.ask(at(30)), Pace::After(std::time::Duration::from_millis(70)));
+        assert_eq!(p.ask(at(60)), Pace::Covered);
+        p.fire(at(100));
+        assert_eq!(p.ask(at(130)), Pace::After(std::time::Duration::from_millis(70)), "补发之后的变化要另约");
+        p.fire(at(200));
+        assert_eq!(p.ask(at(400)), Pace::Now, "隔得久了就立即通知");
+    }
 
     /// 限流时显示倒计时，过后恢复；不碰用户暂停的、也不碰还在排队的任务。
     ///
