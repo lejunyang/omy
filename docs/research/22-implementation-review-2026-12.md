@@ -447,7 +447,7 @@
 - Telegram 收藏夹里不能删自己的文件；上传前不检查大小上限。`remote/telegram/store.rs:565`
 - 打开加密文件夹里的空文件，会多显示下一个文件的一个字符。`gui/protocol.rs:235` **状态：** 已修复，空文件的正文就是空的。
 - 锁定后重命名框里还留着真名，改密码重试用的密码也没清。`fe/App.vue:1088` **状态：** 已修复，锁定时关掉所有对话框并清掉重试用的密码。
-- 前端开着对话框权限，文档说没开。`gui` 的 `capabilities/default.json:8`
+- 前端开着对话框权限，文档说没开。`gui` 的 `capabilities/default.json:8` **状态：** 已修复，去掉了这项权限；选择文件和目录本来就只由后端发起。
 - 密码错误时 `omy verify` 的退出码是「文件损坏」。`cli/cmd/verify.rs:144` **状态：** 已修复，密码不对返回 3，文件损坏返回 4，读不到文件返回 1。
 - KeePassXC 弹窗没人理时会一直等。`omy-password-manager/src/keepassxc.rs:211` **状态：** 已修复，等 2 分钟没回应就停下，并提示去 KeePassXC 里看。没有用真实的 KeePassXC 试过。
 
