@@ -7,7 +7,9 @@
 use omy_core::crypto::{Argon2Params, CipherId, Kek};
 use omy_core::slotdir::{SlotEntry, SlotKind};
 use omy_core::file::EncryptOptions;
+use omy_core::keyslot::OtherSlots;
 use omy_core::tree::encrypt_tree;
+use std::path::{Path, PathBuf};
 
 const SALT: [u8; 16] = [7u8; 16];
 
@@ -381,5 +383,152 @@ fn rekey_keeps_the_tree_manageable() {
         "换完只剩新密码这一把"
     );
 
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// 造一棵可管理的树，返回 (工作目录, 密文根)。
+fn managed_tree(tag: &str, keks: &[Kek], kinds: &[SlotKind]) -> (PathBuf, PathBuf) {
+    let work = tmp(tag);
+    let src = work.join("源");
+    make_src(&src);
+    let out = work.join("out");
+    std::fs::create_dir_all(&out).expect("建输出目录");
+    let rep = encrypt_tree(&src, &out, keks, &SALT, &opts(Some(managed_dir(kinds))), None)
+        .expect("加密");
+    (work, rep.root)
+}
+
+/// 核对一把钥匙能不能打开这棵树的**每一份**边车与**每一个**文件。
+///
+/// 两层都要查：只查边车的话，「目录名看不到、文件照样打得开」会被当成已撤销。
+fn opens_everything(root: &Path, k: &Kek) -> (bool, bool) {
+    let (mut all, mut any) = (true, false);
+    let mut stack = vec![root.to_path_buf()];
+    let mut mark = |ok: bool| {
+        all &= ok;
+        any |= ok;
+    };
+    while let Some(dir) = stack.pop() {
+        mark(omy_core::tree::tree_slots(&dir, &[k.duplicate()], &SALT, CIPHER).is_ok());
+        for e in std::fs::read_dir(&dir).expect("列目录").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "omy") {
+                let data = std::fs::read(&p).expect("读文件");
+                mark(omy_core::file::open(&data, &[k.duplicate()]).is_ok());
+            }
+        }
+    }
+    (all, any)
+}
+
+fn rekey(root: &Path, unlock: &Kek, keep: &[Kek], others: OtherSlots, kind: SlotKind) {
+    let rep = omy_core::tree::rekey_tree_with_progress(
+        root,
+        &[unlock.duplicate()],
+        keep,
+        omy_core::tree::RekeyParams {
+            vault_salt: &SALT,
+            cipher: CIPHER,
+            rotate: false,
+            others,
+            newcomer: kind,
+        },
+        None,
+    )
+    .expect("改写");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+}
+
+const CIPHER: CipherId = CipherId::ChaCha20Poly1305;
+
+#[test]
+fn changing_the_password_keeps_the_recovery_code() {
+    // 改密码会按新密码重建边车，恢复码没搬过去：它还开得了每个文件，却打不开
+    // 目录名，界面报「密码不对」。用户只会在真忘了新密码那天发现兜底没了。
+    let (owner, reco) = (kek("owner"), kek("reco"));
+    let (work, root) = managed_tree(
+        "chg-reco",
+        &[owner.duplicate(), reco.duplicate()],
+        &[SlotKind::Vault, SlotKind::Recovery],
+    );
+    let fresh = kek("fresh");
+    rekey(&root, &owner, &[fresh.duplicate()], OtherSlots::Carry, SlotKind::Vault);
+
+    assert_eq!(opens_everything(&root, &fresh), (true, true), "新密码要处处能用");
+    assert_eq!(opens_everything(&root, &reco), (true, true), "恢复码要处处能用");
+    assert_eq!(
+        opens_everything(&root, &owner),
+        (false, false),
+        "旧密码一处都不能剩——剩在边车里就还能列出全部目录名"
+    );
+    let dir = omy_core::tree::tree_slots(&root, &[fresh], &SALT, CIPHER)
+        .expect("读槽位")
+        .directory
+        .expect("仍是可管理模式");
+    assert_eq!(dir.get(0).expect("slot 0").kind, SlotKind::Vault);
+    assert_eq!(dir.get(1).expect("slot 1").kind, SlotKind::Recovery, "清单里也要还在");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn deniable_tree_change_also_revokes_the_directory_names() {
+    // 可否认模式的边车原来把「认不出来」的旧包裹全搬过去，其中就有正在作废的
+    // 旧密码：文件打不开了，目录名却照样能列出来。
+    let (owner, reco, fresh) = (kek("owner"), kek("reco"), kek("fresh"));
+    let work = tmp("den-chg");
+    let src = work.join("源");
+    make_src(&src);
+    let out = work.join("out");
+    std::fs::create_dir_all(&out).expect("建输出目录");
+    let root = encrypt_tree(
+        &src, &out, &[owner.duplicate(), reco.duplicate()], &SALT, &opts(None), None,
+    )
+    .expect("加密")
+    .root;
+    rekey(&root, &owner, &[fresh.duplicate()], OtherSlots::Carry, SlotKind::Vault);
+    assert_eq!(opens_everything(&root, &owner), (false, false));
+    assert_eq!(opens_everything(&root, &reco), (true, true));
+    assert_eq!(opens_everything(&root, &fresh), (true, true));
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn keys_added_to_a_tree_land_on_one_slot_with_their_kind() {
+    // 依次挂上设备密钥、恢复码，再改密码、再用恢复码重设。每一步之后，清单里
+    // 的下标都必须同时是边车与每个文件里的下标，否则按下标删除会删错人。
+    let (owner, dev, reco) = (kek("owner"), kek("dev"), kek("reco"));
+    let (work, root) = managed_tree("kinds", &[owner.duplicate()], &[SlotKind::Vault]);
+    rekey(&root, &owner, &[owner.duplicate(), dev.duplicate()], OtherSlots::Carry, SlotKind::Device);
+    rekey(
+        &root,
+        &owner,
+        &[owner.duplicate(), reco.duplicate()],
+        OtherSlots::Carry,
+        SlotKind::Recovery,
+    );
+    for k in [&owner, &dev, &reco] {
+        assert_eq!(opens_everything(&root, k), (true, true), "三把都要处处能用");
+    }
+    let info = omy_core::tree::tree_slots(&root, &[reco.duplicate()], &SALT, CIPHER).expect("读");
+    assert_eq!(info.current, 2);
+    let dir = info.directory.expect("目录");
+    assert_eq!(dir.get(1).expect("1").kind, SlotKind::Device);
+    assert_eq!(dir.get(2).expect("2").kind, SlotKind::Recovery);
+
+    // 恢复码重设：日常密码与设备密钥都作废，恢复码还在
+    let new = kek("new");
+    rekey(
+        &root,
+        &reco,
+        &[new.duplicate(), reco.duplicate()],
+        OtherSlots::KeepRecovery,
+        SlotKind::Vault,
+    );
+    assert_eq!(opens_everything(&root, &new), (true, true));
+    assert_eq!(opens_everything(&root, &reco), (true, true));
+    assert_eq!(opens_everything(&root, &owner), (false, false), "忘掉的旧密码要作废");
+    assert_eq!(opens_everything(&root, &dev), (false, false));
     let _ = std::fs::remove_dir_all(&work);
 }

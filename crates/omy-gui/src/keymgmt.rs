@@ -647,6 +647,7 @@ fn run_tree(
         cipher: header.cipher_id,
         rotate,
         others: action.other_slots(),
+        newcomer: omy_core::slotdir::SlotKind::Vault,
     };
     let rep = omy_core::tree::rekey_tree_with_progress(
         path,
@@ -1182,7 +1183,7 @@ fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome
             &data,
             &[reco_kek.duplicate()],
             &keep,
-            omy_core::keyslot::OtherSlots::Carry,
+            omy_core::keyslot::OtherSlots::KeepRecovery,
         )
         .map_err(map_core_err)?
     };
@@ -1231,14 +1232,19 @@ fn run_recovery_tree(
     let reco_kek = code.to_kek(&header.vault_salt);
     let keep = vec![current.duplicate(), reco_kek];
 
-    let rep = omy_core::tree::rekey_tree(
+    let rep = omy_core::tree::rekey_tree_with_progress(
         path,
         &[current],
         &keep,
-        &header.vault_salt,
-        header.cipher_id,
-        // Carry：这棵树上可能还挂着别人的密码，加一个恢复码不该抹掉它们
-        omy_core::keyslot::OtherSlots::Carry,
+        omy_core::tree::RekeyParams {
+            vault_salt: &header.vault_salt,
+            cipher: header.cipher_id,
+            rotate: false,
+            // Carry：这棵树上可能还挂着别人的密码，加一个恢复码不该抹掉它们
+            others: omy_core::keyslot::OtherSlots::Carry,
+            newcomer: omy_core::slotdir::SlotKind::Recovery,
+        },
+        None,
     )
     .map_err(map_core_err)?;
 
@@ -1292,7 +1298,7 @@ fn run_restore_tree(
         &keep,
         &header.vault_salt,
         header.cipher_id,
-        omy_core::keyslot::OtherSlots::Carry,
+        omy_core::keyslot::OtherSlots::KeepRecovery,
     )
     .map_err(map_core_err)?;
 

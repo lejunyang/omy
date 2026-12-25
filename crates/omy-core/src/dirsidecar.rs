@@ -54,6 +54,7 @@
 
 use crate::crypto::{CipherId, Kek, NONCE_LEN, SecretKey, ZERO_NONCE};
 use crate::error::{Error, Result};
+use crate::keyslot::SlotPlan;
 use crate::util::Writer;
 
 /// 钥匙包裹边车的文件名。
@@ -298,98 +299,6 @@ pub fn build_sidecar(
     Ok(out)
 }
 
-/// 在保留原有包裹的前提下，用新的钥匙集合重建边车。
-///
-/// # 为什么需要这个，而不是直接 [`build_sidecar`]
-///
-/// 文件槽位那边有 [`crate::keyslot::OtherSlots::Carry`]：改密码时，
-/// 认不出来的槽位会被原样搬过去，所以挂在文件上的恢复码不会因为改密码
-/// 而失效。边车必须有**同样的语义**，否则会出现一种很难查的半残状态——
-/// 恢复码还能打开每一个文件，却打不开目录名，解密整棵树报
-/// 「content hash mismatch」。
-///
-/// 实测确认过：没有这个函数时，换一次密码恢复码就从边车里消失了。
-///
-/// `old` 是原边车内容；解不出来或格式不对时退化成 [`build_sidecar`]，
-/// 因为那时也搬不了什么。
-///
-/// # Errors
-///
-/// 同 [`build_sidecar`]。
-pub fn rebuild_sidecar_carrying(
-    old: Option<&[u8]>,
-    keep: &[Kek],
-    dk: &DirKey,
-    vault_salt: &[u8; 16],
-    nonce: &[u8; NONCE_LEN],
-    cipher: CipherId,
-) -> Result<Vec<u8>> {
-    if keep.is_empty() {
-        return Err(Error::MalformedTlv {
-            tlv_type: 0,
-            reason: "refusing to build a sidecar with zero keys; the directory name could never be decrypted",
-        });
-    }
-    if keep.len() > SIDECAR_SLOTS {
-        return Err(Error::TooManySlots { got: keep.len(), max: SIDECAR_SLOTS });
-    }
-
-    // 先照常放 keep。它们占前面的槽，与 build_sidecar 一致
-    let mut w = Writer::with_capacity(SIDECAR_LEN);
-    w.bytes(SIDECAR_MAGIC);
-    w.u8(SIDECAR_VERSION);
-    w.bytes(&[0u8; 3]);
-    w.bytes(nonce);
-
-    for kek in keep {
-        let wk = wrap_key(kek, vault_salt);
-        let wrapped = cipher.encrypt(&wk, &ZERO_NONCE, dk.as_key().as_bytes(), &[])?;
-        w.bytes(&wrapped);
-    }
-
-    // 再把认不出来的旧槽原样搬过来。
-    //
-    // 为什么可以原样搬：包裹密钥只依赖 (KEK, vault_salt)，与槽位下标无关，
-    // 所以同一份 48 字节挪到任何位置都仍然解得开。这与文件槽位不同——
-    // 那边的包裹密钥绑定 slot_index，搬运时下标必须对得上
-    let mut written = keep.len();
-    if let Some(prev) = old {
-        // 两种长度都接受：可管理模式的边车在基础长度之后还追加了
-        // 加密目录，只认 SIDECAR_LEN 的话它的旧包裹一个都搬不过来——
-        // 表现为「换密码后恢复码打不开目录名了」
-        let known_len = prev.len() == SIDECAR_LEN || prev.len() == SIDECAR_LEN_MANAGED;
-        if known_len && prev.get(..8) == Some(SIDECAR_MAGIC.as_slice()) {
-            let slots_start = 12 + NONCE_LEN;
-            for i in 0..SIDECAR_SLOTS {
-                if written >= SIDECAR_SLOTS {
-                    break;
-                }
-                let from = slots_start.saturating_add(i.saturating_mul(WRAP_LEN));
-                let to = from.saturating_add(WRAP_LEN);
-                let Some(slot) = prev.get(from..to) else { continue };
-                // 能被 keep 里某把钥匙解开的槽已经重新写过了，再搬一份
-                // 只是浪费槽位
-                let already = keep.iter().any(|k| {
-                    let wk = wrap_key(k, vault_salt);
-                    matches!(cipher.decrypt(&wk, &ZERO_NONCE, slot, &[]), Ok(Some(_)))
-                });
-                if already {
-                    continue;
-                }
-                w.bytes(slot);
-                written = written.saturating_add(1);
-            }
-        }
-    }
-
-    let used = written.saturating_mul(WRAP_LEN);
-    w.random(SIDECAR_SLOT_AREA.saturating_sub(used));
-
-    let out = w.into_vec();
-    debug_assert_eq!(out.len(), SIDECAR_LEN, "边车必须恰好 {SIDECAR_LEN} 字节");
-    Ok(out)
-}
-
 /// 构建带槽位目录的边车（可管理模式）。
 ///
 /// `keks[i]` 占第 `i` 个槽，`dir` 必须与之对应——目录说 slot 2 是恢复码，
@@ -411,41 +320,40 @@ pub fn build_sidecar_managed(
     append_slot_directory(base, dir, dk, vault_salt, cipher)
 }
 
-/// 按计划精确改写边车的槽位（可管理模式）。
+/// 按方案逐槽改写边车。方案与文件的 slot 区同一套，见
+/// [`crate::keyslot::rewrite_slots`]。
 ///
-/// `plans[i]` 严格对应第 `i` 个槽。与文件那边的
-/// [`crate::keyslot::rewrite_slots_managed`] 语义一致，但有一处关键差异：
-/// 边车的包裹密钥只依赖 `(KEK, vault_salt)`、**与槽位下标无关**，所以
-/// `Keep` 在这里是真正的「原样搬那 48 字节」，不像文件那边还要求下标对齐。
+/// `plans[i]` 严格对应第 `i` 个槽。边车的包裹密钥只依赖 `(KEK, vault_salt)`、
+/// 与下标无关，照理可以随意挪位置；仍然按下标来，是因为同一把钥匙在文件与
+/// 边车里必须占同一个槽，按下标删除时才不会删错。
+///
+/// `dir` 是改写后的槽位目录，可否认模式传 `None`。
 ///
 /// # Errors
 ///
-/// - 旧边车格式不对、或不是可管理模式
-/// - 计划会让一个槽都不剩（写出去就再也解不开目录名了）
-pub fn rewrite_sidecar_managed(
+/// - 旧边车格式不对，或 `dir` 与它的模式不一致
+/// - 方案会让一个槽都不剩（写出去就再也解不开目录名了）
+pub fn rewrite_sidecar(
     old: &[u8],
-    plans: &[SidecarPlan],
-    dir: &crate::slotdir::SlotDirectory,
+    plans: &[SlotPlan],
+    dir: Option<&crate::slotdir::SlotDirectory>,
     dk: &DirKey,
     vault_salt: &[u8; 16],
     nonce: &[u8; NONCE_LEN],
     cipher: CipherId,
 ) -> Result<Vec<u8>> {
-    if !is_managed(old) {
-        return Err(Error::MalformedTlv {
-            tlv_type: 0,
-            reason: "refusing precise rewrite on a deniable-mode sidecar",
-        });
+    if !is_sidecar(old) {
+        return Err(Error::MalformedTlv { tlv_type: 0, reason: "not a dirname sidecar" });
     }
-    if old.len() != SIDECAR_LEN_MANAGED {
+    if is_managed(old) != dir.is_some() {
         return Err(Error::MalformedTlv {
             tlv_type: 0,
-            reason: "managed sidecar has wrong length",
+            reason: "slot directory does not match the sidecar mode",
         });
     }
     // 一个都不留会写出谁也解不开目录名的边车。必须在写盘前拦住：
     // 写完才发现解不开，用户同时失去目录名和访问它的办法
-    if !plans.iter().any(|p| matches!(p, SidecarPlan::Keep | SidecarPlan::Write(_))) {
+    if !plans.iter().any(|p| matches!(p, SlotPlan::Keep | SlotPlan::Write(_))) {
         return Err(Error::MalformedTlv {
             tlv_type: 0,
             reason: "refusing to leave the sidecar with zero usable keys",
@@ -455,14 +363,14 @@ pub fn rewrite_sidecar_managed(
     let mut w = Writer::with_capacity(SIDECAR_LEN);
     w.bytes(SIDECAR_MAGIC);
     w.u8(SIDECAR_VERSION);
-    w.u8(SIDECAR_FLAG_MANAGED);
-    w.bytes(&[0u8; 2]);
+    // 可管理标志由 append_slot_directory 置位
+    w.bytes(&[0u8; 3]);
     w.bytes(nonce);
 
     let slots_start = 12 + NONCE_LEN;
     for (i, plan) in plans.iter().enumerate().take(SIDECAR_SLOTS) {
         match plan {
-            SidecarPlan::Keep => {
+            SlotPlan::Keep => {
                 let from = slots_start.saturating_add(i.saturating_mul(WRAP_LEN));
                 let to = from.saturating_add(WRAP_LEN);
                 match old.get(from..to) {
@@ -474,14 +382,14 @@ pub fn rewrite_sidecar_managed(
                     }
                 }
             }
-            SidecarPlan::Write(kek) => {
+            SlotPlan::Write(kek) => {
                 let wk = wrap_key(kek, vault_salt);
                 let wrapped = cipher.encrypt(&wk, &ZERO_NONCE, dk.as_key().as_bytes(), &[])?;
                 w.bytes(&wrapped);
             }
             // 空槽填随机而非填零：填零的话「哪些槽在用」直接可见，
             // 而边车的可否认性正建立在这条上
-            SidecarPlan::Clear => {
+            SlotPlan::Clear => {
                 w.random(WRAP_LEN);
             }
         }
@@ -490,21 +398,31 @@ pub fn rewrite_sidecar_managed(
     let written = plans.len().min(SIDECAR_SLOTS);
     w.random(SIDECAR_SLOT_AREA.saturating_sub(written.saturating_mul(WRAP_LEN)));
 
-    append_slot_directory(w.into_vec(), dir, dk, vault_salt, cipher)
+    match dir {
+        Some(d) => append_slot_directory(w.into_vec(), d, dk, vault_salt, cipher),
+        None => Ok(w.into_vec()),
+    }
 }
 
-/// 可管理模式下，一个边车槽位要怎么处理。
-///
-/// 不 derive Clone：`Kek` 刻意没有 Clone（密钥不该被随手复制）。
-#[derive(Debug)]
-pub enum SidecarPlan {
-    /// 原样搬运这一槽。
-    Keep,
-    /// 用这把钥匙重新包裹 DK。
-    Write(Kek),
-    /// 清成随机字节。
-    Clear,
+/// 这份字节是不是一份长度与魔数都对得上的边车。
+pub(crate) fn is_sidecar(blob: &[u8]) -> bool {
+    (blob.len() == SIDECAR_LEN || blob.len() == SIDECAR_LEN_MANAGED)
+        && blob.get(..8) == Some(SIDECAR_MAGIC.as_slice())
 }
+
+/// `kek` 能不能解开第 `i` 个包裹。
+pub(crate) fn opens_slot(
+    blob: &[u8],
+    kek: &Kek,
+    i: usize,
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> bool {
+    let from = 12usize.saturating_add(NONCE_LEN).saturating_add(i.saturating_mul(WRAP_LEN));
+    let Some(slot) = blob.get(from..from.saturating_add(WRAP_LEN)) else { return false };
+    matches!(cipher.decrypt(&wrap_key(kek, vault_salt), &ZERO_NONCE, slot, &[]), Ok(Some(_)))
+}
+
 /// 从边车里解出目录密钥。
 ///
 /// 对每把候选钥匙尝试每个槽，返回 `(DirKey, nonce)`。
@@ -669,72 +587,6 @@ mod tests {
         assert!(
             unused.iter().any(|&b| b != 0),
             "未使用的槽被填成了零，可否认性失效"
-        );
-    }
-
-    #[test]
-    fn carrying_keeps_unknown_wraps_but_discarding_drops_them() {
-        // 重建边车时，Carry 要保住认不出来的旧包裹（典型是恢复码），
-        // 而调用方选择丢弃时必须真的丢掉。
-        //
-        // 不这样会怎样：Carry 那半边若失效，改一次密码就把恢复码从
-        // 边车里抹了——恢复码还能打开每个文件，却解不开目录名，
-        // 用户拿它解密整棵树得到「文件损坏」。
-        //
-        // 而丢弃那半边若失效（等于永远 Carry），一个本该被作废的钥匙
-        // 仍能从边车解出 DK。今天文件槽位挡着所以没后果，但两层一旦
-        // 不同步它就是真实的泄露。这条正是为了不让那半边成为死代码。
-        let salt = [11u8; 16];
-        let main_key = kek("main", &salt);
-        let reco = kek("recovery-code", &salt);
-        let dk = DirKey::generate();
-        let cipher = CipherId::ChaCha20Poly1305;
-
-        let original = build_sidecar(
-            &[main_key.duplicate(), reco.duplicate()],
-            &dk,
-            &salt,
-            &nonce_of(20),
-            cipher,
-        )
-        .expect("构建");
-
-        // 只拿 main 重建：reco 对 rebuild 来说是「认不出来的槽」
-        let carried = rebuild_sidecar_carrying(
-            Some(&original),
-            &[main_key.duplicate()],
-            &dk,
-            &salt,
-            &nonce_of(21),
-            cipher,
-        )
-        .expect("Carry 重建");
-        assert!(
-            open_sidecar(&carried, &[reco.duplicate()], &salt, cipher).is_ok(),
-            "Carry 应当保住恢复码的包裹"
-        );
-        assert!(
-            open_sidecar(&carried, &[main_key.duplicate()], &salt, cipher).is_ok(),
-            "Carry 之后 main 自己也得还能用"
-        );
-
-        // 不传旧边车 = 丢弃：恢复码必须再也解不开
-        let dropped = rebuild_sidecar_carrying(
-            None,
-            &[main_key.duplicate()],
-            &dk,
-            &salt,
-            &nonce_of(22),
-            cipher,
-        )
-        .expect("Discard 重建");
-        assert!(
-            open_sidecar(&dropped, &[reco], &salt, cipher).is_err(),
-            "丢弃时旧包裹必须真的没了——留着等于那把钥匙没被作废"
-        );
-        assert!(
-            open_sidecar(&dropped, &[main_key], &salt, cipher).is_ok(),
-            "丢弃不该连保留的钥匙一起丢"
         );
     }
 
@@ -953,13 +805,13 @@ mod tests {
         // 只踢掉 slot 1 的协作者
         let mut after = dir;
         after.set(1, crate::slotdir::SlotEntry::empty()).expect("清空");
-        let mut plans = vec![SidecarPlan::Keep, SidecarPlan::Clear, SidecarPlan::Keep];
-        plans.resize_with(SIDECAR_SLOTS, || SidecarPlan::Clear);
+        let mut plans = vec![SlotPlan::Keep, SlotPlan::Clear, SlotPlan::Keep];
+        plans.resize_with(SIDECAR_SLOTS, || SlotPlan::Clear);
 
-        let out = rewrite_sidecar_managed(
+        let out = rewrite_sidecar(
             &blob,
             &plans,
-            &after,
+            Some(&after),
             &dk,
             &salt,
             &nonce_of(4),
@@ -999,12 +851,12 @@ mod tests {
         )
         .expect("构建");
 
-        let plans: Vec<SidecarPlan> = (0..SIDECAR_SLOTS).map(|_| SidecarPlan::Clear).collect();
+        let plans: Vec<SlotPlan> = (0..SIDECAR_SLOTS).map(|_| SlotPlan::Clear).collect();
         assert!(
-            rewrite_sidecar_managed(
+            rewrite_sidecar(
                 &blob,
                 &plans,
-                &dir,
+                Some(&dir),
                 &dk,
                 &salt,
                 &nonce_of(5),
@@ -1031,13 +883,13 @@ mod tests {
         )
         .expect("构建");
 
-        let mut plans = vec![SidecarPlan::Keep];
-        plans.resize_with(SIDECAR_SLOTS, || SidecarPlan::Clear);
+        let mut plans = vec![SlotPlan::Keep];
+        plans.resize_with(SIDECAR_SLOTS, || SlotPlan::Clear);
         assert!(
-            rewrite_sidecar_managed(
+            rewrite_sidecar(
                 &blob,
                 &plans,
-                &crate::slotdir::SlotDirectory::new(),
+                Some(&crate::slotdir::SlotDirectory::new()),
                 &dk,
                 &salt,
                 &nonce_of(6),
@@ -1077,12 +929,12 @@ mod tests {
 
         let mut after = dir;
         after.set(1, crate::slotdir::SlotEntry::empty()).expect("清空");
-        let mut plans = vec![SidecarPlan::Keep, SidecarPlan::Clear];
-        plans.resize_with(SIDECAR_SLOTS, || SidecarPlan::Clear);
-        let out = rewrite_sidecar_managed(
+        let mut plans = vec![SlotPlan::Keep, SlotPlan::Clear];
+        plans.resize_with(SIDECAR_SLOTS, || SlotPlan::Clear);
+        let out = rewrite_sidecar(
             &blob,
             &plans,
-            &after,
+            Some(&after),
             &dk,
             &salt,
             &nonce_of(8),
