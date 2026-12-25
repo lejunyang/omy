@@ -564,7 +564,9 @@ fn conversation_permissions(peer: &grammers_client::peer::Peer) -> (bool, bool) 
     };
 
     match peer {
-        Peer::User(_) => (true, false),
+        // 「收藏夹」（Saved Messages）是和自己的对话，里面全是自己的东西。
+        // 和别人的私聊仍不给删：那里删除会连对方那份一起删掉
+        Peer::User(user) => (true, user.is_self()),
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(chat) => {
                 if chat.left || chat.deactivated {
