@@ -40,11 +40,10 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::header::{
     FIXED_HEADER_LEN, FixedHeader, HEADER_LEN_FIELD_OFFSET, HEADER_MAC_LEN, MAGIC_FILE,
-    SLOT_AREA_OFFSET, TLV_AREA_OFFSET, parse_limits,
+    TLV_AREA_OFFSET, parse_limits,
 };
 use crate::session::{CredentialKind, SessionKeys};
-use crate::slot::unwrap_fek;
-use crate::tlv::{TlvSet, types};
+use crate::tlv::types;
 
 /// 识别一个文件至少需要读取的字节数：固定头 + slot 区 = 480。
 ///
@@ -266,50 +265,33 @@ pub fn probe_file(path: &Path, session: &SessionKeys) -> Result<Option<ScanHit>>
     let header = FixedHeader::parse(&prefix)?;
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    // 用会话中适用于本文件 vault_salt 的凭据逐一尝试。
-    // 注意：这里只取 scannable 的（vault/device），portable/recovery 成本太高。
+    // 扫描与打开共用完整 MAC 认证，不能把仅解封成功当作可信元数据。
     let creds = session.scannable_for(&header.vault_salt);
-    let slot_area =
-        prefix.get(SLOT_AREA_OFFSET..TLV_AREA_OFFSET).ok_or(Error::Truncated {
-            context: "slot area",
-            need: TLV_AREA_OFFSET,
-            got: prefix.len(),
-        })?;
-
-    for cred in &creds {
-        let keks = [cred.kek.duplicate()];
-        if let Ok((fek, _, slot_index)) =
-            unwrap_fek(slot_area, &keks, &header.file_uuid, header.cipher_id)
-        {
-            // 解锁成功，顺便取出文件名（在同一段已读的前缀里，无需再读盘）
-            let filename = read_filename(&prefix, &header, &fek);
-            return Ok(Some(ScanHit {
-                path: path.to_path_buf(),
-                file_size,
-                unlock: UnlockOutcome::Unlocked {
-                    credential: cred.label.clone(),
-                    kind: cred.kind,
-                    slot_index: usize::from(slot_index),
-                    filename,
-                    plaintext_size: header.plaintext_size,
-                },
-                header,
-            }));
+    let private = session.private_keys();
+    let labels: Vec<String> = private.iter().map(|(label, _)| label.clone()).collect();
+    let private: Vec<crate::asymmetric::PrivateKey> = private.into_iter().map(|(_, key)| key).collect();
+    let keks: Vec<crate::crypto::Kek> = creds.iter().map(|c| c.kek.duplicate()).collect();
+    match crate::file::open_with_keys(&prefix, &keks, &private) {
+        Ok(opened) => {
+            let (credential, kind, slot_index) = match opened.access {
+                crate::file::KeyAccess::Symmetric { kek_index, slot_index } => {
+                    let cred = creds.get(kek_index).ok_or(Error::NoMatchingSlot)?;
+                    (cred.label.clone(), cred.kind, slot_index)
+                }
+                crate::file::KeyAccess::PublicKey { key_index, slot_index } => {
+                    (labels.get(key_index).cloned().ok_or(Error::NoMatchingSlot)?, CredentialKind::PrivateKey, slot_index)
+                }
+            };
+            let filename = if opened.tlvs.find(types::FILENAME).is_some() { Some(opened.filename()?) } else { None };
+            Ok(Some(ScanHit {
+                path: path.to_path_buf(), file_size,
+                unlock: UnlockOutcome::Unlocked { credential, kind, slot_index: usize::from(slot_index), filename, plaintext_size: opened.header.plaintext_size },
+                header: opened.header,
+            }))
         }
+        Err(Error::NoMatchingSlot) => Ok(Some(ScanHit { path: path.to_path_buf(), file_size, header, unlock: UnlockOutcome::Locked })),
+        Err(error) => Err(error),
     }
-
-    Ok(Some(ScanHit { path: path.to_path_buf(), file_size, header, unlock: UnlockOutcome::Locked }))
-}
-
-/// 从已读取的前缀中解出文件名。
-///
-/// 失败返回 `None`——文件名不是必需项，取不到不应让整个扫描失败。
-fn read_filename(prefix: &[u8], header: &FixedHeader, fek: &crate::crypto::Fek) -> Option<String> {
-    let tlv_end = (header.header_len as usize).checked_sub(HEADER_MAC_LEN)?;
-    let blob = prefix.get(TLV_AREA_OFFSET..tlv_end)?;
-    let set = TlvSet::parse(blob).ok()?;
-    let plain = set.decrypt_value(types::FILENAME, fek, header.cipher_id).ok()?;
-    crate::tlv::unpad_filename(&plain).ok()
 }
 
 /// 扫描一个目录。

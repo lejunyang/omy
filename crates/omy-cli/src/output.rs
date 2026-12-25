@@ -195,6 +195,52 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
     };
     let exit_i32 = exit as i32;
 
+    if let Some(partial) = err.chain().find_map(|e| e.downcast_ref::<crate::cmd::remote::files::PartialUploadError>()) {
+        if out.is_json() {
+            out.result("", &json!({"error":{"code":"REMOTE_UPLOAD_PARTIAL","exit_code":1,"message":partial.to_string(),"report":partial.report}}));
+        } else {
+            eprintln!("错误: {partial}");
+            if let Some(items) = partial.report.get("items").and_then(|v| v.as_array()) {
+                for item in items.iter().filter(|v| v.get("ok").and_then(|v| v.as_bool()) == Some(false)) {
+                    eprintln!("{}: {}", item.get("name").and_then(|v|v.as_str()).unwrap_or("文件"),item.get("error").and_then(|v|v.as_str()).unwrap_or("上传失败"));
+                    if let Some(url) = item.pointer("/permission_issue/permission_url").and_then(|v|v.as_str()) { eprintln!("开通入口：{url}"); }
+                }
+            }
+        }
+        return 1;
+    }
+    // 两端共用的飞书恢复信息：JSON 保留结构，人类输出链接/二维码，绝不回显原始错误正文。
+    if let Some(omy_remote::Error::FeishuPermission(issue)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
+        if out.is_json() {
+            out.result("", &json!({"error":{"code":"FEISHU_PERMISSION_REQUIRED","exit_code":1,"message":issue.to_string(),"permission_issue":issue}}));
+        } else {
+            eprintln!("错误: {issue}");
+            if let Some(qr) = &issue.qr {
+                eprintln!("{}", crate::cmd::remote::qrterm::render_with_quiet(qr, crate::cmd::remote::qrterm::choose_mode(std::io::stderr().is_terminal()), 4));
+            }
+        }
+        return 1;
+    }
+    if let Some(omy_remote::Error::FeishuPreflight(report)) = err.chain().find_map(|e|e.downcast_ref::<omy_remote::Error>()) {
+        if out.is_json() {out.result("",&json!({"error":{"code":"FEISHU_APP_CHECK_REQUIRED","exit_code":1,"app_preflight":report}}));}
+        else { eprintln!("应用需要开通权限或启用（{}）\n授权范围：{}\n开通入口：{}",report.reason,report.requested_scopes.join(" / "),report.permission_url); }
+        return 1;
+    }
+    // OAuth 终态要保留发生阶段与数值码，不把 access_denied 说成云盘资源权限不足。
+    const ACCESS_DENIED_HINT: &str = "若授权页提示「当前账号无法使用」且应用属于豆包账号：通常是飞书平台策略限制（应用检查会报 21001），开通权限或发布版本无法解决，需改用企业账号下的应用。其它情况先确认应用已发布、可用范围包含当前账号，并保留上面的阶段和错误码排查。";
+    // 21001：飞书平台策略拒绝，客户端无法绕过；见 omy-remote auth::oauth_error 的说明
+    const PLATFORM_POLICY_HINT: &str = "飞书平台策略拒绝了这个应用（21001），不是权限或配置问题，omy 无法绕过。目前主要见于豆包账号下的应用；请用不关联豆包的企业账号重新创建自建应用，再把文件夹共享或转移过去。";
+    if let Some(omy_remote::Error::FeishuOAuth(diagnostic)) = err.chain().find_map(|e| e.downcast_ref::<omy_remote::Error>()) {
+        let value = feishu_oauth_json(diagnostic);
+        if out.is_json() { out.result("", &value); } else {
+            eprintln!("错误: {diagnostic}");
+            // access_denied 只说明授权没成，原因要看飞书页面。只给错误码的话用户会去反复开通权限，
+            // 所以列出已知要满足的前提；这不是确诊，满足后仍失败要带错误码排查
+            if diagnostic.reason == "access_denied" { eprintln!("{ACCESS_DENIED_HINT}"); }
+            if diagnostic.reason == "platform_policy" { eprintln!("{PLATFORM_POLICY_HINT}"); }
+        }
+        return 1;
+    }
     // 虚拟收藏命令的结构化错误：与 omy_core::Error 平行的另一组稳定码，
     // 脚本按 error.code 匹配。
     if let Some(v) = err.chain().find_map(|e| e.downcast_ref::<crate::cmd::remote::virt::VErr>()) {
@@ -272,6 +318,10 @@ pub fn report_error(out: &Out, err: &anyhow::Error) -> i32 {
         }
     }
     exit_i32
+}
+
+fn feishu_oauth_json(diagnostic: &omy_remote::feishu::auth::OAuthFailure) -> Value {
+    json!({"error":{"code":"FEISHU_OAUTH_FAILED","exit_code":1,"message":diagnostic.to_string(),"oauth_diagnostic":diagnostic}})
 }
 
 /// 常见错误的补充提示。
@@ -371,6 +421,18 @@ pub fn parse_size(s: &str) -> anyhow::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不这样会怎样：CLI 包装后只给 GENERAL_ERROR，脚本丢失授权阶段和数值码。
+    #[test]
+    fn feishu_oauth_json_keeps_safe_diagnostic_and_general_exit() {
+        let diagnostic = omy_remote::feishu::auth::OAuthFailure {stage:"token_poll",reason:"access_denied",code:24680,http_status:400};
+        let value = feishu_oauth_json(&diagnostic);
+        assert_eq!(value.pointer("/error/code").and_then(Value::as_str),Some("FEISHU_OAUTH_FAILED"),"脚本必须区分OAuth与权限失败");
+        assert_eq!(value.pointer("/error/oauth_diagnostic/code").and_then(Value::as_i64),Some(24680),"共享数值码不能丢");
+        assert!(value.pointer("/error/permission_issue").is_none(),"拒绝授权不能伪造缺scope");
+        let error = anyhow::Error::new(omy_remote::Error::FeishuOAuth(Box::new(diagnostic))).context("授权外壳");
+        assert_eq!(report_error(&Out::new(Format::Human,true,0,true), &error),1,"终态失败经context必须非零");
+    }
 
     #[test]
     fn bytes_formatting() {

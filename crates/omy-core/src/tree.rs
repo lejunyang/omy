@@ -65,6 +65,10 @@ pub struct TreeReport {
     pub long_names: usize,
     /// 被跳过的条目，需如实展示。
     pub skipped: Vec<SkippedEntry>,
+    /// 还原时失败的条目：密文路径与原因。非空表示这棵树**没有完整还原**。
+    pub failed: Vec<(PathBuf, String)>,
+    /// 因平台限制或重名而改了名的条目（原名）。
+    pub adjusted: Vec<String>,
 }
 
 impl TreeReport {
@@ -146,9 +150,11 @@ pub fn encrypt_tree_with_media(
             "encrypt_tree expects a directory",
         )));
     }
-    if keks.is_empty() {
+    if keks.is_empty() && opts.public_keys.is_empty() {
         return Err(Error::TooManySlots { got: 0, max: 8 });
     }
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
+    if keks.len() > crate::header::SLOT_COUNT { return Err(Error::TooManySlots { got: keks.len(), max: crate::header::SLOT_COUNT }); }
 
     // 整棵树共用一个随机目录密钥，它被每把 KEK 各包一份写进边车。
     //
@@ -176,7 +182,7 @@ pub fn encrypt_tree_with_media(
         Some(raw) => Some(crate::slotdir::SlotDirectory::decode(raw)?),
         None => None,
     };
-    write_keys_sidecar(&out_root, keks, &dk, vault_salt, opts.cipher, tree_slot_dir.as_ref())?;
+    write_keys_sidecar(&out_root, keks, &dk, vault_salt, opts, tree_slot_dir.as_ref())?;
     rep.root = out_root.clone();
 
     // 明文相对路径 → 密文磁盘路径。目录必须先建好，子项才知道该往哪写；
@@ -232,7 +238,7 @@ pub fn encrypt_tree_with_media(
                 keks,
                 &dk,
                 vault_salt,
-                opts.cipher,
+                opts,
                 tree_slot_dir.as_ref(),
             )?;
             mapping.insert(item.comps.clone(), dir_out);
@@ -291,23 +297,12 @@ fn write_keys_sidecar(
     keks: &[Kek],
     dk: &crate::dirsidecar::DirKey,
     vault_salt: &[u8; 16],
-    cipher: CipherId,
+    opts: &EncryptOptions,
     slot_dir: Option<&crate::slotdir::SlotDirectory>,
 ) -> Result<()> {
-    // 可管理模式：边车里多带一份加密的槽位目录。与单文件同一个判据——
-    // 「用了哪种模式」是产品事实，写在明文 flags 里；目录内容是用户
-    // 秘密，用 DK 加密
-    let blob = match slot_dir {
-        Some(sd) => crate::dirsidecar::build_sidecar_managed(
-            keks,
-            sd,
-            dk,
-            vault_salt,
-            &random_nonce(),
-            cipher,
-        )?,
-        None => crate::dirsidecar::build_sidecar(keks, dk, vault_salt, &random_nonce(), cipher)?,
-    };
+    let blob = crate::dirsidecar::build_sidecar_with_public_keys(
+        keks, dk, vault_salt, &random_nonce(), opts.cipher, opts.argon2, slot_dir, &opts.public_keys,
+    )?;
     crate::fsatomic::write_atomic(&dir.join(crate::dirsidecar::KEYS_SIDECAR), &blob)?;
     Ok(())
 }
@@ -320,13 +315,21 @@ fn write_keys_sidecar(
 fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
     use crate::dirsidecar as sc;
     let path = dir.join(sc::KEYS_SIDECAR);
-    let old = std::fs::read(&path).ok().filter(|b| sc::is_sidecar(b));
+    let raw = std::fs::read(&path).ok();
+    // 旧格式也不能重建：里面的 DK 是好的，盖掉以后连旧版本都打不开目录名了
+    if let Some(b) = &raw {
+        sc::check_version(b)?;
+    }
+    // 带公钥授权的边车坏了不能当成「没有边车」重建：那样会静默丢掉全部公钥
+    if raw.as_deref().is_some_and(|b| sc::has_public_access(b) && !sc::is_sidecar(b)) {
+        return Err(Error::HeaderMacMismatch);
+    }
+    let old = raw.filter(|b| sc::is_sidecar(b));
 
     let blob = match old {
         // 轮换换掉了每个文件的 FEK，能打开它们的只剩 keep，槽位也从 0 重排，
         // 边车跟着重建。边车丢了或坏了时同样只能重建
-        None => fresh_sidecar(ctx)?,
-        Some(_) if ctx.rotate => fresh_sidecar(ctx)?,
+        None => fresh_sidecar(ctx, ctx.dk)?,
         Some(old) => {
             let open = |k: &Kek| {
                 sc::open_sidecar_at(&old, &[k.duplicate()], ctx.vault_salt, ctx.cipher).ok()
@@ -338,8 +341,16 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
                 .find_map(|k| open(k).map(|(dk, _, _)| (Some(k), dk)))
                 .or_else(|| ctx.keep.iter().find_map(|k| open(k).map(|(dk, _, _)| (None, dk))))
                 .ok_or(Error::NoMatchingSlot)?;
+            if ctx.rotate {
+                // 用这个目录**自己的** DK。树里可能套着另一棵单独加密的树，它的
+                // 目录名是用它自己的 DK 加密的；换成外层的，那些名字就永远
+                // 解不开了。公钥授权与密码无关，原样保留
+                let fresh = fresh_sidecar(ctx, &dk)?;
+                let blob = sc::preserve_public_access(&old, fresh, &dk)?;
+                return crate::fsatomic::write_atomic(&path, &blob);
+            }
             let directory = if sc::is_managed(&old) {
-                Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt, ctx.cipher)?)
+                Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt)?)
             } else {
                 None
             };
@@ -357,7 +368,6 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
                 layout.directory.as_ref(),
                 &dk,
                 ctx.vault_salt,
-                &random_nonce(),
                 ctx.cipher,
             )?
         }
@@ -370,11 +380,11 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
 ///
 /// 模式跟着整棵树走：可管理的树不能因此静默退回可否认模式，用户只会在下次
 /// 想精确删某个协作者时发现能力没了。
-fn fresh_sidecar(ctx: &RekeyCtx<'_>) -> Result<Vec<u8>> {
+fn fresh_sidecar(ctx: &RekeyCtx<'_>, dk: &crate::dirsidecar::DirKey) -> Result<Vec<u8>> {
     let nonce = random_nonce();
     if !ctx.managed {
         return crate::dirsidecar::build_sidecar(
-            ctx.keep, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+            ctx.keep, dk, ctx.vault_salt, &nonce, ctx.cipher,
         );
     }
     let mut dir = crate::slotdir::SlotDirectory::new();
@@ -382,7 +392,7 @@ fn fresh_sidecar(ctx: &RekeyCtx<'_>) -> Result<Vec<u8>> {
         dir.set(i, crate::slotdir::SlotEntry::of(crate::slotdir::SlotKind::Vault))?;
     }
     crate::dirsidecar::build_sidecar_managed(
-        ctx.keep, &dir, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+        ctx.keep, &dir, dk, ctx.vault_salt, &nonce, ctx.cipher,
     )
 }
 
@@ -434,7 +444,7 @@ pub fn tree_slots(
     if !crate::dirsidecar::is_managed(&blob) {
         return Ok(TreeSlots { managed: false, directory: None, current: at });
     }
-    let dir = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    let dir = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt)?;
     Ok(TreeSlots { managed: true, directory: Some(dir), current: at })
 }
 
@@ -525,7 +535,7 @@ fn plans_clearing(slot: usize) -> Vec<crate::keyslot::SlotPlan> {
 /// 不看文件自己的目录说那个槽占没占：旧版本改写树里的文件时没有同步目录，
 /// 它可能说是空的而其实有人。
 fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
-    let data = std::fs::read(path)?;
+    let data = crate::scan::read_header_area(path)?;
     let opened = crate::file::open(&data, keks)?;
     if usize::from(opened.slot_index) == slot {
         return Err(Error::MalformedTlv {
@@ -538,7 +548,7 @@ fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
     let out = crate::keyslot::rewrite_slots_managed(&data, keks, &plans_clearing(slot), &dir)?;
     // 顺序不能反：先确认当前钥匙还能打开，再覆盖原文件
     crate::file::open(&out.bytes, keks)?;
-    crate::fsatomic::write_atomic(path, &out.bytes)?;
+    crate::file::replace_header_file(path, &out.bytes)?;
     Ok(())
 }
 
@@ -552,11 +562,11 @@ fn clear_sidecar_slot(
 ) -> Result<()> {
     let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
     let blob = std::fs::read(&path)?;
-    let (dk, nonce) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
-    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
+    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt)?;
     after.set(slot, crate::slotdir::SlotEntry::empty())?;
     let out = crate::dirsidecar::rewrite_sidecar(
-        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, &nonce, cipher,
+        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, cipher,
     )?;
     crate::fsatomic::write_atomic(&path, &out)?;
     Ok(())
@@ -590,7 +600,22 @@ pub fn decrypt_tree(
     keks: &[Kek],
     vault_salt: &[u8; 16],
     cipher: CipherId,
-    mut progress: Option<ProgressFn<'_>>,
+    progress: Option<ProgressFn<'_>>,
+) -> Result<TreeReport> {
+    decrypt_tree_with_keys(enc_root, out_parent, keks, &[], vault_salt, cipher, progress)
+}
+
+/// 用密码或私钥还原树形目录，目录名与文件正文使用同一组实际凭据。
+///
+/// 单个文件坏了不中止：记进 [`TreeReport::failed`]，其余照常还原。一棵树可能
+/// 有几万个文件，为一个坏块让其它的都拿不出来，用户只会以为全坏了。
+///
+/// 同名目录已存在时会替换其中的同名文件，要不要允许由调用方先用
+/// [`decrypted_root`] 检查。
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_tree_with_keys(
+    enc_root: &Path, out_parent: &Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16], cipher: CipherId, mut progress: Option<ProgressFn<'_>>,
 ) -> Result<TreeReport> {
     if !enc_root.is_dir() {
         return Err(Error::Io(std::io::Error::new(
@@ -598,22 +623,116 @@ pub fn decrypt_tree(
             "decrypt_tree expects a directory",
         )));
     }
+    let (dk, cipher, out_root) =
+        open_root(enc_root, out_parent, keks, private_keys, vault_salt, cipher)?;
+    std::fs::create_dir_all(&out_root)?;
+
+    let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
+    let mut out = RestoreCtx {
+        keks,
+        private_keys,
+        dk: &dk,
+        cipher,
+        rep: &mut rep,
+        placer: crate::unpack::Placer::default(),
+        write: true,
+    };
+    decrypt_into(enc_root, &out_root, &mut out, &mut progress)?;
+    Ok(rep)
+}
+
+/// 这棵密文树会还原到 `out_parent` 下的哪个目录。
+///
+/// # Errors
+///
+/// 手头的钥匙打不开边车，或目录名损坏时返回。
+pub fn decrypted_root(
+    enc_root: &Path,
+    out_parent: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<PathBuf> {
+    open_root(enc_root, out_parent, keks, private_keys, vault_salt, cipher).map(|(_, _, p)| p)
+}
+
+/// 校验整棵树能不能完整还原，**不写出任何明文**。
+///
+/// 原来的做法是真的解到密文旁边的临时目录再删掉。密文常放在网盘同步目录或
+/// U 盘上，明文哪怕只出现几秒也会被同步走，中途断电还会一直留着。
+///
+/// # Errors
+///
+/// 根目录打不开时返回；单个文件的问题记进 [`TreeReport::failed`]。
+pub fn verify_tree_with_keys(
+    enc_root: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<TreeReport> {
+    let (dk, cipher, _) =
+        open_root(enc_root, Path::new(""), keks, private_keys, vault_salt, cipher)?;
+    let mut rep = TreeReport { root: enc_root.to_path_buf(), dirs: 1, ..TreeReport::default() };
+    let mut ctx = RestoreCtx {
+        keks,
+        private_keys,
+        dk: &dk,
+        cipher,
+        rep: &mut rep,
+        placer: crate::unpack::Placer::default(),
+        write: false,
+    };
+    decrypt_into(enc_root, Path::new(""), &mut ctx, &mut None)?;
+    Ok(rep)
+}
+
+/// 打开根目录边车，给出 (目录密钥, 实际算法, 还原位置)。
+fn open_root(
+    enc_root: &Path,
+    out_parent: &Path,
+    keks: &[Kek],
+    private_keys: &[crate::asymmetric::PrivateKey],
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<(crate::dirsidecar::DirKey, CipherId, PathBuf)> {
     // DK 从边车里取。任一把钥匙都能解开它——这正是改造的目的：
     // 不再只认 keks[0]
-    let dk = read_keys_sidecar(enc_root, keks, vault_salt, cipher)?;
+    let blob = std::fs::read(enc_root.join(crate::dirsidecar::KEYS_SIDECAR))?;
+    let (dk, _) = crate::dirsidecar::open_sidecar_with_keys(&blob, keks, private_keys, vault_salt, cipher)?;
+    // 带公钥的边车自描述参数，纯公钥的空目录不依赖样本文件。
+    let cipher = if blob.get(8) == Some(&crate::dirsidecar::SIDECAR_VERSION_PUBLIC) {
+        crate::dirsidecar::public_sidecar_params(&blob)?.cipher
+    } else { cipher };
 
     let enc_name = enc_root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let plain_root = decrypt_dir_name_at(enc_root, &enc_name, &dk, cipher)?;
+    // 目录名与文件名一样来自密文，`..` 或绝对路径会把整棵树写到别处
+    Ok((dk, cipher, out_parent.join(crate::unpack::sanitize_filename(&plain_root))))
+}
 
-    let out_root = out_parent.join(&plain_root);
-    std::fs::create_dir_all(&out_root)?;
+/// 还原一棵树时各层共用的东西。
+struct RestoreCtx<'a> {
+    keks: &'a [Kek],
+    private_keys: &'a [crate::asymmetric::PrivateKey],
+    dk: &'a crate::dirsidecar::DirKey,
+    cipher: CipherId,
+    rep: &'a mut TreeReport,
+    placer: crate::unpack::Placer,
+    /// `false` 表示只校验、不写出任何东西。
+    write: bool,
+}
 
-    let mut rep = TreeReport { root: out_root.clone(), dirs: 1, ..TreeReport::default() };
-    decrypt_into(enc_root, &out_root, keks, &dk, cipher, &mut rep, &mut progress)?;
-    Ok(rep)
+/// 目标磁盘写不下去了。继续试其余几万个文件只会得到几万条同样的错误。
+fn is_disk_full(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if matches!(
+        io.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ))
 }
 
 /// 递归还原一层。
@@ -624,15 +743,16 @@ pub fn decrypt_tree(
 fn decrypt_into(
     enc_dir: &Path,
     out_dir: &Path,
-    keks: &[Kek],
-    dk: &crate::dirsidecar::DirKey,
-    cipher: CipherId,
-    rep: &mut TreeReport,
+    ctx: &mut RestoreCtx<'_>,
     progress: &mut Option<ProgressFn<'_>>,
 ) -> Result<()> {
     let rd = std::fs::read_dir(enc_dir)?;
     let mut items: Vec<_> = rd.flatten().collect();
     items.sort_by_key(std::fs::DirEntry::file_name);
+    if ctx.write {
+        // 上次还原到一半被强行结束，临时文件里是明文
+        crate::fsatomic::cleanup_stale(out_dir);
+    }
 
     for item in items {
         let name = item.file_name().to_string_lossy().into_owned();
@@ -643,52 +763,79 @@ fn decrypt_into(
         }
         let path = item.path();
         let Ok(md) = path.symlink_metadata() else {
-            rep.skipped.push(SkippedEntry {
-                path: name,
-                reason: SkipReason::Unreadable,
-            });
+            ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::Unreadable });
             continue;
         };
 
         if md.is_dir() {
-            let plain = decrypt_dir_name_at(&path, &name, dk, cipher)?;
-            let sub_out = out_dir.join(&plain);
-            std::fs::create_dir_all(&sub_out)?;
-            rep.dirs = rep.dirs.saturating_add(1);
-            decrypt_into(&path, &sub_out, keks, dk, cipher, rep, progress)?;
+            let result = decrypt_dir_name_at(&path, &name, ctx.dk, ctx.cipher).and_then(|plain| {
+                let sub_out = out_dir.join(crate::unpack::sanitize_filename(&plain));
+                if ctx.write {
+                    std::fs::create_dir_all(&sub_out)?;
+                    ctx.placer.dir(&sub_out);
+                }
+                ctx.rep.dirs = ctx.rep.dirs.saturating_add(1);
+                decrypt_into(&path, &sub_out, ctx, progress)
+            });
+            if let Err(e) = result {
+                if is_disk_full(&e) {
+                    return Err(e);
+                }
+                ctx.rep.failed.push((path, e.to_string()));
+            }
         } else if md.is_file() {
-            let Ok(bytes) = std::fs::read(&path) else {
-                rep.skipped.push(SkippedEntry {
-                    path: name,
-                    reason: SkipReason::Unreadable,
-                });
+            let Ok(head) = crate::scan::read_header_area(&path) else {
+                ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::Unreadable });
                 continue;
             };
             // 不是 omy 文件就跳过：用户可能自己往密文目录里放了东西，
             // 拿它去解密只会得到一堆认证失败的噪音
-            if !crate::file::is_omy_file(&bytes) {
-                rep.skipped.push(SkippedEntry {
-                    path: name,
-                    reason: SkipReason::NotRegular,
-                });
+            if !crate::file::is_omy_file(&head) {
+                ctx.rep.skipped.push(SkippedEntry { path: name, reason: SkipReason::NotRegular });
                 continue;
             }
-            let opened = crate::file::open(&bytes, keks)?;
-            let plain_name = opened.filename()?;
-            let data = opened.decrypt_all(&bytes)?;
-            let size = data.len() as u64;
-
-            // 文件名来自密文内部，可能含路径分隔符或 `..`——那是攻击手法。
-            // 必须过 sanitize，与容器模式共用同一套规则
-            let safe = crate::unpack::sanitize_filename(&plain_name);
-            crate::fsatomic::write_atomic(&out_dir.join(&safe), &data)?;
-            rep.files = rep.files.saturating_add(1);
-            if let Some(cb) = progress.as_deref_mut() {
-                cb(&safe, size);
+            match restore_tree_file(&path, &head, out_dir, ctx) {
+                Ok((shown, size)) => {
+                    ctx.rep.files = ctx.rep.files.saturating_add(1);
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&shown, size);
+                    }
+                }
+                Err(e) if is_disk_full(&e) => return Err(e),
+                Err(e) => ctx.rep.failed.push((path, e.to_string())),
             }
         }
     }
     Ok(())
+}
+
+/// 还原（或只校验）树里的一个文件，返回 (显示名, 明文大小)。
+///
+/// 只保留一个块窗口，不能因为入口变成整树就把大视频整份密文与明文同时装进
+/// 内存。认证与内容哈希通过才原子提交。
+fn restore_tree_file(
+    path: &Path,
+    head: &[u8],
+    out_dir: &Path,
+    ctx: &mut RestoreCtx<'_>,
+) -> Result<(String, u64)> {
+    let opened = crate::file::open_with_keys(head, ctx.keks, ctx.private_keys)?;
+    let plain_name = opened.filename()?;
+    let size = opened.header.plaintext_size;
+    let source = crate::source::LocalFileSource::open(path)?;
+    if !ctx.write {
+        crate::source::decrypt_to_sink(&source, &opened, &mut |_| Ok(()), None)?;
+        return Ok((plain_name, size));
+    }
+    let safe = crate::unpack::sanitize_filename(&plain_name);
+    let (at, renamed) = ctx.placer.file(out_dir.join(&safe));
+    let mut writer = crate::fsatomic::AtomicWriter::create(&at)?;
+    crate::source::decrypt_to_sink(&source, &opened, &mut |b| writer.write_all(b), None)?;
+    writer.commit_restored()?;
+    if renamed || safe != plain_name {
+        ctx.rep.adjusted.push(plain_name);
+    }
+    Ok((safe, size))
 }
 
 /// 解密一个目录的名字，必要时读它内部的长名边车文件。
@@ -813,6 +960,12 @@ fn header_parses(path: &Path) -> bool {
 pub struct RekeyReport {
     /// 成功改写的文件数。
     pub changed: usize,
+    /// 早就改好、这次跳过的文件数。上次改到一半断电或被结束，用同样的新旧密码
+    /// 再做一次就会遇到它们。
+    pub already: usize,
+    /// 新钥匙可能顶掉了某个文件上的恢复码或别的密码，
+    /// 见 [`crate::keyslot::RewriteOutcome::may_have_evicted`]。
+    pub may_have_evicted: bool,
     /// 重新加密了名字的目录数（含根目录）。
     pub dirs_renamed: usize,
     /// 改密码后这棵树的根路径。
@@ -834,6 +987,18 @@ pub struct RekeyReport {
 }
 
 impl RekeyReport {
+    fn record(&mut self, path: &Path, result: core::result::Result<Rekeyed, String>) {
+        match result {
+            Ok(Rekeyed::Done { written, may_have_evicted }) => {
+                self.changed = self.changed.saturating_add(1);
+                self.bytes_rewritten = self.bytes_rewritten.saturating_add(written);
+                self.may_have_evicted |= may_have_evicted;
+            }
+            Ok(Rekeyed::Already) => self.already = self.already.saturating_add(1),
+            Err(err) => self.failed.push((path.to_path_buf(), err)),
+        }
+    }
+
     /// 是否整棵树都改成功了。
     #[must_use]
     pub const fn is_complete(&self) -> bool {
@@ -981,7 +1146,9 @@ pub fn rekey_tree_with_progress(
     // 重新加密、逐个改名；增量备份要重传全部目录项，用户回到文件管理器
     // 还会发现文件夹「不见了」。现在这些都不再发生
     let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR))?;
-    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, unlock, vault_salt, cipher)?;
+    // 上次改到最后几个文件失败时，根目录的边车已经换成新钥匙了，所以也认 keep
+    let either: Vec<Kek> = unlock.iter().chain(keep).map(Kek::duplicate).collect();
+    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, &either, vault_salt, cipher)?;
     let managed = crate::dirsidecar::is_managed(&blob);
 
     // 新钥匙要写进一个空槽时，先找一个**整棵树都空着**的下标。让每个文件各找
@@ -1026,6 +1193,84 @@ pub fn rekey_tree_with_progress(
     Ok(rep)
 }
 
+/// 为树中每个文件和每个目录设置相同的公钥访问，部分失败明确列在报告中。
+/// 不跟随符号链接、不碰普通文件；任一子目录单独复制出去也必须保留授权。
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_tree_public_keys(
+    root: &Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
+    vault_salt: &[u8; 16], cipher: CipherId, argon2: crate::crypto::Argon2Params,
+) -> Result<RekeyReport> {
+    crate::asymmetric::validate_public_keys(keys)?;
+    let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR))?;
+    // 写之前先验证根访问，错误私钥不能产生部分改写。
+    crate::dirsidecar::open_sidecar_with_keys(&blob, keks, private_keys, vault_salt, cipher)?;
+    if keys.is_empty() { crate::dirsidecar::open_sidecar_at(&blob, keks, vault_salt, cipher)?; }
+    let mut report = RekeyReport { root: root.to_path_buf(), ..RekeyReport::default() };
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let sidecar = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+        let result = (|| -> Result<()> {
+            let old = std::fs::read(&sidecar)?;
+            let new = crate::dirsidecar::rewrite_sidecar_public_keys(&old, keks, private_keys, keys, vault_salt, cipher, argon2)?;
+            crate::fsatomic::write_atomic(&sidecar, &new)
+        })();
+        if let Err(error) = result { report.failed.push((sidecar, error.to_string())); }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(error) => { report.failed.push((dir, error.to_string())); continue; }
+        };
+        for entry in rd {
+            let entry = match entry { Ok(e) => e, Err(error) => { report.failed.push((dir.clone(), error.to_string())); continue; } };
+            let path = entry.path();
+            let ty = match entry.file_type() { Ok(ty) => ty, Err(error) => { report.failed.push((path, error.to_string())); continue; } };
+            if ty.is_symlink() { continue; }
+            if ty.is_dir() {
+                if path.join(crate::dirsidecar::KEYS_SIDECAR).is_file() { stack.push(path); }
+            } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "omy") {
+                match crate::file::rewrite_key_access_file(&path, keks, private_keys, keys) {
+                    Ok(()) => report.changed = report.changed.saturating_add(1),
+                    Err(error) => report.failed.push((path, error.to_string())),
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// 动手改密码之前，确认给的密码确实属于这棵树。
+///
+/// 只拿一个样本文件验是不够的：上次改到一半被打断的树里，样本可能已经换成了新
+/// 密码，正确的旧密码会被判成错的，用户就没有办法把剩下的补完。根目录的边车最后
+/// 才改，所以先问它；`next` 打得开根目录则说明上次已经走到最后，只差几个文件。
+///
+/// # Errors
+///
+/// 都打不开时返回 [`Error::NoMatchingSlot`]。
+pub fn verify_tree_password(
+    root: &Path,
+    current: &Kek,
+    next: Option<&Kek>,
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<()> {
+    let blob = std::fs::read(root.join(crate::dirsidecar::KEYS_SIDECAR)).ok();
+    let opens_root = |k: &Kek| {
+        blob.as_deref().is_some_and(|b| {
+            crate::dirsidecar::open_sidecar(b, &[k.duplicate()], vault_salt, cipher).is_ok()
+        })
+    };
+    let opens_sample = || {
+        find_any_file(root)
+            .and_then(|p| crate::scan::read_header_area(&p).ok())
+            .is_some_and(|head| crate::file::open(&head, &[current.duplicate()]).is_ok())
+    };
+    if opens_root(current) || next.is_some_and(opens_root) || opens_sample() {
+        Ok(())
+    } else {
+        Err(Error::NoMatchingSlot)
+    }
+}
+
 /// 只对给定的这些文件改密码，不碰目录名，也不遍历整棵树。
 ///
 /// 用于重试上一次 [`rekey_tree_with_progress`] 报告里失败的那些文件。
@@ -1041,6 +1286,8 @@ pub fn rekey_tree_with_progress(
 /// `files` 是绝对路径（报告里返回的就是绝对路径）。不接受相对路径：
 /// 相对于谁很容易搞错，而调用方手里本来就有绝对路径。
 ///
+/// `newcomer` 是新钥匙在槽位目录里记成什么类型，记错的话用户分不出哪个槽是谁。
+///
 /// # Errors
 ///
 /// `keep` 为空时拒绝：那会留下永远打不开的文件。
@@ -1050,6 +1297,7 @@ pub fn retry_files(
     keep: &[Kek],
     rotate: bool,
     others: crate::keyslot::OtherSlots,
+    newcomer: crate::slotdir::SlotKind,
     mut progress: Option<RekeyProgressFn<'_>>,
 ) -> Result<RekeyReport> {
     if keep.is_empty() {
@@ -1068,14 +1316,9 @@ pub fn retry_files(
                 cb(&shown, idx, total, done, bytes);
             }
         };
-        let newcomer = crate::keyslot::Newcomer::PASSWORD;
-        match rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes) {
-            Ok(written) => {
-                rep.changed = rep.changed.saturating_add(1);
-                rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
-            }
-            Err(err) => rep.failed.push((path.clone(), err)),
-        }
+        let newcomer = crate::keyslot::Newcomer { kind: newcomer, slot: None };
+        let done = rekey_one(path, unlock, keep, rotate, others, newcomer, &mut on_bytes);
+        rep.record(path, done);
     }
     // 没改目录名，所以根路径无从得知也无需变化。留空表示「路径没变」，
     // 调用方不该拿它去刷新界面
@@ -1157,15 +1400,10 @@ fn rekey_into(
                 cb(&shown, idx, total, done, bytes_total);
             }
         };
-        match rekey_one(
+        let done = rekey_one(
             &p, ctx.unlock, ctx.keep, ctx.rotate, ctx.others, ctx.newcomer, &mut on_bytes,
-        ) {
-            Ok(written) => {
-                rep.changed = rep.changed.saturating_add(1);
-                rep.bytes_rewritten = rep.bytes_rewritten.saturating_add(written);
-            }
-            Err(err) => rep.failed.push((p, err)),
-        }
+        );
+        rep.record(&p, done);
     }
     // 自底向上：先把子目录内部处理完，再重写它自己的边车。
     //
@@ -1267,6 +1505,13 @@ fn count_files(dir: &Path) -> usize {
     n
 }
 
+/// 单个文件的改写结果。
+enum Rekeyed {
+    Done { written: u64, may_have_evicted: bool },
+    /// 只有要保留的钥匙打得开，说明上一次已经改过它。
+    Already,
+}
+
 /// 改写单个文件。错误转成字符串，好让调用方逐个展示。
 fn rekey_one(
     path: &Path,
@@ -1276,59 +1521,24 @@ fn rekey_one(
     others: crate::keyslot::OtherSlots,
     newcomer: crate::keyslot::Newcomer,
     on_bytes: &mut dyn FnMut(u64, u64),
-) -> core::result::Result<u64, String> {
-    let data = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-
-    // 两条路径只差这一步：改密码只重建 384 字节的 slot 区，轮换要把载荷
-    // 读一遍再写一遍。前后的检查（自证可打开、原子写回）完全共用——
-    // 分成两个函数的话，将来加一项检查就必然漏掉一边
-    let (bytes, written) = if rotate {
-        // 读与写各占一半：把两个阶段拼成一条 0→100，用户看到的是一条
-        // 匀速推进的进度，而不是「跑到 100% 又归零重来一遍」
-        //
-        // 走 RefCell 是因为 rotate_fek_with_progress 要两个独立的
-        // `&mut dyn FnMut`，而它们都得往同一个回调里写——借用检查器不接受
-        // 两个闭包同时可变借用。运行期两者其实不重叠（解密跑完才轮到加密）
-        let sink = core::cell::RefCell::new(on_bytes);
-        let mut dec = |done: u64, total: u64| {
-            if let Ok(mut f) = sink.try_borrow_mut() {
-                f(done, total.saturating_mul(2));
-            }
-        };
-        let mut enc = |done: u64, total: u64| {
-            if let Ok(mut f) = sink.try_borrow_mut() {
-                f(total.saturating_add(done), total.saturating_mul(2));
-            }
-        };
-        let out = crate::reencrypt::rotate_fek_with_progress(
-            &data,
-            unlock,
-            keep,
-            &crate::file::RandomMaterial::generate(),
-            Some(&mut dec),
-            Some(&mut enc),
-        )
-        .map_err(|e| e.to_string())?;
-        (out.bytes, out.plaintext_size)
-    } else {
-        // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
-        // （典型是恢复码），只有 remove 用 Discard 清场
-        let out = crate::keyslot::rewrite_slots_as(&data, unlock, keep, others, newcomer)
-            .map_err(|e| e.to_string())?;
-        (out.bytes, 0)
-    };
-
-    // 写回前自证每个保留密码都能打开新字节。逐个验而不是只验第一个：
-    // add 最容易犯的错是新密码能开、原密码被挤掉，只验一个正好漏掉。
-    //
-    // 顺序不能反——先覆盖再发现打不开，用户就同时失去了文件和访问权
-    for k in keep {
-        crate::file::open(&bytes, &[k.duplicate()])
-            .map_err(|_| String::from("rewrite verify failed"))?;
+) -> core::result::Result<Rekeyed, String> {
+    let head = crate::scan::read_header_area(path).map_err(|e| format!("read: {e}"))?;
+    let opens = |k: &Kek| crate::file::open(&head, &[k.duplicate()]).is_ok();
+    // 上次改到一半被打断的树里，这个文件已经换成新钥匙了。算失败的话用户会
+    // 拿到一堆假失败，也就没有办法把剩下的补完
+    if !unlock.iter().any(opens) && keep.iter().all(opens) {
+        return Ok(Rekeyed::Already);
     }
-
-    crate::fsatomic::write_atomic(path, &bytes).map_err(|e| format!("write: {e}"))?;
-    Ok(written)
+    if rotate {
+        let out = crate::reencrypt::rotate_file(path, unlock, keep, Some(on_bytes))
+            .map_err(|e| e.to_string())?;
+        return Ok(Rekeyed::Done { written: out.plaintext_size, may_have_evicted: false });
+    }
+    // 策略由调用方决定：add / change 用 Carry 保住认不出来的槽位
+    // （典型是恢复码），只有 remove 用 Discard 清场
+    crate::keyslot::rewrite_slots_file(path, unlock, keep, others, newcomer)
+        .map(|out| Rekeyed::Done { written: 0, may_have_evicted: out.may_have_evicted })
+        .map_err(|e| e.to_string())
 }
 
 /// 16 字节转小写十六进制。
@@ -1780,7 +1990,7 @@ mod tests {
         // 目录名不该再变一次：改名在第一次就完成了
         let names_before: Vec<String> = walk_dirs(&rep.root);
 
-        let r2 = retry_files(&list, &[old.duplicate()], &[new.duplicate()], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        let r2 = retry_files(&list, &[old.duplicate()], &[new.duplicate()], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert!(r2.is_complete(), "重试应当成功：{:?}", r2.failed);
         assert_eq!(r2.changed, list.len(), "改写数应当等于清单长度");
 
@@ -1823,7 +2033,7 @@ mod tests {
             .collect();
         assert!(!others.is_empty(), "应当有清单外的文件");
 
-        let r2 = retry_files(&list, &[old], &[new], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        let r2 = retry_files(&list, &[old], &[new], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert!(r2.is_complete(), "{:?}", r2.failed);
         assert_eq!(r2.changed, list.len(), "改写数不该超过清单长度");
 
@@ -1835,14 +2045,44 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_password_change_can_be_finished_by_running_it_again() {
+        let (root, enc, salt, cipher) = tree_fixture("resume");
+        let (old, new) = (kek_of(b"old", &salt), kek_of(b"new", &salt));
+        // 模拟改到一半断电：只有一个文件换成了新密码，根目录的边车还没动
+        let sample = find_any_file(&enc).unwrap();
+        crate::keyslot::rewrite_slots_file(
+            &sample, &[old.duplicate()], &[new.duplicate()],
+            crate::keyslot::OtherSlots::Carry, crate::keyslot::Newcomer::PASSWORD,
+        ).unwrap();
+
+        // 不这样会怎样：样本恰好是改过的那个，正确的旧密码被判成「密码不对」
+        verify_tree_password(&enc, &old, Some(&new), &salt, cipher).unwrap();
+        assert!(verify_tree_password(&enc, &kek_of(b"typo", &salt), Some(&kek_of(b"new2", &salt)), &salt, cipher).is_err());
+
+        let params = RekeyParams {
+            vault_salt: &salt, cipher, rotate: false,
+            others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault,
+        };
+        let rep = rekey_tree_with_progress(&enc, &[old], &[new.duplicate()], params, None).unwrap();
+        assert!(rep.is_complete(), "改好的文件不该报成失败: {:?}", rep.failed);
+        assert_eq!((rep.changed, rep.already), (1, 1));
+
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let d = decrypt_tree(&enc, &out, &[new], &salt, cipher, None).unwrap();
+        assert_eq!(d.files, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn retry_files_refuses_to_leave_a_file_unopenable() {
         // keep 为空会写出永远打不开的文件。空清单则应当直接成功（无事可做），
         // 不要为此报错——调用方可能在循环里无条件调用
         let empty: Vec<PathBuf> = Vec::new();
         let salt = [7u8; 16];
         let k = kek_of(b"x", &salt);
-        assert!(retry_files(&empty, &[k.duplicate()], &[], false, crate::keyslot::OtherSlots::Carry, None).is_err());
-        let rep = retry_files(&empty, &[k.duplicate()], &[k], false, crate::keyslot::OtherSlots::Carry, None).unwrap();
+        assert!(retry_files(&empty, &[k.duplicate()], &[], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).is_err());
+        let rep = retry_files(&empty, &[k.duplicate()], &[k], false, crate::keyslot::OtherSlots::Carry, crate::slotdir::SlotKind::Vault, None).unwrap();
         assert_eq!(rep.changed, 0);
         assert!(rep.is_complete());
     }
@@ -2545,6 +2785,79 @@ mod tests {
         for p in [&root, &enc_parent, &dec_parent] {
             let _ = std::fs::remove_dir_all(p);
         }
+    }
+
+    #[test]
+    fn rekey_leaves_folders_from_older_versions_untouched() {
+        let (src, enc) = (make_tree("outdated"), std::env::temp_dir().join("omy-tree-outdated-enc"));
+        let _ = std::fs::remove_dir_all(&enc);
+        std::fs::create_dir_all(&enc).unwrap();
+        let (salt, cipher) = ([3u8; 16], CipherId::ChaCha20Poly1305);
+        let root = encrypt_tree(&src, &enc, &[kek()], &salt, &opts(), None).unwrap().root;
+        let sub = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        let age = |dir: &Path| {
+            let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+            let mut blob = std::fs::read(&path).unwrap();
+            *blob.get_mut(8).unwrap() = 1;
+            std::fs::write(&path, &blob).unwrap();
+            (path, blob)
+        };
+        let fresh = kek_of(b"next", &salt);
+        let params = || RekeyParams {
+            vault_salt: &salt, cipher, rotate: false,
+            others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault,
+        };
+
+        // 不这样会怎样：旧格式被当成「边车坏了」，拿外层的 DK 重建一份盖上去，
+        // 那个子文件夹的名字连旧版本也打不开了
+        let (path, before) = age(&sub);
+        let rep = rekey_tree_with_progress(&root, &[kek()], &[fresh.duplicate()], params(), None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "旧格式的边车被改写了");
+        assert!(rep.failed.iter().any(|(p, _)| *p == sub), "没有报出来：{:?}", rep.failed);
+
+        // 不这样会怎样：文件都换成了新密码，根目录的名字却还只认旧密码
+        let (_, _) = age(&root);
+        let got = rekey_tree_with_progress(&root, &[fresh], &[kek()], params(), None);
+        assert!(matches!(got, Err(Error::OutdatedFolder)), "{got:?}");
+        for p in [&src, &enc] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
+    fn malicious_directory_names_cannot_escape() {
+        // 目录名同样来自密文。文件名那条路径早就过了 sanitize，目录名却直接
+        // 拼接：根目录名写成 `..`，整棵树就被还原到用户选的目录之外。
+        let sandbox = std::env::temp_dir().join("omy-tree-evil-dir-sandbox");
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let (enc, dec) = (sandbox.join("enc"), sandbox.join("a/b"));
+        std::fs::create_dir_all(&enc).unwrap();
+        std::fs::create_dir_all(&dec).unwrap();
+        let src = make_tree("evil-dir");
+        let salt = [3u8; 16];
+        let cipher = CipherId::ChaCha20Poly1305;
+        let root = encrypt_tree(&src, &enc, &[kek()], &salt, &opts(), None).unwrap().root;
+        let dk = read_keys_sidecar(&root, &[kek()], &salt, cipher).unwrap();
+        let rename = |dir: &Path, evil: &str| {
+            let name = crate::dirname::encrypt_dirname_with(evil, &dk, &random_nonce(), cipher).unwrap();
+            let to = dir.with_file_name(&name.disk_name);
+            std::fs::rename(dir, &to).unwrap();
+            to
+        };
+        let sub = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        rename(&sub, "..");
+        let root = rename(&root, "..");
+
+        let out = decrypt_tree(&root, &dec, &[kek()], &salt, cipher, None).unwrap();
+        assert!(out.root.starts_with(&dec) && out.root != dec, "根目录名是 .. 时跑到了 {}", out.root.display());
+        let mut at: Vec<_> = std::fs::read_dir(sandbox.join("a")).unwrap().flatten().map(|e| e.file_name()).collect();
+        at.sort();
+        assert_eq!(at, ["b"], "目标目录外面不能多出任何东西");
+        let beside: Vec<_> = std::fs::read_dir(&dec).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(beside, [out.root], "子目录名是 .. 时内容落到了还原根目录旁边");
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]

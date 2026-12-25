@@ -16,6 +16,8 @@ import {
   renameTelegramPlace,
 } from '../store';
 import ContextMenu from './ContextMenu.vue';
+import { permissionDialog } from '../feishu-permissions';
+function checkFeishu(p: { id: string; name: string }) { permissionDialog.value = { placeId: p.id, name: p.name }; }
 
 const emit = defineEmits<{
   (e: 'open', place: any): void;
@@ -75,7 +77,9 @@ const placeMenuItems = computed(() => {
   if (!p) return [];
   const tg = hasLocalSession(p);
   const items: any[] = [{ key: 'open', label: i18n.t('rplace.enter'), icon: 'folder-open' }];
+  if (p.kind === 'feishu') items.push({ key: 'permissions', label: i18n.t('feishu.permission_check'), icon: 'key' });
   if (tg) items.push({ key: 'rename', label: i18n.t('rplace.rename'), icon: 'pencil' });
+  if (p.kind === 'webdav') items.push({ key: 'edit', label: i18n.t('rplace.edit'), icon: 'pencil' });
   items.push({ key: 'sep' });
   items.push({
     key: 'detach',
@@ -104,7 +108,9 @@ async function onPlaceMenuPick(key: string) {
   placeMenu.value = null;
   if (!p) return;
   if (key === 'open') emit('open', p);
+  else if (key === 'permissions') checkFeishu(p);
   else if (key === 'rename') await rename(p);
+  else if (key === 'edit') state.editPlaceFor = p.id;
   else if (key === 'detach') await remove(p);
   else if (key === 'delacct') await deleteAccount(p);
 }
@@ -118,6 +124,7 @@ function onPlaceRowClick(p) {
 function kindLabel(p) {
   if (p.kind === 'nextcloud') return i18n.t('rplace.vendor_nextcloud');
   if (p.kind === 'telegram') return i18n.t('rplace.vendor_telegram');
+  if (p.kind === 'feishu') return i18n.t('feishu.title');
   if (p.kind === 'webdav') return 'WebDAV';
   return p.kind || '';
 }
@@ -166,6 +173,7 @@ function kindLabel(p) {
         <button class="btn small" :data-pb-enter="p.id" @click.stop="emit('open', p)">
           {{ i18n.t('rplace.enter') }}
         </button>
+        <button v-if="p.kind === 'feishu'" class="btn small" :data-feishu-check-place="p.id" @click.stop="checkFeishu(p)">{{ i18n.t('feishu.permission_check') }}</button>
         <button
           v-if="hasLocalSession(p)"
           class="iconbtn"
@@ -173,6 +181,16 @@ function kindLabel(p) {
           :aria-label="i18n.t('rplace.rename')"
           :title="i18n.t('rplace.rename')"
           @click.stop="rename(p)"
+        >
+          <AppIcon name="pencil" />
+        </button>
+        <button
+          v-if="p.kind === 'webdav'"
+          class="iconbtn"
+          :data-pb-edit="p.id"
+          :aria-label="i18n.t('rplace.edit')"
+          :title="i18n.t('rplace.edit')"
+          @click.stop="state.editPlaceFor = p.id"
         >
           <AppIcon name="pencil" />
         </button>

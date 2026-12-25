@@ -9,4 +9,7 @@
     <string name="file_chooser_remember_no_ext">Always use this app for files without an extension</string>
     <string name="file_chooser_manage_hint">You can clear this later in Settings → Playback &amp; preview</string>
     <string name="file_chooser_no_extension">NO EXT</string>
+    <string name="share_notification_channel">Folder sharing</string>
+    <string name="share_notification_title">Sharing a folder</string>
+    <string name="share_notification_text">Paired devices can connect. Open omy to stop.</string>
 </resources>

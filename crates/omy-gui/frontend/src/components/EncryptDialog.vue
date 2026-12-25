@@ -5,10 +5,12 @@
  * 以及决策 D-14（分块大小可自定义）、D-19（不提供安全擦除）。
  */
 
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import * as i18n from '../i18n';
 import * as api from '../api';
 import type { PasswordManagerCredential } from '../types';
+import PublicKeyPicker from './PublicKeyPicker.vue';
+import { refreshFileKeys } from '../file-keys';
 import VideoDialog from './VideoDialog.vue';
 
 const props = defineProps({
@@ -23,6 +25,10 @@ const emit = defineEmits(['cancel', 'submit', 'password-manager', 'clear-passwor
 
 const password = ref('');
 const password2 = ref('');
+/** 除密码外还能用私钥打开的公钥。选择器保证不重复、不超过 8 个。 */
+const publicKeys = ref<string[]>([]);
+const publicOnly = computed(() => !props.managerCredential && !password.value && publicKeys.value.length > 0);
+onMounted(() => refreshFileKeys().catch(() => {}));
 /** `encrypt` / `keep_ext` / `plain` */
 const filenameMode = ref('encrypt');
 const compress = ref(true);
@@ -30,6 +36,7 @@ const compress = ref(true);
 const chunkIndex = ref(2);
 const strength = ref('moderate');
 const original = ref('keep');
+watch(publicOnly, (only) => { if (only) original.value = 'keep'; });
 /** 文件夹模式：`container` 打包成单文件，`tree` 逐个加密。
  *
  * 默认 container 而不是「记住上次选择」：两种模式泄露的元数据量不同，
@@ -192,8 +199,8 @@ const mismatch = computed(
 
 const canSubmit = computed(
   () =>
-    (!!props.managerCredential || (password.value.length > 0 && !mismatch.value)) &&
-    !props.busy,
+    (!!props.managerCredential || ((password.value.length > 0 || publicOnly.value) && !mismatch.value)) &&
+    publicKeys.value.length <= 8 && !props.busy,
 );
 
 const totalSize = computed(() =>
@@ -205,12 +212,13 @@ function submit() {
   emit('submit', {
     password: props.managerCredential ? '' : password.value,
     password_manager_credential_id: props.managerCredential?.id ?? null,
+    public_keys: publicKeys.value,
     encrypt_filename: filenameMode.value !== 'plain',
     preserve_extension: filenameMode.value === 'keep_ext',
     compress: compress.value,
     chunk_size: chunkSize.value,
     kdf_profile: strength.value,
-    original: original.value,
+    original: publicOnly.value ? 'keep' : original.value,
     folder_mode: folderMode.value,
     slot_mode: slotMode.value,
     thumbnail: thumbnail.value ? 'auto' : 'none',
@@ -294,6 +302,13 @@ function submit() {
         <label class="flabel" for="e-pass2">{{ i18n.t('encrypt.password_again') }}</label>
         <input id="e-pass2" v-model="password2" type="password" autocomplete="new-password" />
         <div v-if="mismatch" class="ferr">{{ i18n.t('encrypt.password_mismatch') }}</div>
+      </div>
+
+      <div class="field public-key-access">
+        <div class="flabel">{{ i18n.t('file_keys.who_can_open') }}</div>
+        <PublicKeyPicker v-model="publicKeys" />
+        <div class="fhint">{{ i18n.t('file_keys.encrypt_hint') }}</div>
+        <div v-if="publicOnly" class="warnbox">{{ i18n.t('file_keys.keep_original') }}</div>
       </div>
 
       <!-- 高级选项默认收起：密码管理方式、文件名、压缩、缩略图、分块、强度都有
@@ -429,14 +444,14 @@ function submit() {
           <span>{{ i18n.t('encrypt.original_keep') }}</span>
         </label>
         <label class="radio">
-          <input v-model="original" type="radio" value="trash" />
+          <input v-model="original" type="radio" value="trash" :disabled="publicOnly" />
           <span>
             {{ i18n.t('encrypt.original_trash') }}
             <div class="d">{{ i18n.t('encrypt.original_trash_desc') }}</div>
           </span>
         </label>
         <label class="radio">
-          <input v-model="original" type="radio" value="delete" />
+          <input v-model="original" type="radio" value="delete" :disabled="publicOnly" />
           <span>
             {{ i18n.t('encrypt.original_delete') }}
             <div class="d">{{ i18n.t('encrypt.original_delete_desc') }}</div>

@@ -13,28 +13,29 @@ Scripts can distinguish "wrong password" from "corrupt file" — a precision the
 | 2 | Usage error | Misspelled option, or using `--password` |
 | 3 | Wrong password / no matching slot | `decrypt` or `cat` with a bad password |
 | 4 | File corrupt or tampered with | AEAD authentication failure, content hash mismatch |
-| 5 | Unsupported format version | Opening a newer format with an older omy |
+| 5 | Unsupported format version | Opening a newer format with an older omy; opening a folder encrypted with 0.0.1 |
 | 6 | Missing shards | Incomplete shards without `--ignore-missing-shards` |
 | 7 | Insufficient permissions | No rights on the target path |
 | 8 | Cancelled by the user | Declined an interactive confirmation |
 
 ## Measured behaviour
 
-The following comes from actual runs. Note that `verify` and `decrypt` return **different codes** for a wrong password:
+The following comes from actual runs:
 
 | Command | Situation | Exit code |
 |---|---|---|
 | `omy decrypt --password-file wrong.txt f.omy` | Wrong password | **3** |
 | `omy cat --password-file wrong.txt f.omy` | Wrong password | **3** |
-| `omy verify --password-file wrong.txt f.omy` | Wrong password | **4** |
+| `omy verify --password-file wrong.txt f.omy` | Wrong password | **3** |
+| `omy verify --password-file right.txt damaged.omy` | File was altered | **4** |
 | `omy info nosuch.omy` | File missing | 1 |
 | `omy encrypt --password x f.txt` | Plaintext password flag | 2 |
 | `omy verify --password-file right.txt f.omy` | Normal | 0 |
 
-::: warning verify returns 4, not 3, for a wrong password
-`verify` answers the question "is this file intact". It attempts decryption and compares the content hash; with the wrong password it cannot produce the right content, so it reports a verification failure (4), noting in a warning that the real cause was no matching key slot.
+::: tip Checking several files with verify
+The exit code reports the most serious problem: 4 if any file is damaged; 3 if none is damaged but the password is wrong; 1 if a file simply could not be read. For per-file results, see `results` in the `--json` output.
 
-So **the exit code of `verify` is not a reliable way to test whether a password is correct**. Use `decrypt --verify-only`, which returns 3 for a wrong password.
+In version 0.0.1, `verify` also returned 4 for a wrong password.
 :::
 
 ## Exit codes for remote and virtual commands

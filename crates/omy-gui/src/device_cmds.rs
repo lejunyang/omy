@@ -35,22 +35,75 @@ pub fn device_status(devices: State<'_, SharedDevices>) -> DeviceStatus {
 
 /// 打开或创建设备库。
 ///
+/// 设置里填的本机名称在这里生效；开了「自动继续共享」就接着上次的目录共享。
+///
 /// Argon2 派生要几十毫秒，放阻塞线程。
 #[tauri::command]
 pub async fn open_device_store(
+    app: tauri::AppHandle,
     devices: State<'_, SharedDevices>,
+    share: State<'_, SharedShare>,
     password: String,
 ) -> CmdResult<DeviceStatus> {
     if password.is_empty() {
         return Err(CmdError::code("empty_password"));
     }
     let handle: SharedDevices = Arc::clone(&devices);
-    let name = crate::devices::default_device_name();
+    let serve = omy_config::Config::load().map(|c| c.serve).unwrap_or_default();
+    let chosen = serve.device_name.filter(|n| !n.trim().is_empty());
 
-    tauri::async_runtime::spawn_blocking(move || handle.open(password.as_bytes(), &name))
-        .await
-        .map_err(|_| CmdError::code("internal"))?
-        .map_err(CmdError::from)
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let name = chosen.clone().unwrap_or_else(crate::devices::default_device_name);
+        let status = handle.open(password.as_bytes(), &name)?;
+        match chosen {
+            Some(n) => apply_device_name(&handle, &n),
+            None => Ok(status),
+        }
+    })
+    .await
+    .map_err(|_| CmdError::code("internal"))?
+    .map_err(CmdError::from)?;
+
+    if serve.autostart
+        && !share.is_running()
+        && let Some(dir) = serve.last_dir.filter(|d| std::path::Path::new(d).is_dir())
+    {
+        // 共享没开起来不该让「打开设备库」失败，面板上会显示未在共享
+        let _ = begin_share(&app, &share, &devices, dir, 0, true).await;
+    }
+    Ok(status)
+}
+
+/// 开始共享，并让它在手机切到后台后也能继续。
+async fn begin_share(
+    app: &tauri::AppHandle,
+    share: &SharedShare,
+    devices: &SharedDevices,
+    dir: String,
+    port: u16,
+    advertise: bool,
+) -> Result<ShareStatus, DeviceError> {
+    crate::lan::share_start(Arc::clone(share), Arc::clone(devices), dir, port, advertise).await?;
+    let in_background = crate::lan_android::sharing_started(app).await;
+    share.set_foreground_only(!in_background);
+    if !share.is_running() {
+        // 等用户点通知权限的时候共享已经被停掉，刚开的前台服务没人会再去关
+        crate::lan_android::sharing_stopped(app).await;
+    }
+    Ok(share.status())
+}
+
+/// 把设置里的本机名称写进设备库。与现有名称相同就不动，省掉一次存盘。
+///
+/// # Errors
+///
+/// 设备库未打开、名称不合法或存盘失败时返回。
+pub fn apply_device_name(devices: &DeviceSession, name: &str) -> Result<DeviceStatus, DeviceError> {
+    let clean = crate::devices::sanitize_device_name(name);
+    if devices.read(|s| s.device_name() != clean)? {
+        devices.mutate(|s| s.set_device_name(&clean).map_err(|_| DeviceError::BadDeviceName))?;
+    }
+    Ok(devices.status())
 }
 
 /// 关闭设备库（抹掉内存里的身份）。
@@ -71,20 +124,12 @@ pub fn paired_devices(devices: State<'_, SharedDevices>) -> Vec<PairedInfo> {
 /// 提醒放在界面上，这里只做校验。
 #[tauri::command]
 pub fn rename_device(devices: State<'_, SharedDevices>, name: String) -> CmdResult<DeviceStatus> {
-    let clean = crate::devices::sanitize_device_name(&name);
-    devices
-        .mutate(|s| {
-            s.set_device_name(&clean)
-                .map_err(|_| DeviceError::BadDeviceName)
-        })
-        .map_err(CmdError::from)?;
-    Ok(devices.status())
+    apply_device_name(&devices, &name).map_err(CmdError::from)
 }
 
 /// 吊销一台设备的授权。
 ///
-/// 吊销后对方**下次连接**就会被拒绝。已经建立的连接不会中断——
-/// 这一点要在界面上说清楚，否则用户以为点了按钮就立刻断开了。
+/// 立即生效：对方正连着的话，下一个请求就会被拒绝并断开。
 #[tauri::command]
 pub fn revoke_device(
     devices: State<'_, SharedDevices>,
@@ -117,6 +162,7 @@ pub fn revoke_device(
 /// mDNS 浏览是阻塞的（`mdns-sd` 自己管线程），放阻塞线程。
 #[tauri::command]
 pub async fn discover_devices(
+    app: tauri::AppHandle,
     devices: State<'_, SharedDevices>,
     timeout_secs: u64,
 ) -> CmdResult<Vec<DiscoveredDevice>> {
@@ -126,6 +172,7 @@ pub async fn discover_devices(
     let handle: SharedDevices = Arc::clone(&devices);
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::lan_android::search(&app);
         crate::lan::discover(&handle, Duration::from_secs(secs))
     })
     .await
@@ -190,21 +237,22 @@ pub fn pair_cancel(pair: State<'_, SharedPair>) {
 /// **不需要文件密码**：服务端只搬运密文（决策 DEC-16）。
 #[tauri::command]
 pub async fn start_share(
+    app: tauri::AppHandle,
     devices: State<'_, SharedDevices>,
     share: State<'_, SharedShare>,
     dir: String,
     port: u16,
     advertise: bool,
 ) -> CmdResult<ShareStatus> {
-    crate::lan::share_start(
-        Arc::clone(&share),
-        Arc::clone(&devices),
-        dir,
-        port,
-        advertise,
-    )
-    .await
-    .map_err(CmdError::from)
+    let status = begin_share(&app, &share, &devices, dir.clone(), port, advertise)
+        .await
+        .map_err(CmdError::from)?;
+    // 记不住只影响下次自动继续，不影响这次共享
+    let _ = omy_config::Config::update(|c| {
+        c.serve.last_dir = Some(dir.clone());
+        Ok::<(), omy_config::Error>(())
+    });
+    Ok(status)
 }
 
 /// 停止共享。
@@ -212,9 +260,10 @@ pub async fn start_share(
 /// 返回 `Result` 不是因为它会失败，而是 Tauri 的约束：async 命令
 /// 只要带引用参数（这里是 `State`）就必须返回 `Result`。
 #[tauri::command]
-pub async fn stop_share(share: State<'_, SharedShare>) -> CmdResult<ShareStatus> {
-    let task = Arc::clone(&share);
-    Ok(crate::lan::share_stop(&task).await)
+pub async fn stop_share(app: tauri::AppHandle, share: State<'_, SharedShare>) -> CmdResult<ShareStatus> {
+    let status = crate::lan::share_stop(&share).await;
+    crate::lan_android::sharing_stopped(&app).await;
+    Ok(status)
 }
 
 /// 共享服务当前状态。
@@ -246,6 +295,8 @@ mod tests {
             DeviceError::NotOpen,
             DeviceError::NoSuchDevice,
             DeviceError::PairFailed,
+            DeviceError::PinExhausted,
+            DeviceError::PairTimeout,
             DeviceError::ConnectFailed,
             DeviceError::Internal,
         ] {

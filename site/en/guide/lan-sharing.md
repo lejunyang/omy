@@ -20,15 +20,17 @@ Both devices run a command; one waits, the other connects:
 # Device A: wait
 omy share pair --listen
 
-# Device B: connect
-omy share pair 192.168.1.23:9000
+# Device B: connect, then type the code shown on A
+omy share pair 192.168.1.23
 ```
 
-Both then display the same PIN. Confirm they match. The protocol is SPAKE2 and the PIN is a single-use random value, discarded after use.
+Device A shows the pairing code and the address to type. Port 47826 is used by default; if it is taken another one is chosen, and the address shown then includes it. The protocol is SPAKE2 and the code is a single-use random value, discarded after use.
+
+The code is valid for 2 minutes and **is cancelled after 3 wrong attempts**. Connections that never really try to pair, such as a port scan, do not count.
 
 ```bash
-omy share pair --listen --expires-in 30    # authorization expires in 30 days; 0 = never (default)
-omy share pair --listen --pin-file pin.txt # read the PIN from a file instead of typing it
+omy share pair --listen --expires-in 30         # authorization expires in 30 days; 0 = never (default)
+omy share pair 192.168.1.23 --pin-file pin.txt  # read the code from a file instead of typing it
 ```
 
 ::: tip Why the PIN has its own flag
@@ -50,6 +52,8 @@ omy share serve --no-advertise ~/Vault           # no mDNS; peer enters the addr
 omy share serve --local-only ~/Vault             # loopback only, for self-testing
 omy share serve --max-connections 4 ~/Vault      # cap concurrency
 ```
+
+Stopping with Ctrl-C disconnects devices that are still connected.
 
 ## Discovering and connecting
 
@@ -77,6 +81,8 @@ omy share devices revoke <fingerprint>
 omy share devices purge             # clear expired authorizations
 ```
 
+There is no need to restart a running share: revoking, purging and new pairings take effect within a few seconds, and a revoked device that is connected gets disconnected.
+
 The device store is encrypted and needs a device store password (unrelated to file passwords). `--store` picks the store path; `--password-file` / `--password-env` / `--password-stdin` supply the password.
 
 ## How the transport is protected
@@ -95,5 +101,15 @@ The `spake2` crate states that it is **unaudited by third parties and may not be
 ## In the graphical interface
 
 Device discovery, pairing and browsing remote files are all wired into the GUI. Remote files preview and play directly — playback requests become Range requests against the remote, fetching only the chunks needed.
+
+To pair for the first time, open the device panel on one device and choose "Show pairing code". On the other choose "Enter their pairing code" and type the address and code shown. Neither side needs to be sharing yet.
+
+Stopping a share and revoking a device take effect immediately, and connected devices are cut off. Locking the app does not stop sharing: sharing only moves ciphertext and needs no keys.
+
+While you browse another device, a dropped connection is re-established automatically. If the other side has revoked access, you are told to pair again.
+
+On Android an ongoing notification is shown while you share, and other devices can still connect and download after you switch apps or turn the screen off. The first share asks for the notification permission; sharing works without it, you just do not see the notification. The phone does not go into deep sleep while sharing, which uses more battery, so stop when you are done. Swiping omy away from the recent apps screen also stops sharing.
+
+In Settings you can change this device's name, and have omy resume sharing the last folder once the device store is opened.
 
 Remote content is **read only**; the interface offers no encryption, deletion or password changes against remote files.

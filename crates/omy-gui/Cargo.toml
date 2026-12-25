@@ -67,9 +67,12 @@ dirs.workspace = true
 # 配对与共享要在后台等待，需要异步运行时。
 # 版本必须与 omy-net 一致，否则 runtime 类型不兼容
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 # 设备库密码留在会话里以免反复询问，Drop 时必须抹掉
 zeroize = { workspace = true }
 uuid = { workspace = true }
+# 所有平台共用官方 HTTPS 边界，不能由系统命令接受任意协议或本地路径。
+url = "2.5"
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
@@ -84,6 +87,11 @@ panic                   = "warn"
 expect_used             = "warn"
 todo                    = "warn"
 unimplemented           = "warn"
+
+[target.'cfg(windows)'.dependencies]
+# 原生 ShellExecute 按 HTTPS 关联调度并请求显示；不把复杂链接交给 Explorer 或命令字符串。
+# 仅 Rust 可调用，启动前严格校验官方域名，不开放通用 URL/路径启动权限。
+opener = "=0.9.0"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # 「移到回收站」：原生回收站 API 的跨平台封装。

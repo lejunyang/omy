@@ -73,9 +73,17 @@ export function tn(key: string, count: number, params?: I18nParams): string {
   return withSuffix === `${key}${suffix}` ? t(key, merged) : withSuffix;
 }
 
-/** 翻译后端返回的错误码。 */
+/** 翻译后端返回的错误码。`fallback` 是文案本身，不是键名。
+ *
+ * 有一部分错误码的文案写在界面文案的 `errors` 段里，两处都要找，否则它们只会
+ * 显示成笼统的「内部错误」。 */
 export function te(code?: string, fallback?: string): string {
-  if (typeof code === 'string' && errors.value[code]) return errors.value[code];
+  if (code) {
+    if (errors.value[code]) return errors.value[code];
+    const key = `errors.${code}`;
+    const text = t(key);
+    if (text !== key) return text;
+  }
   return fallback || errors.value.internal || code || '';
 }
 

@@ -14,6 +14,8 @@ use rand_core::RngCore as _;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// omy 密钥条目使用的 URL 命名空间。
 ///
@@ -121,8 +123,13 @@ pub trait Transport: Send {
 pub struct ProxyTransport {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    /// 读线程收到的消息。管道不能带时限地读，所以在另一个线程里读，这边限时等。
+    replies: mpsc::Receiver<Result<Value>>,
 }
+
+/// 一个请求最多等多久。关联和取密码都要用户在 KeePassXC 里点确认，所以给得宽；
+/// 没有上限的话，那个窗口被别的窗口挡住时这边会一直转圈，也没法取消。
+const REPLY_LIMIT: Duration = Duration::from_secs(120);
 
 impl ProxyTransport {
     /// 启动指定的 `keepassxc-proxy`。
@@ -149,15 +156,36 @@ impl ProxyTransport {
             .stdin
             .take()
             .ok_or_else(|| Error::Transport(String::from("keepassxc-proxy 没有 stdin")))?;
-        let stdout = child
+        let mut stdout: ChildStdout = child
             .stdout
             .take()
             .ok_or_else(|| Error::Transport(String::from("keepassxc-proxy 没有 stdout")))?;
+        let (tx, replies) = mpsc::channel();
+        std::thread::spawn(move || {
+            // 出错（含 proxy 退出）后不可能再有完整的消息，读完就结束
+            loop {
+                let message = read_native_message(&mut stdout);
+                let done = message.is_err();
+                if tx.send(message).is_err() || done {
+                    break;
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout,
+            replies,
         })
+    }
+
+    /// 结束我们启动的这个子进程，不碰用户正在运行的 `KeePassXC` 主程序。
+    fn close(&mut self) {
+        // 先关 stdin，让 proxy 自己因 EOF 退出
+        let _ = self.stdin.take();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     fn write_frame(&mut self, value: &Value) -> Result<()> {
@@ -167,10 +195,35 @@ impl ProxyTransport {
             .ok_or_else(|| Error::Transport(String::from("keepassxc-proxy 已关闭")))?;
         write_native_message(stdin, value)
     }
+}
 
-    fn read_frame(&mut self) -> Result<Value> {
-        read_native_message(&mut self.stdout)
+/// 在 `limit` 内等到 `want` 的响应。
+fn wait_reply(replies: &mpsc::Receiver<Result<Value>>, want: &str, limit: Duration) -> Result<Value> {
+    let deadline = Instant::now() + limit;
+    // KeePassXC 可能在响应前插入 database-locked/unlocked 事件。串行客户端
+    // 只需跳过这两种事件；其它 action 串台必须拒绝，不能把旧响应配给新请求。
+    for _ in 0..4 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let response = replies.recv_timeout(left).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => Error::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected => {
+                Error::Transport(String::from("keepassxc-proxy 已退出"))
+            }
+        })??;
+        let action = string_field(&response, "action")?;
+        if action == EVENT_DATABASE_LOCKED || action == EVENT_DATABASE_UNLOCKED {
+            continue;
+        }
+        if action != want {
+            return Err(Error::Protocol(format!(
+                "响应 action 不匹配：请求 {want}，收到 {action}"
+            )));
+        }
+        return Ok(response);
     }
+    Err(Error::Protocol(String::from(
+        "状态事件过多，未收到请求响应",
+    )))
 }
 
 fn write_native_message(writer: &mut impl std::io::Write, value: &Value) -> Result<()> {
@@ -211,36 +264,18 @@ impl Transport for ProxyTransport {
     fn exchange(&mut self, request: &Value) -> Result<Value> {
         let want = string_field(request, "action")?;
         self.write_frame(request)?;
-        // KeePassXC 可能在响应前插入 database-locked/unlocked 事件。串行客户端
-        // 只需跳过这两种事件；其它 action 串台必须拒绝，不能把旧响应配给新请求。
-        for _ in 0..4 {
-            let response = self.read_frame()?;
-            let action = string_field(&response, "action")?;
-            if action == EVENT_DATABASE_LOCKED || action == EVENT_DATABASE_UNLOCKED {
-                continue;
-            }
-            if action != want {
-                return Err(Error::Protocol(format!(
-                    "响应 action 不匹配：请求 {want}，收到 {action}"
-                )));
-            }
-            return Ok(response);
+        let reply = wait_reply(&self.replies, want, REPLY_LIMIT);
+        if matches!(reply, Err(Error::TimedOut)) {
+            // 迟到的回应会被当成下一个请求的，所以这条连接不能再用
+            self.close();
         }
-        Err(Error::Protocol(String::from(
-            "状态事件过多，未收到请求响应",
-        )))
+        reply
     }
 }
 
 impl Drop for ProxyTransport {
     fn drop(&mut self) {
-        // 先关 stdin，让 proxy 自己因 EOF 退出；若它没有及时退出，只结束我们
-        // 启动的这个子进程，不碰用户正在运行的 KeePassXC 主程序。
-        let _ = self.stdin.take();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.close();
     }
 }
 
@@ -796,6 +831,27 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| Error::Transport(String::from("没有测试响应")))
         }
+    }
+
+    /// 没人处理确认窗口时，等到时限就放弃；proxy 退出则立刻报错。
+    ///
+    /// 不这样会怎样：窗口被挡在后面，omy 这边一直转圈，只能强行结束应用。
+    #[test]
+    fn waiting_for_a_reply_ends() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(json!({ "action": EVENT_DATABASE_UNLOCKED }))).expect("状态事件");
+        let limit = Duration::from_millis(50);
+        assert!(matches!(wait_reply(&rx, "associate", limit), Err(Error::TimedOut)));
+
+        tx.send(Ok(json!({ "action": EVENT_DATABASE_UNLOCKED }))).expect("状态事件");
+        tx.send(Ok(json!({ "action": "associate" }))).expect("回应");
+        assert!(wait_reply(&rx, "associate", limit).is_ok(), "状态事件要跳过");
+
+        drop(tx);
+        let started = Instant::now();
+        let r = wait_reply(&rx, "associate", Duration::from_secs(60));
+        assert!(matches!(r, Err(Error::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

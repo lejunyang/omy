@@ -31,6 +31,7 @@ const makeConfig = () => ({
 });
 
 vi.mock('../api', () => ({
+  fileKeyList: vi.fn(async () => []),
   configGet: vi.fn(async () => makeConfig()),
   configPaths: vi.fn(async () => ({ config: '', cache: '', data: '', log: '', portable: false })),
   telegramSystemProxy: h.systemProxy,

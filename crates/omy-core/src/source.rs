@@ -339,56 +339,163 @@ pub fn decrypt_to_sink<S: BlockSource + ?Sized>(
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     mut progress: Option<crate::payload::ProgressFn<'_>>,
 ) -> Result<u64> {
-    use blake2::digest::{Digest, consts::U32};
-
     let total = opened.header.plaintext_size;
-    let chunk = u64::from(opened.header.chunk_size).max(1);
-    // 窗口取块大小的整数倍：跨块边界的窗口会让同一块被解密两次
-    let window = crate::unpack::STREAM_WINDOW
-        .checked_div(chunk)
-        .unwrap_or(1)
-        .max(1)
-        .saturating_mul(chunk);
-    let index: Option<Vec<CompressionIndexEntry>> =
-        if src.header().has_flag(crate::header::flags::COMPRESSED) {
-            Some(opened.compression_index()?)
-        } else {
-            None
-        };
-    let mut hasher = blake2::Blake2b::<U32>::new();
-    let mut done = 0u64;
-    while done < total {
-        let n = total.saturating_sub(done).min(window);
-        let plain = read_range(
-            src.header(),
-            opened.payload_key(),
-            index.as_deref(),
-            done,
+    let mut reader = PlaintextReader::new(src, opened)?;
+    while reader.fill()? {
+        sink(&reader.window)?;
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(reader.done, total);
+        }
+    }
+    reader.finish()
+}
+
+/// 按窗口解密，以 [`Read`] 的形式往外给明文，内存占用与文件大小无关。
+///
+/// 供「边解边重新加密」使用：加密那边要一个读端来拉，[`decrypt_to_sink`] 是往外推，
+/// 两者共用这里的窗口与校验。读完之后必须调用 [`Self::finish`]，它才校验内容哈希。
+#[derive(Debug)]
+pub struct PlaintextReader<'a, S: BlockSource + ?Sized> {
+    src: &'a S,
+    opened: &'a OpenedFile,
+    index: Option<Vec<CompressionIndexEntry>>,
+    /// 每次解密的明文长度，块大小的整数倍：跨块边界的窗口会让同一块被解密两次。
+    step: u64,
+    window: Vec<u8>,
+    /// `window` 里已经被 `read` 取走的字节数。
+    taken: usize,
+    /// 已经解密出来的明文总长。
+    done: u64,
+    hasher: blake2::Blake2b<blake2::digest::consts::U32>,
+}
+
+impl<'a, S: BlockSource + ?Sized> PlaintextReader<'a, S> {
+    /// 从头开始读整个明文。
+    ///
+    /// # Errors
+    ///
+    /// 压缩索引打不开时返回。
+    pub fn new(src: &'a S, opened: &'a OpenedFile) -> Result<Self> {
+        let chunk = u64::from(opened.header.chunk_size).max(1);
+        let index = src
+            .header()
+            .has_flag(crate::header::flags::COMPRESSED)
+            .then(|| opened.compression_index())
+            .transpose()?;
+        Ok(Self {
+            src,
+            opened,
+            index,
+            step: crate::unpack::STREAM_WINDOW
+                .checked_div(chunk)
+                .unwrap_or(1)
+                .max(1)
+                .saturating_mul(chunk),
+            window: Vec::new(),
+            taken: 0,
+            done: 0,
+            hasher: blake2::digest::Digest::new(),
+        })
+    }
+
+    /// 解出下一个窗口，已经到末尾时返回 `false`。
+    fn fill(&mut self) -> Result<bool> {
+        let n = self.opened.header.plaintext_size.saturating_sub(self.done).min(self.step);
+        self.window.clear();
+        self.taken = 0;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.window = read_range(
+            self.src.header(),
+            self.opened.payload_key(),
+            self.index.as_deref(),
+            self.done,
             n,
-            |ct_off, ct_len| src.read_ct(ct_off, ct_len),
+            |ct_off, ct_len| self.src.read_ct(ct_off, ct_len),
         )?;
-        if plain.len() as u64 != n {
+        if self.window.len() as u64 != n {
             return Err(Error::Truncated {
                 context: "payload",
                 need: usize::try_from(n).unwrap_or(usize::MAX),
-                got: plain.len(),
+                got: self.window.len(),
             });
         }
-        hasher.update(&plain);
-        sink(&plain)?;
-        done = done.saturating_add(n);
-        if let Some(cb) = progress.as_deref_mut() {
-            cb(done, total);
-        }
+        blake2::digest::Digest::update(&mut self.hasher, &self.window);
+        self.done = self.done.saturating_add(n);
+        Ok(true)
     }
-    if let Ok(expected) = opened.stored_content_hash() {
+
+    /// 校验头部记录的内容哈希，返回明文总长。没有读到末尾也算不匹配。
+    ///
+    /// # Errors
+    ///
+    /// 哈希不匹配时返回 [`Error::ContentHashMismatch`]，调用方必须丢弃产物。
+    pub fn finish(self) -> Result<u64> {
         use subtle::ConstantTimeEq;
-        let actual: [u8; 32] = hasher.finalize().into();
-        if !bool::from(actual.ct_eq(&expected)) {
-            return Err(Error::ContentHashMismatch);
+        if let Ok(expected) = self.opened.stored_content_hash() {
+            let actual: [u8; 32] = blake2::digest::Digest::finalize(self.hasher).into();
+            if !bool::from(actual.ct_eq(&expected)) {
+                return Err(Error::ContentHashMismatch);
+            }
         }
+        Ok(self.done)
     }
-    Ok(done)
+}
+
+impl<S: BlockSource + ?Sized> Read for PlaintextReader<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.taken >= self.window.len() && !self.fill().map_err(std::io::Error::other)? {
+            return Ok(0);
+        }
+        let rest = self.window.get(self.taken..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+        if let (Some(dst), Some(from)) = (buf.get_mut(..n), rest.get(..n)) {
+            dst.copy_from_slice(from);
+        }
+        self.taken = self.taken.saturating_add(n);
+        Ok(n)
+    }
+}
+
+/// 尽量多地还原一个残缺的文件：读不出来的块用零字节填上，返回这些明文区间。
+///
+/// 填零而不是跳过：后面内容的位置不能变，视频容器的索引、数据库的页都是按
+/// 偏移找数据的。残缺的内容必然对不上内容哈希，所以这里不校验它；每一块仍各自
+/// 经过认证，写出来的非零内容都是可信的。
+///
+/// # Errors
+///
+/// `sink` 报错，或压缩索引打不开时返回。
+pub fn decrypt_salvage<S: BlockSource + ?Sized>(
+    src: &S,
+    opened: &OpenedFile,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<Vec<(u64, u64)>> {
+    let total = opened.header.plaintext_size;
+    let chunk = u64::from(opened.header.chunk_size).max(1);
+    let mut lost: Vec<(u64, u64)> = Vec::new();
+    let mut done = 0u64;
+    while done < total {
+        let n = total.saturating_sub(done).min(chunk);
+        let plain = read_source_range(src, opened, done, n)
+            .ok()
+            .filter(|b| b.len() as u64 == n);
+        match plain {
+            Some(b) => sink(&b)?,
+            None => {
+                sink(&vec![0u8; usize::try_from(n).unwrap_or(0)])?;
+                match lost.last_mut() {
+                    Some((at, len)) if at.saturating_add(*len) == done => {
+                        *len = len.saturating_add(n);
+                    }
+                    _ => lost.push((done, n)),
+                }
+            }
+        }
+        done = done.saturating_add(n);
+    }
+    Ok(lost)
 }
 
 #[cfg(test)]

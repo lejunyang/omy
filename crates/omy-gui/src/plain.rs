@@ -227,7 +227,7 @@ fn open_path(
             .file_name()
             .and_then(|v| v.to_str())
             .unwrap_or_default();
-        let (_, mime) = crate::mime::by_extension(name);
+        let (_, mime) = crate::mime::by_name(name, path.metadata().ok().map(|m| m.len()));
         let extension = crate::mime::extension_of(name);
         crate::external_edit::open_local(
             app,

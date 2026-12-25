@@ -571,3 +571,100 @@ fn failed_removal_stays_listed_so_it_can_be_retried() {
     assert_eq!(opens_everything(&root, &mate), (false, false));
     let _ = std::fs::remove_dir_all(&work);
 }
+
+fn files_of(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(root).expect("遍历").flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_of(&p));
+        } else if p.extension().is_some_and(|x| x == "omy") {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 把密文正文里的一个字节翻转，头部不动——能打开、但内容校验过不去。
+fn corrupt_payload(p: &Path) {
+    let mut b = std::fs::read(p).expect("读");
+    let last = b.len().saturating_sub(1);
+    if let Some(x) = b.get_mut(last) {
+        *x ^= 1;
+    }
+    std::fs::write(p, b).expect("写");
+}
+
+#[test]
+fn one_damaged_file_does_not_stop_the_rest() {
+    // 遇到坏文件就中止的话，排在它后面的几万个好文件都拿不出来，用户看到
+    // 「还原失败」只会以为整棵树都坏了。
+    let work = tmp("damaged");
+    let src = work.join("src");
+    make_src(&src);
+    let cipher = CipherId::ChaCha20Poly1305;
+    let root = encrypt_tree(&src, &work.join("enc"), &[kek("pw")], &SALT, &opts(None), None).expect("加密").root;
+    let bad = files_of(&root).into_iter().next().expect("至少一个文件");
+    corrupt_payload(&bad);
+
+    let rep = omy_core::tree::decrypt_tree(&root, &work.join("out"), &[kek("pw")], &SALT, cipher, None).expect("整体不该失败");
+    assert_eq!(rep.files, 1, "没坏的那个必须还原出来");
+    assert_eq!(rep.failed.iter().map(|f| &f.0).collect::<Vec<_>>(), [&bad], "坏的必须点名");
+    let written = std::fs::read_dir(&rep.root).expect("读").count() + std::fs::read_dir(rep.root.join("子目录")).expect("读").count();
+    assert_eq!(written, 2, "坏文件不能留下半成品或临时文件：只该有子目录与那一个好文件");
+}
+
+#[test]
+fn verifying_a_tree_writes_nothing() {
+    // 密文常放在网盘同步目录里。校验时把明文写到旁边再删，那几秒里就已经
+    // 被同步走了。
+    let work = tmp("verify");
+    let src = work.join("src");
+    make_src(&src);
+    let cipher = CipherId::ChaCha20Poly1305;
+    let enc = work.join("enc");
+    let root = encrypt_tree(&src, &enc, &[kek("pw")], &SALT, &opts(None), None).expect("加密").root;
+    std::fs::remove_dir_all(&src).expect("删原件，之后出现的明文都是校验写的");
+
+    let rep = omy_core::tree::verify_tree_with_keys(&root, &[kek("pw")], &[], &SALT, cipher).expect("校验");
+    assert_eq!((rep.files, rep.dirs, rep.failed.len()), (2, 2, 0));
+    assert_eq!(std::fs::read_dir(&enc).expect("读").count(), 1, "密文旁边不能多出东西");
+
+    corrupt_payload(files_of(&root).first().expect("文件"));
+    let rep = omy_core::tree::verify_tree_with_keys(&root, &[kek("pw")], &[], &SALT, cipher).expect("校验");
+    assert_eq!(rep.failed.len(), 1, "坏文件必须查得出来，否则「校验通过」没有意义");
+}
+
+#[test]
+fn rotating_the_outer_tree_keeps_a_nested_tree_readable() {
+    // 加密文件夹里又放着一个单独加密的文件夹。它有自己的目录密钥，轮换外层时
+    // 若换成外层的，内层的目录名就永远解不开了——文件内容还在，名字没了。
+    let work = tmp("nested");
+    let src = work.join("src");
+    make_src(&src);
+    let cipher = CipherId::ChaCha20Poly1305;
+    let k = || kek("pw");
+    let outer = encrypt_tree(&src, &work.join("enc"), &[k()], &SALT, &opts(None), None).expect("外层").root;
+    let inner_src = work.join("内层");
+    make_src(&inner_src);
+    encrypt_tree(&inner_src, &outer, &[k()], &SALT, &opts(None), None).expect("内层");
+
+    let params = omy_core::tree::RekeyParams {
+        vault_salt: &SALT,
+        cipher,
+        rotate: true,
+        others: OtherSlots::Carry,
+        newcomer: SlotKind::Vault,
+    };
+    let rep = omy_core::tree::rekey_tree_with_progress(&outer, &[k()], &[kek("new")], params, None).expect("轮换");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+
+    let inner = std::fs::read_dir(&outer)
+        .expect("读")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .find_map(|p| omy_core::tree::decrypt_tree(&p, &work.join("inner-out"), &[kek("new")], &SALT, cipher, None).ok().filter(|r| r.root.ends_with("内层")))
+        .expect("内层的目录名必须仍能用新密码解开");
+    assert_eq!((inner.files, inner.failed.len()), (2, 0));
+}

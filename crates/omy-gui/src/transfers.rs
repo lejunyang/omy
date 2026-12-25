@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::Emitter as _;
+use tauri::{Emitter as _, Manager as _};
 
 /// 任务表变化时推送的事件名。
 ///
@@ -87,7 +87,7 @@ pub fn code_retryable(code: &str) -> bool {
     !matches!(
         code,
         // 空间不足：重试前得先腾地方，点重试只会立刻再满
-        "remote_disk_full"
+        "remote_disk_full" | "remote_cache_full"
         // 认证 / 权限：session 失效或没权限，重试改变不了
         | "remote_unauthorized"
         | "remote_forbidden"
@@ -95,11 +95,12 @@ pub fn code_retryable(code: &str) -> bool {
         | "remote_not_found"
         | "remote_unsupported"
         // 目标端无法清理不完整对象：再次重试可能覆盖或制造重复，必须先人工处理
+        | "feishu_uncertain" | "feishu_token_type" | "feishu_permission_required"
         | "remote_copy_residue"
         | "tg_cdn_unsupported"
         | "tg_broadcast_no_messages"
         | "tg_advanced_invalid" | "tg_advanced_target" | "tg_forward_protected"
-        | "tg_forward_uncertain" | "remote_readonly" | "target_exists" | "virtual_locked" | "virtual_no_target"
+        | "tg_forward_uncertain" | "remote_readonly" | "target_exists" | "remote_too_large" | "virtual_locked" | "virtual_no_target"
     )
 }
 
@@ -188,6 +189,41 @@ impl TaskHandle {
     }
 }
 
+/// 把一个长任务的进度、暂停、取消与限流等待接到任务表上。
+///
+/// 下载、永久保留、复制都用这一个：各写一份回调时，加了限流等待的只会是其中一处。
+pub struct TaskProgress {
+    app: tauri::AppHandle,
+    xfer: Arc<Transfers>,
+    handle: Arc<TaskHandle>,
+}
+
+impl TaskProgress {
+    /// 为 `handle` 这条任务报进度。
+    #[must_use]
+    pub fn new(app: &tauri::AppHandle, xfer: &Arc<Transfers>, handle: &Arc<TaskHandle>) -> Self {
+        Self { app: app.clone(), xfer: Arc::clone(xfer), handle: Arc::clone(handle) }
+    }
+}
+
+impl omy_remote::source::Progress for TaskProgress {
+    fn advance(&mut self, done: u64) -> bool {
+        self.xfer.set_limited(&self.app, self.handle.id(), None);
+        self.handle.set_done(done);
+        self.xfer.tick(&self.app, &self.handle);
+        while self.handle.is_paused() && !self.handle.is_canceled() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        !self.handle.is_canceled()
+    }
+
+    fn limited(&mut self, left: std::time::Duration) -> bool {
+        self.xfer.set_limited(&self.app, self.handle.id(), Some(left));
+        std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
+        !self.handle.is_canceled()
+    }
+}
+
 /// 任务表。
 #[derive(Debug, Default)]
 pub struct Transfers {
@@ -196,6 +232,54 @@ pub struct Transfers {
     handles: Mutex<Vec<Arc<TaskHandle>>>,
     // 子任务可能先完成，扫描是否结束不能从子任务数量猜，否则总任务过早 Done。
     scanning: Mutex<std::collections::BTreeSet<u64>>,
+    /// 没列完就中断了的批次。找到的全部成功也不能算完成，还有没找到的。
+    interrupted: Mutex<std::collections::BTreeSet<u64>>,
+    pacer: Mutex<Pacer>,
+}
+
+/// 两次通知界面之间至少隔多久。
+const NOTIFY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 把密集的变化合并成每 [`NOTIFY_GAP`] 最多一次通知。
+///
+/// 每次通知都要把整张表发给界面。几千个任务的批次里，每个任务开始、结束、进度各
+/// 一次，开销按平方增长，界面会卡住好几秒。
+#[derive(Debug, Default)]
+struct Pacer {
+    last: Option<std::time::Instant>,
+    /// 已经约好了补一次。最后一次变化一定要送到，否则进度停在 99%。
+    scheduled: bool,
+}
+
+/// 现在该不该通知。
+#[derive(Debug, PartialEq, Eq)]
+enum Pace {
+    Now,
+    /// 等这么久再补一次。
+    After(std::time::Duration),
+    /// 已经约好了，什么都不用做。
+    Covered,
+}
+
+impl Pacer {
+    fn ask(&mut self, now: std::time::Instant) -> Pace {
+        if self.scheduled {
+            return Pace::Covered;
+        }
+        let since = self.last.map_or(NOTIFY_GAP, |t| now.saturating_duration_since(t));
+        if since >= NOTIFY_GAP {
+            self.last = Some(now);
+            return Pace::Now;
+        }
+        self.scheduled = true;
+        Pace::After(NOTIFY_GAP.saturating_sub(since))
+    }
+
+    /// 补的那一次要发出去了。
+    fn fire(&mut self, now: std::time::Instant) {
+        self.scheduled = false;
+        self.last = Some(now);
+    }
 }
 
 impl Transfers {
@@ -367,57 +451,62 @@ impl Transfers {
         self.refresh_group(app, parent_id);
     }
 
+    /// 没列完就中断了：已经找到的照样执行，总任务最后记成没做完。
+    pub fn interrupt_group_scan(&self, app: &tauri::AppHandle, parent_id: u64) {
+        if let Ok(mut interrupted) = self.interrupted.lock() { interrupted.insert(parent_id); }
+        self.finish_group_scan(app, parent_id);
+    }
+
     /// 按子任务实时汇总父任务状态与进度。
     pub fn refresh_group(&self, app: &tauri::AppHandle, parent_id: u64) {
-        self.refresh_group_state(parent_id);
-        let terminal = self.list().iter().find(|t| t.id == parent_id).is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::Failed { .. } | TaskState::Canceled));
-        if terminal && let Ok(mut handles) = self.handles.lock() { handles.retain(|h| h.id != parent_id); }
+        if self.refresh_group_state(parent_id)
+            && let Ok(mut handles) = self.handles.lock()
+        {
+            handles.retain(|h| h.id != parent_id);
+        }
         self.notify(app);
     }
 
-    fn refresh_group_state(&self, parent_id: u64) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            let children: Vec<Task> = tasks
-                .iter()
-                .filter(|task| task.parent_id == Some(parent_id))
-                .cloned()
-                .collect();
-            if let Some(parent) = tasks.iter_mut().find(|task| task.id == parent_id) {
-                parent.total = children.len() as u64;
-                parent.done = children
-                    .iter()
-                    .filter(|task| matches!(task.state, TaskState::Done))
-                    .count() as u64;
-                let has_active = children.iter().any(|task| {
-                    matches!(
-                        task.state,
-                        TaskState::Running | TaskState::Waiting { .. } | TaskState::Paused
-                    )
-                });
-                let scanning = self.scanning.lock().is_ok_and(|s| s.contains(&parent_id));
-                let has_failed = children
-                    .iter()
-                    .any(|task| matches!(task.state, TaskState::Failed { .. }));
-                let has_canceled = children
-                    .iter()
-                    .any(|task| matches!(task.state, TaskState::Canceled));
-                parent.state = if matches!(parent.state, TaskState::Canceled | TaskState::Paused)
-                    || (scanning && matches!(parent.state, TaskState::Failed { .. })) {
-                    parent.state.clone()
-                } else if has_active || scanning {
-                    TaskState::Running
-                } else if has_failed {
-                    TaskState::Failed {
-                        code: String::from("remote_batch_partial"),
-                        retryable: children.iter().any(|t| matches!(t.state, TaskState::Failed { retryable: true, .. })),
-                    }
-                } else if has_canceled && parent.done == 0 {
-                    TaskState::Canceled
-                } else {
-                    TaskState::Done
-                };
+    /// [`Self::refresh_group`] 的状态部分，返回父任务是否已经结束。
+    ///
+    /// 每个子任务每次变化都会走到这里，只数数，不复制任务。
+    fn refresh_group_state(&self, parent_id: u64) -> bool {
+        let Ok(mut tasks) = self.tasks.lock() else { return false };
+        let (mut total, mut done, mut active, mut failed, mut retryable, mut canceled) =
+            (0u64, 0u64, false, false, false, false);
+        for task in tasks.iter().filter(|task| task.parent_id == Some(parent_id)) {
+            total = total.saturating_add(1);
+            match &task.state {
+                TaskState::Done => done = done.saturating_add(1),
+                TaskState::Running | TaskState::Waiting { .. } | TaskState::Paused => active = true,
+                TaskState::Failed { retryable: again, .. } => {
+                    failed = true;
+                    retryable |= *again;
+                }
+                TaskState::Canceled => canceled = true,
             }
         }
+        let scanning = self.scanning.lock().is_ok_and(|s| s.contains(&parent_id));
+        let interrupted = self.interrupted.lock().is_ok_and(|s| s.contains(&parent_id));
+        let Some(parent) = tasks.iter_mut().find(|task| task.id == parent_id) else { return false };
+        parent.total = total;
+        parent.done = done;
+        let keep = matches!(parent.state, TaskState::Canceled | TaskState::Paused)
+            || (scanning && matches!(parent.state, TaskState::Failed { .. }));
+        if !keep {
+            parent.state = if active || scanning {
+                TaskState::Running
+            } else if failed {
+                TaskState::Failed { code: String::from("remote_batch_partial"), retryable }
+            } else if interrupted {
+                TaskState::Failed { code: String::from("remote_scan_interrupted"), retryable: false }
+            } else if canceled && done == 0 {
+                TaskState::Canceled
+            } else {
+                TaskState::Done
+            };
+        }
+        matches!(parent.state, TaskState::Done | TaskState::Failed { .. } | TaskState::Canceled)
     }
 
     /// 把任务标成等待/运行。批量任务在等待并发额度时使用。
@@ -433,6 +522,72 @@ impl Transfers {
             };
         }
         self.notify(app);
+    }
+
+    /// 执行 `step`；被限流时显示倒计时，时间到了自动再做一次。
+    ///
+    /// 被限流的请求服务端没有执行，重做是安全的。不等的话，一批任务里后面每一个
+    /// 都会接着去撞，整批连环失败，限制也越来越久。
+    ///
+    /// `cooldown` 答「还要等多久」。答不上来就按普通失败处理，不猜时间。
+    pub async fn through_limits<T, F>(
+        &self,
+        app: &tauri::AppHandle,
+        handle: &TaskHandle,
+        cooldown: impl Fn() -> Option<std::time::Duration>,
+        mut step: impl FnMut() -> F,
+    ) -> crate::commands::CmdResult<T>
+    where
+        F: Future<Output = crate::commands::CmdResult<T>>,
+    {
+        loop {
+            let e = match step().await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            if e.code != "remote_rate_limited" || cooldown().is_none() {
+                return Err(e);
+            }
+            while let Some(left) = cooldown().filter(|_| !handle.is_canceled()) {
+                self.set_limited(app, handle.id(), Some(left));
+                tokio::time::sleep(left.min(std::time::Duration::from_millis(500))).await;
+            }
+            self.set_limited(app, handle.id(), None);
+            while handle.is_paused() && !handle.is_canceled() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if handle.is_canceled() {
+                return Err(e);
+            }
+        }
+    }
+
+    /// 标出任务在等限流结束，`None` 表示已经恢复。
+    ///
+    /// 只在倒计时的秒数变了才通知界面：执行体一秒会来问好几次。
+    pub fn set_limited(&self, app: &tauri::AppHandle, id: u64, left: Option<std::time::Duration>) {
+        if self.mark_limited(id, left) {
+            self.notify(app);
+        }
+    }
+
+    /// [`Self::set_limited`] 的状态部分，返回有没有变化。
+    fn mark_limited(&self, id: u64, left: Option<std::time::Duration>) -> bool {
+        let Ok(mut tasks) = self.tasks.lock() else { return false };
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else { return false };
+        let next = match (&task.state, left) {
+            // 向上取整：显示「还要 0 秒」却不动，看着像卡住了
+            (TaskState::Running | TaskState::Waiting { .. }, Some(left)) => TaskState::Waiting {
+                until_secs: Some(left.as_millis().div_ceil(1000).try_into().unwrap_or(u64::MAX)),
+            },
+            // 只收回限流造成的等待；排队中的任务不是我们该动的
+            (TaskState::Waiting { until_secs: Some(_) }, None) => TaskState::Running,
+            // 用户暂停、取消的，以他的操作为准
+            _ => return false,
+        };
+        let changed = task.state != next;
+        task.state = next;
+        changed
     }
 
     /// 暂停或继续单条任务。继续后执行体从已缓存分块处接着跑。
@@ -580,7 +735,11 @@ impl Transfers {
                 keep
             });
         }
-        if let Ok(mut scanning) = self.scanning.lock() { for id in &removed { scanning.remove(id); } }
+        for marks in [&self.scanning, &self.interrupted] {
+            if let Ok(mut marks) = marks.lock() {
+                marks.retain(|id| !removed.contains(id));
+            }
+        }
         self.notify(app);
         removed
     }
@@ -595,14 +754,126 @@ impl Transfers {
         })
     }
 
+    /// 告诉界面表变了，密集时合并，见 [`Pacer`]。
     fn notify(&self, app: &tauri::AppHandle) {
-        let _ = app.emit(TRANSFER_EVENT, self.list());
+        let pace = self.pacer.lock().map_or(Pace::Now, |mut p| p.ask(std::time::Instant::now()));
+        match pace {
+            Pace::Covered => {}
+            Pace::Now => {
+                let _ = app.emit(TRANSFER_EVENT, self.list());
+            }
+            Pace::After(wait) => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let Some(me) = app.try_state::<Arc<Self>>() else { return };
+                    // 先记下「已发」再取表：反过来的话，取表之后、记下之前的那次变化
+                    // 会以为有人替它发，结果谁也没发
+                    if let Ok(mut p) = me.pacer.lock() {
+                        p.fire(std::time::Instant::now());
+                    }
+                    let _ = app.emit(TRANSFER_EVENT, me.list());
+                });
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 密集的变化合并成一次，但最后一次一定送到。
+    ///
+    /// 不这样会怎样：几千个文件的批次把界面卡住好几秒；只合并不补发的话，进度会
+    /// 停在 99% 不动。
+    #[test]
+    fn notifications_are_paced_but_the_last_one_arrives() {
+        let mut p = Pacer::default();
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(p.ask(at(0)), Pace::Now);
+        assert_eq!(p.ask(at(30)), Pace::After(std::time::Duration::from_millis(70)));
+        assert_eq!(p.ask(at(60)), Pace::Covered);
+        p.fire(at(100));
+        assert_eq!(p.ask(at(130)), Pace::After(std::time::Duration::from_millis(70)), "补发之后的变化要另约");
+        p.fire(at(200));
+        assert_eq!(p.ask(at(400)), Pace::Now, "隔得久了就立即通知");
+    }
+
+    /// 列到一半断了：找到的照样做完，总任务记成没做完。
+    ///
+    /// 不这样会怎样：找到的几百个文件永远停在「等待中」；或者全部成功后总任务
+    /// 显示完成，用户以为整个对话都缓存好了。
+    #[test]
+    fn an_interrupted_scan_never_counts_as_complete() {
+        let t = Transfers::default();
+        let task = |id, parent_id, state| Task {
+            id,
+            parent_id,
+            is_group: parent_id.is_none(),
+            skipped: false,
+            kind: TaskKind::Download,
+            name: String::new(),
+            target: String::new(),
+            done: 0,
+            total: 0,
+            state,
+        };
+        let waiting = || TaskState::Waiting { until_secs: None };
+        *t.tasks.lock().unwrap() =
+            vec![task(1, None, TaskState::Running), task(2, Some(1), waiting()), task(3, Some(1), waiting())];
+        t.interrupted.lock().unwrap().insert(1);
+        let finish = |id: u64| {
+            t.tasks.lock().unwrap().iter_mut().find(|x| x.id == id).unwrap().state = TaskState::Done;
+            t.refresh_group_state(1)
+        };
+        assert!(!finish(2), "还有一个没做完");
+        assert_eq!(t.list().remove(0).state, TaskState::Running);
+        assert!(finish(3));
+        let parent = t.list().remove(0);
+        assert_eq!((parent.done, parent.total), (2, 2));
+        assert!(matches!(parent.state, TaskState::Failed { code, .. } if code == "remote_scan_interrupted"));
+    }
+
+    /// 限流时显示倒计时，过后恢复；不碰用户暂停的、也不碰还在排队的任务。
+    ///
+    /// 不这样会怎样：进度条停着不动又没有说明，看起来像卡死了；而用户刚点的暂停
+    /// 被倒计时盖掉，过一会儿自己又开始下载。
+    #[test]
+    fn a_limited_task_counts_down_and_comes_back() {
+        let t = Transfers::default();
+        let set = |state| {
+            if let Ok(mut tasks) = t.tasks.lock() {
+                *tasks = vec![Task {
+                    id: 1,
+                    parent_id: None,
+                    is_group: false,
+                    skipped: false,
+                    kind: TaskKind::Download,
+                    name: String::from("a"),
+                    target: String::new(),
+                    done: 0,
+                    total: 9,
+                    state,
+                }];
+            }
+        };
+        let state = || t.list().remove(0).state;
+        let ms = |n| Some(std::time::Duration::from_millis(n));
+
+        set(TaskState::Running);
+        assert!(t.mark_limited(1, ms(29_200)));
+        assert_eq!(state(), TaskState::Waiting { until_secs: Some(30) });
+        assert!(!t.mark_limited(1, ms(29_100)), "秒数没变就不该通知界面");
+        assert!(t.mark_limited(1, None));
+        assert_eq!(state(), TaskState::Running);
+
+        set(TaskState::Paused);
+        assert!(!t.mark_limited(1, ms(5000)));
+        set(TaskState::Waiting { until_secs: None });
+        assert!(!t.mark_limited(1, None), "还在排队，没轮到它");
+    }
 
     /// 三类任务共用一张表——这正是「一处汇总」的意义。
     ///
@@ -741,6 +1012,9 @@ mod tests {
             "remote_forbidden",
             "remote_not_found",
             "remote_unsupported",
+            "feishu_uncertain",
+            "feishu_token_type",
+            "feishu_permission_required",
             "remote_copy_residue",
             "tg_cdn_unsupported",
             "tg_broadcast_no_messages",

@@ -63,6 +63,7 @@
 //! 重新加密载荷，属于另一个操作。这一点必须对用户讲清楚，否则会给人错误的
 //! 安全感。
 
+use crate::asymmetric::PrivateKey;
 use crate::crypto::{Kek, ZERO_NONCE, header_mac};
 use crate::error::{Error, Result};
 use crate::header::{
@@ -75,7 +76,9 @@ use crate::util::Writer;
 /// slot 区改写的结果。
 #[derive(Debug)]
 pub struct RewriteOutcome {
-    /// 改写后的完整文件字节。
+    /// 改写后的字节：传进来的是完整文件，这里就是完整文件；只传了头部，
+    /// 这里就只有头部，要用 [`crate::file::replace_header_file`] 写回——
+    /// 直接写盘会把文件截断。
     pub bytes: Vec<u8>,
     /// 解开原文件时命中的 slot 下标，供调用方展示。
     pub opened_slot: u16,
@@ -325,7 +328,7 @@ pub(crate) fn plan_slots(
             let i = first
                 .into_iter()
                 .chain(from.saturating_add(1)..SLOT_COUNT)
-                .chain((0..from).rev())
+                .chain((0..=from).rev())
                 .find(|i| !is_taken(&taken, *i))
                 .ok_or(Error::TooManySlots { got: SLOT_COUNT.saturating_add(1), max: SLOT_COUNT })?;
             // 清场本来就要作废其它全部，谈不上「意外顶掉」
@@ -373,6 +376,21 @@ pub fn rewrite_slots(
     rewrite_slots_as(data, unlock, keep, others, Newcomer::PASSWORD)
 }
 
+/// 同 [`rewrite_slots`]，另外允许用私钥打开原文件。密码槽与公钥授权独立改写。
+///
+/// # Errors
+///
+/// 同 [`rewrite_slots`]。
+pub fn rewrite_slots_with_keys(
+    data: &[u8],
+    unlock: &[Kek],
+    private_keys: &[PrivateKey],
+    keep: &[Kek],
+    others: OtherSlots,
+) -> Result<RewriteOutcome> {
+    rewrite_opened(data, unlock, private_keys, keep, others, Newcomer::PASSWORD)
+}
+
 /// 同 [`rewrite_slots`]，另外指定新钥匙的类型与位置。
 ///
 /// # Errors
@@ -385,9 +403,44 @@ pub fn rewrite_slots_as(
     others: OtherSlots,
     newcomer: Newcomer,
 ) -> Result<RewriteOutcome> {
+    rewrite_opened(data, unlock, &[], keep, others, newcomer)
+}
+
+/// 直接改写磁盘文件的槽位，只读写头部，载荷原样搬运。
+///
+/// # Errors
+///
+/// 同 [`rewrite_slots`]；另外读写失败、或改写后 `keep` 里有一把打不开时返回，
+/// 此时原文件不变。
+pub fn rewrite_slots_file(
+    path: &std::path::Path,
+    unlock: &[Kek],
+    keep: &[Kek],
+    others: OtherSlots,
+    newcomer: Newcomer,
+) -> Result<RewriteOutcome> {
+    let head = crate::scan::read_header_area(path)?;
+    let out = rewrite_slots_as(&head, unlock, keep, others, newcomer)?;
+    // 写回前逐把确认都能打开。顺序不能反——先覆盖再发现打不开，用户就同时
+    // 失去了文件和访问权；也不能只验第一把，新增最容易犯的错是把原来那把挤掉
+    for k in keep {
+        crate::file::open(&out.bytes, &[k.duplicate()])?;
+    }
+    crate::file::replace_header_file(path, &out.bytes)?;
+    Ok(out)
+}
+
+fn rewrite_opened(
+    data: &[u8],
+    unlock: &[Kek],
+    private_keys: &[PrivateKey],
+    keep: &[Kek],
+    others: OtherSlots,
+    newcomer: Newcomer,
+) -> Result<RewriteOutcome> {
     // 完整走一遍 open：它会验证头部 MAC。绝不能跳过——若头部已被篡改，
     // 我们会把篡改后的字段连同新 MAC 一起签进去，等于替攻击者背书。
-    let opened = crate::file::open(data, unlock)?;
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
     let header = FixedHeader::parse(data)?;
     let old_area = slot_area_of(data)?;
 
@@ -398,13 +451,14 @@ pub fn rewrite_slots_as(
         let key = k.derive_slot_key(&header.file_uuid, idx);
         matches!(header.cipher_id.decrypt(&key, &ZERO_NONCE, slot, &[]), Ok(Some(_)))
     };
-    let unlocked = unlock.get(opened.kek_index);
+    // 用私钥打开时没有「当前密码」：公钥访问槽的下标不能当成密码槽用
+    let unlocked = opened.kek_index.and_then(|i| unlock.get(i));
     let directory =
         if opened.is_slot_managed() { Some(opened.slot_directory()?) } else { None };
     let layout = plan_slots(keep, unlocked, &holds, directory.as_ref(), others, newcomer)?;
 
     let mut out = match &layout.directory {
-        Some(dir) => rewrite_slots_managed(data, unlock, &layout.plans, dir)?,
+        Some(dir) => write_managed(data, &opened, &header, &layout.plans, dir)?,
         None => write_plans(data, &opened, &header, &layout.plans, None)?,
     };
     out.slot_used = keep.len();
@@ -558,6 +612,21 @@ pub fn rewrite_slots_managed(
     plans: &[SlotPlan],
     new_directory: &crate::slotdir::SlotDirectory,
 ) -> Result<RewriteOutcome> {
+    // 完整走一遍 open：它会验证头部 MAC。绝不能跳过——若头部已被篡改，
+    // 我们会把篡改后的字段连同新 MAC 一起签进去，等于替攻击者背书
+    let opened = crate::file::open(data, unlock)?;
+    let header = FixedHeader::parse(data)?;
+    write_managed(data, &opened, &header, plans, new_directory)
+}
+
+/// [`rewrite_slots_managed`] 的主体，文件已经打开并验证过。
+fn write_managed(
+    data: &[u8],
+    opened: &crate::file::OpenedFile,
+    header: &FixedHeader,
+    plans: &[SlotPlan],
+    new_directory: &crate::slotdir::SlotDirectory,
+) -> Result<RewriteOutcome> {
     if plans.len() != SLOT_COUNT {
         return Err(Error::TooManySlots { got: plans.len(), max: SLOT_COUNT });
     }
@@ -604,10 +673,6 @@ pub fn rewrite_slots_managed(
         }
     }
 
-    // 完整走一遍 open：它会验证头部 MAC。绝不能跳过——若头部已被篡改，
-    // 我们会把篡改后的字段连同新 MAC 一起签进去，等于替攻击者背书
-    let opened = crate::file::open(data, unlock)?;
-    let header = FixedHeader::parse(data)?;
     if !header.has_flag(crate::header::flags::SLOT_DIRECTORY) {
         return Err(Error::MissingTlv { tlv_type: crate::tlv::types::SLOT_DIRECTORY });
     }
@@ -616,24 +681,21 @@ pub fn rewrite_slots_managed(
     //
     // 直接替换密文段而不是重建整个 TLV 区：后者会重排条目顺序、改变
     // 长度，而本操作的可验证性质是「文件长度不变」。槽位目录定长 24
-    // 字节，同一 AEAD 下密文长度也固定，所以就地替换是安全的
+    // 字节，两种封法的密文也一样长，所以就地替换是安全的
     let tlv_end = TLV_AREA_OFFSET.saturating_add(header.tlv_len as usize);
     let tlv_blob = data.get(TLV_AREA_OFFSET..tlv_end).ok_or(Error::Truncated {
         context: "tlv area",
         need: tlv_end,
         got: data.len(),
     })?;
-    let new_value = crate::tlv::encrypt_entry(
+    let new_value = crate::tlv::reseal_value(
         crate::tlv::types::SLOT_DIRECTORY,
-        crate::tlv::tlv_flags::CRITICAL,
         &new_directory.encode(),
         opened.fek(),
-        header.cipher_id,
-    )?
-    .value;
+    )?;
     let new_tlv = replace_tlv_value(tlv_blob, crate::tlv::types::SLOT_DIRECTORY, &new_value)?;
 
-    write_plans(data, &opened, &header, plans, Some(new_tlv))
+    write_plans(data, opened, header, plans, Some(new_tlv))
 }
 
 /// 就地替换某个 TLV 条目的 value，其余字节原样保留。

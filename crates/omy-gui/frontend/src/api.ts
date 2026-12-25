@@ -14,10 +14,44 @@
  * `i18n.te(e.code)` 完成。
  */
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { permissionDialog, permissionIssueFrom } from './feishu-permissions';
+/** 普通操作的权限错误统一弹恢复入口；授权弹窗和诊断命令由自身显示，避免双弹窗。 */
+async function invoke<T = unknown>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    const result = await tauriInvoke<T>(command, args);
+    // 批量上传返回逐项结果而非 Err；缺权限同样要有恢复入口，保留已成功项。
+    if (command === 'remote_upload' && Array.isArray(result)) {
+      const issue = result.find((item: { permission_issue?: FeishuPermissionIssue }) => item.permission_issue)?.permission_issue;
+      if (issue) permissionDialog.value = { issue, placeId: typeof args?.placeId === 'string' ? args.placeId : undefined };
+    }
+    return result;
+  }
+  catch (e) {
+    const issue = permissionIssueFrom(e);
+    if (issue && !command.startsWith('feishu_')) {
+      const placeId = typeof args?.placeId === 'string' ? args.placeId : undefined;
+      permissionDialog.value = { issue, placeId };
+    }
+    throw e;
+  }
+}
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
+  DetachedAccount,
+  DeviceKeyEnrollResult,
+  ExternalConflict,
+  ExternalKeep,
+  ExternalSyncSummary,
+  UploadOutcome,
+  FeishuAppPreflight,
+  FeishuLoginRequest,
+  FeishuPermissionReport,
+  FeishuPermissionIssue,
+  FeishuLoginStarted,
+  FileKeyInfo,
+  FileKeyRequest,
   PasswordManagerCredential,
   PasswordManagerStatus,
   TgAdvancedQuery,
@@ -25,6 +59,8 @@ import type {
   TgBatchTarget,
   TgSearchPage,
   TgSelection,
+  WebdavEdit,
+  WebdavForm,
 } from './types';
 
 /** 从后端错误里取出错误码。
@@ -42,6 +78,8 @@ export function errCode(e) {
 
 /** 列出一个目录的内容。目录 + 普通文件 + 加密文件，一次一层。 */
 export const browseDirectory = (dir: any): Promise<any> => invoke('browse_directory', { dir });
+/** 目录里改了后缀的加密文件路径；列目录本身只按 `.omy` 后缀识别，这一步在后台补上。 */
+export const probeDisguised = (dir: string): Promise<string[]> => invoke('probe_disguised', { dir });
 
 /** 侧栏的起点：常用目录与磁盘根。 */
 export const listPlaces = (): Promise<any> => invoke('list_places');
@@ -159,6 +197,13 @@ export const DECRYPT_PROGRESS_EVENT = 'decrypt://progress';
 export const onDecryptProgress = (handler: (payload: any) => void): Promise<() => void> =>
   listen(DECRYPT_PROGRESS_EVENT, (e) => handler(e.payload));
 
+/* ---------------- 公钥／私钥 ---------------- */
+export const fileKeyList = (): Promise<FileKeyInfo[]> => invoke('file_key_list');
+export const fileKeyManage = (req: FileKeyRequest): Promise<FileKeyInfo | null> => invoke('file_key_manage', { req });
+export const fileKeyPickBackup = (save: boolean, title: string): Promise<string | null> => invoke('file_key_pick_backup', { save, title });
+export const fileKeyAccess = (path: string, write = false, publicKeys: string[] = []): Promise<string[]> =>
+  invoke('file_key_access', { req: { path, public_keys: publicKeys }, write });
+
 /* ---------------- 密码管理 ---------------- */
 
 /** 给一个已加密文件增删改密码。
@@ -191,7 +236,8 @@ export const deviceKeyStatus = (dir: any): Promise<any> => invoke('device_key_st
 export const deviceKeyUnlock = (dir: any): Promise<any> => invoke('device_key_unlock', { dir });
 
 /** 给这个位置启用免密解锁。需要先验一次密码，之后会弹 Hello。 */
-export const deviceKeyEnroll = (path: any, password: any): Promise<any> => invoke('device_key_enroll', { path, password });
+export const deviceKeyEnroll = (path: string, password: string): Promise<DeviceKeyEnrollResult> =>
+  invoke('device_key_enroll', { path, password });
 
 /** 关闭免密解锁。只清这台机器上保管的密钥，文件不动。 */
 export const deviceKeyForget = (dir: any): Promise<any> => invoke('device_key_forget', { dir });
@@ -478,6 +524,12 @@ export const remotePlaceAdd = (p: any): Promise<any> => invoke('remote_place_add
     writable: !!p.writable,
   });
 
+/** 取一个 WebDAV 位置现在的设置，预填编辑框。不含密码。 */
+export const remotePlaceForm = (id: string): Promise<WebdavForm> => invoke('remote_place_form', { id });
+
+/** 修改一个 WebDAV 位置。`password` 传 null 表示沿用原来的。 */
+export const remotePlaceEdit = (p: WebdavEdit): Promise<void> => invoke('remote_place_edit', { ...p });
+
 /** 列出已注册的远程位置。返回项含 `caps` 能力位图。 */
 export const remotePlaceList = (): Promise<any> => invoke('remote_place_list');
 
@@ -559,7 +611,14 @@ export const externalEditOpen = (req: {
 }): Promise<any> => invoke('external_edit_open', { req });
 
 /** 检查外部编辑会话并立即同步有变化的文件。 */
-export const externalEditSyncNow = (): Promise<any> => invoke('external_edit_sync_now');
+export const externalEditSyncNow = (): Promise<ExternalSyncSummary> => invoke('external_edit_sync_now');
+
+/** 远端已被别处修改、本地也改过的文件。 */
+export const externalEditConflicts = (): Promise<ExternalConflict[]> => invoke('external_edit_conflicts');
+
+/** 决定一个冲突保留哪一份，随后立即同步。 */
+export const externalEditResolve = (id: string, keep: ExternalKeep): Promise<ExternalSyncSummary> =>
+  invoke('external_edit_resolve', { id, keep });
 
 /** 查询远程密文缓存用量 {used, limit, root}。 */
 export const remoteCacheUsage = (): Promise<any> => invoke('remote_cache_usage');
@@ -635,7 +694,8 @@ export const remoteCopy = (req: {
  * 逐个返回成败：部分成功是常态，压成一个布尔的话用户不知道哪些传上去了，
  * 再传一次就产生重复文件。
  */
-export const remoteUpload = (placeId: any, dir: any, paths: any): Promise<any> => invoke('remote_upload', { placeId, dir, paths });
+export const remoteUpload = (placeId: string, dir: string, paths: string[]): Promise<UploadOutcome[]> =>
+  invoke('remote_upload', { placeId, dir, paths });
 
 /** 删除单个远程文件的本地密文块，返回 {freed_bytes}；只读位置也允许。 */
 export const remoteCacheRemoveFile = (placeId: any, path: any, size: any): Promise<any> => invoke('remote_cache_remove_file', {
@@ -782,6 +842,12 @@ export const telegramHasSession = (placeId: any): Promise<any> => invoke('telegr
  * 破坏性更强的那一侧。 */
 export const telegramPlaceDetach = (placeId: any): Promise<any> => invoke('telegram_place_detach', { placeId });
 
+/** 从列表移除过、登录态还在本机的 Telegram 账号。 */
+export const telegramDetachedList = (): Promise<DetachedAccount[]> => invoke('telegram_detached_list');
+
+/** 把移除过的账号加回列表，不用重新登录。 */
+export const telegramPlaceReattach = (placeId: string): Promise<void> => invoke('telegram_place_reattach', { placeId });
+
 /** 删除账号：摘掉位置**并**删掉本机登录态，下次要重新扫码或导入 tdata。 */
 export const telegramPlaceDeleteAccount = (placeId: any): Promise<any> => invoke('telegram_place_delete_account', { placeId });
 
@@ -836,6 +902,16 @@ export const telegramTdataCheck = (path: any): Promise<any> => invoke('telegram_
  * `tg_tdata_need_passcode` 再向用户要，然后带着它重调。
  */
 export const telegramTdataImport = (path: any, passcode: any): Promise<any> => invoke('telegram_tdata_import', { path, passcode });
+
+export const feishuAppCheck = (request: FeishuLoginRequest): Promise<{handle:string;report:FeishuAppPreflight}> => invoke('feishu_app_check', { request });
+export const feishuLoginStart = (request: FeishuLoginRequest): Promise<FeishuLoginStarted> => invoke('feishu_login_start', { request });
+export const feishuLoginFinish = (handle: string): Promise<string> => invoke('feishu_login_finish', { handle });
+export const feishuLoginCancel = (handle: string): Promise<void> => invoke('feishu_login_cancel', { handle });
+export const onFeishuPermission = (handler: (payload: { issue: FeishuPermissionIssue; placeId?: string }) => void): Promise<() => void> => listen('feishu://permission', e => handler(e.payload as { issue: FeishuPermissionIssue; placeId?: string }));
+export const feishuPermissionCheck = (placeId: string): Promise<FeishuPermissionReport> => invoke('feishu_permission_check', { placeId });
+/** 有 `checkHandle` 时后端直接打开检查结果算好的链接（含是否需要管理权限），前端不再自拼 scope。 */
+export const feishuPermissionOpen = (appId: string, scopes: string[], writable?: boolean, checkHandle?: string): Promise<void> => invoke('feishu_permission_open', { appId, scopes, writable, checkHandle: checkHandle ?? null });
+export const feishuAuthorizationOpen = (handle: string): Promise<void> => invoke('feishu_authorization_open', { handle });
 
 /** 开始扫码登录。代理由后端统一按全局设置解析。 */
 export const telegramLoginStart = (): Promise<any> => invoke('telegram_login_start');

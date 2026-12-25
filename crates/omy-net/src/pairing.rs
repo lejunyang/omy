@@ -232,6 +232,51 @@ fn mac(key: &[u8], tag: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
+/// 等待配对时优先使用的端口。
+///
+/// 固定下来，另一台设备就只需要输入 IP；被占用时由系统另外分配，那时地址里会带上
+/// 端口。
+pub const PAIR_PORT: u16 = 47_826;
+
+/// 把用户输入的对方地址补成 `主机:端口`，没写端口就用 [`PAIR_PORT`]。
+#[must_use]
+pub fn peer_addr(input: &str) -> String {
+    let t = input.trim();
+    if let Ok(ip) = t.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        return std::net::SocketAddr::new(ip, PAIR_PORT).to_string();
+    }
+    match t.rsplit_once(':') {
+        Some((_, port)) if port.parse::<u16>().is_ok() => t.to_owned(),
+        _ => format!("{}:{PAIR_PORT}", t.trim_end_matches(':')),
+    }
+}
+
+/// 在配对端口上监听；`port` 为 0 时优先用 [`PAIR_PORT`]。
+///
+/// # Errors
+///
+/// 指定的端口被占用，或系统分配不出端口时返回。
+pub async fn bind_listener(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    if port == 0
+        && let Ok(l) = tokio::net::TcpListener::bind(("0.0.0.0", PAIR_PORT)).await
+    {
+        return Ok(l);
+    }
+    tokio::net::TcpListener::bind(("0.0.0.0", port)).await
+}
+
+/// 本机在局域网里的地址，给用户照着在另一台设备上输入。
+///
+/// 连 UDP 不会发出任何数据，只是让系统按路由表选好出口；192.0.2.1 是保留给文档
+/// 的地址，不会真的通向哪里。没有网络时返回 `None`。
+#[must_use]
+pub fn local_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("192.0.2.1", 9)).ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +452,20 @@ mod tests {
             a2.as_bytes(),
             "同一 PIN 的两次配对必须产生不同密钥，否则会话密钥可被重放"
         );
+    }
+
+    #[test]
+    fn peer_address_fills_in_the_pairing_port() {
+        // 不这样会怎样：用户只会照着屏幕输 IP，少了端口就是一句「连不上」
+        for (input, want) in [
+            ("192.168.1.5", "192.168.1.5:47826"),
+            (" 192.168.1.5:5000 ", "192.168.1.5:5000"),
+            ("192.168.1.5:", "192.168.1.5:47826"),
+            ("fe80::1", "[fe80::1]:47826"),
+            ("[fe80::1]:80", "[fe80::1]:80"),
+            ("nas.local", "nas.local:47826"),
+        ] {
+            assert_eq!(peer_addr(input), want);
+        }
     }
 }

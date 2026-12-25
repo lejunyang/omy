@@ -1,7 +1,9 @@
 package org.omy.app
 
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -16,6 +18,26 @@ class MainActivity : TauriActivity() {
           ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
           ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+      }
+    }
+
+    /**
+     * 「最近任务」里不显示应用画面。
+     *
+     * 系统在切走的那一刻截图，页面还来不及换成锁定界面，光靠「切后台立即锁定」
+     * 挡不住。Android 13 起有专门的开关；更早只能用 FLAG_SECURE，它会连用户自己
+     * 截屏、投屏一起禁掉。
+     */
+    @JavascriptInterface
+    fun setHideInRecents(enabled: Boolean) {
+      runOnUiThread {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          setRecentsScreenshotEnabled(!enabled)
+        } else if (enabled) {
+          window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+          window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
       }
     }

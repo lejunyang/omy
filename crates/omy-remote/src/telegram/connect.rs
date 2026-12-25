@@ -122,7 +122,7 @@ pub async fn connect_saved(
     account: &str,
 ) -> Result<Connection, ConnectError> {
     let saved = session::load(app, account)?.ok_or(ConnectError::NoSession)?;
-    connect_with(&saved, app, device, proxy).await
+    connect_with(&saved, &saved.app(app)?, device, proxy).await
 }
 
 /// 用一批已解锁的 KEK 解开加密的 session 再连（per-place 槽格式）。
@@ -153,7 +153,7 @@ pub async fn connect_saved_with_keks(
         session::LoadOutcome::Locked => return Err(ConnectError::Locked),
         session::LoadOutcome::Absent => return Err(ConnectError::NoSession),
     };
-    connect_with(&saved, app, device, proxy).await
+    connect_with(&saved, &saved.app(app)?, device, proxy).await
 }
 
 /// 用「本进程能拿到的全部钥匙」连一个位置：机器回退 KEK + 现场密码派生出的 KEK。
@@ -189,6 +189,16 @@ pub async fn connect_with_password(
     account: &str,
     password: Option<&[u8]>,
 ) -> Result<Connection, ConnectError> {
+    let keks = place_keks(account, password)?;
+    connect_saved_with_keks(app, device, proxy, account, &keks).await
+}
+
+/// 本进程手里能开这个位置的全部钥匙，构成见 [`connect_with_password`]。
+///
+/// # Errors
+///
+/// 密码开不了这个位置返回 [`ConnectError::Locked`]，读不出位置文件时返回对应错误。
+pub fn place_keks(account: &str, password: Option<&[u8]>) -> Result<Vec<Kek>, ConnectError> {
     let mut keks: Vec<Kek> = Vec::new();
     if let Some(mk) = session::machine_fallback_kek() {
         keks.push(mk);
@@ -204,7 +214,7 @@ pub async fn connect_with_password(
             Err(e) => return Err(ConnectError::Session(e)),
         }
     }
-    connect_saved_with_keks(app, device, proxy, account, &keks).await
+    Ok(keks)
 }
 
 /// 用一份**给定的**登录态连上去（不读磁盘）。

@@ -77,6 +77,10 @@ pub struct EncryptOptions {
     /// 哪个槽是谁的。两种模式在加密时二选一，同一个 vault 内不应混用——
     /// 同目录下 5 个可否认文件混 1 个可管理文件，那 1 个的存在本身就是信号。
     pub slot_directory: Option<Vec<u8>>,
+    /// 允许打开本文件的公钥，最多八个。空集合不改变既有文件格式。
+    pub public_keys: Vec<crate::asymmetric::PublicKey>,
+    /// 已启用的访问区保留空间，即使公钥后来全被移除也不收缩文件头。
+    pub reserve_key_access: bool,
 }
 
 impl Default for EncryptOptions {
@@ -95,6 +99,8 @@ impl Default for EncryptOptions {
             moov_cache: None,
             folder_index: None,
             slot_directory: None,
+            public_keys: Vec::new(),
+            reserve_key_access: false,
         }
     }
 }
@@ -167,9 +173,10 @@ pub fn encrypt_with_progress(
     rnd: &RandomMaterial,
     progress: Option<payload::ProgressFn<'_>>,
 ) -> Result<EncryptedFile> {
-    if keks.is_empty() {
+    if keks.is_empty() && opts.public_keys.is_empty() {
         return Err(Error::TooManySlots { got: 0, max: SLOT_COUNT });
     }
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
     validate_chunk_size(opts.chunk_size)?;
 
     let fek = Fek::random();
@@ -226,7 +233,7 @@ pub fn encrypt_with_fek_and_progress(
     )?;
 
     let hash = opts.write_content_hash.then(|| content_hash(plaintext));
-    let tlvs = build_tlvs(opts, fek, hash.as_ref(), &index, opts.folder_index.as_deref())?;
+    let tlvs = build_tlvs(opts, fek, hash.as_ref(), &index, opts.folder_index.as_deref(), &rnd.file_uuid)?;
     let head = seal_header(&mut header, &tlvs, keks, fek, rnd, opts.cipher)?;
 
     let mut out = Writer::with_capacity(head.len().saturating_add(payload.len()));
@@ -306,8 +313,14 @@ fn build_tlvs(
     hash: Option<&[u8; 32]>,
     index: &[CompressionIndexEntry],
     folder_index: Option<&[u8]>,
+    file_uuid: &[u8; 16],
 ) -> Result<TlvSet> {
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
     let mut tlvs = TlvSet::new();
+    if !opts.public_keys.is_empty() || opts.reserve_key_access {
+        tlvs.push(TlvEntry::new(types::KEY_ACCESS, tlv_flags::CRITICAL,
+            crate::asymmetric::seal_access(&opts.public_keys, fek.as_key(), file_uuid)?));
+    }
 
     if let Some(name) = &opts.filename {
         let padded = pad_filename(name)?;
@@ -467,9 +480,10 @@ pub fn encrypt_stream<R: std::io::Read, W: std::io::Write + std::io::Seek>(
     progress: Option<payload::ProgressFn<'_>>,
     finalize_folder_index: Option<FinalizeFolderIndex<'_>>,
 ) -> Result<StreamedFile> {
-    if keks.is_empty() {
+    if keks.is_empty() && opts.public_keys.is_empty() {
         return Err(Error::TooManySlots { got: 0, max: SLOT_COUNT });
     }
+    crate::asymmetric::validate_public_keys(&opts.public_keys)?;
     validate_chunk_size(opts.chunk_size)?;
     let fek = Fek::random();
     encrypt_stream_with_fek(
@@ -525,6 +539,7 @@ pub fn encrypt_stream_with_fek<R: std::io::Read, W: std::io::Write + std::io::Se
         opts.write_content_hash.then_some(&zero_hash),
         &placeholder_index,
         opts.folder_index.as_deref(),
+        &rnd.file_uuid,
     )?;
     let reserved = TLV_AREA_OFFSET
         .saturating_add(placeholder.to_bytes().len())
@@ -560,6 +575,7 @@ pub fn encrypt_stream_with_fek<R: std::io::Read, W: std::io::Write + std::io::Se
         opts.write_content_hash.then_some(&hash),
         &index,
         folder_index.as_deref(),
+        &rnd.file_uuid,
     )?;
     let head = seal_header(&mut header, &tlvs, keks, fek, rnd, opts.cipher)?;
     if head.len() != reserved {
@@ -602,6 +618,25 @@ fn build_slot_area_with_padding(
     Ok(w.into_vec())
 }
 
+/// 实际解锁来源；公钥访问槽不是密码槽，调用方不得混用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAccess {
+    /// 密码、设备或恢复凭据命中对称槽。
+    Symmetric {
+        /// 候选 KEK 的下标。
+        kek_index: usize,
+        /// 对称槽下标。
+        slot_index: u16,
+    },
+    /// 私钥解开公钥访问槽。
+    PublicKey {
+        /// 候选私钥的下标。
+        key_index: usize,
+        /// 公钥访问槽下标。
+        slot_index: u16,
+    },
+}
+
 /// 已打开的加密文件：头部已验证，FEK 已解包。
 ///
 /// 持有 FEK 与载荷密钥，可按需解密 TLV 与载荷块。析构时密钥自动擦除。
@@ -611,15 +646,29 @@ pub struct OpenedFile {
     pub header: FixedHeader,
     /// TLV 集合（value 仍为原始形态，加密条目未解密）。
     pub tlvs: TlvSet,
-    /// 命中的 KEK 在候选列表中的下标。
-    pub kek_index: usize,
-    /// 命中的 slot 序号。
+    /// 命中的 KEK 下标。私钥解锁时为 None，不能拿公钥槽冒充密码槽。
+    pub kek_index: Option<usize>,
+    /// 命中的槽序号；由 access 明确区分密码槽与公钥访问槽。
     pub slot_index: u16,
+    /// 实际解锁来源。
+    pub access: KeyAccess,
     fek: Fek,
     payload_key: SecretKey,
 }
 
 impl OpenedFile {
+    /// 解锁后读取允许访问的公钥。没有扩展时返回空集合。
+    pub fn public_keys(&self) -> Result<Vec<crate::asymmetric::PublicKey>> {
+        match self.tlvs.find(types::KEY_ACCESS) {
+            Some(entry) => crate::asymmetric::public_keys(&entry.value, self.fek.as_key(), &self.header.file_uuid),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// 是否已经为密钥访问保留固定空间（即使后来移除了全部公钥也保留）。
+    #[must_use]
+    pub fn has_key_access(&self) -> bool { self.tlvs.find(types::KEY_ACCESS).is_some() }
+
     /// 载荷密钥。
     #[must_use]
     pub const fn payload_key(&self) -> &SecretKey {
@@ -903,6 +952,15 @@ pub fn is_omy_file(data: &[u8]) -> bool {
 /// - [`Error::HeaderMacMismatch`]：文件被篡改
 /// - [`Error::UnknownCriticalTlv`]：存在无法理解的必需字段
 pub fn open(data: &[u8], keks: &[Kek]) -> Result<OpenedFile> {
+    open_with_keys(data, keks, &[])
+}
+
+/// 使用密码凭据与私钥打开同一种文件；随后仍走同一套随机读取与预览逻辑。
+///
+/// 私钥解封前只做有界 TLV 结构定位，任何元数据必须等 MAC 验证后才信任。
+pub fn open_with_keys(
+    data: &[u8], keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey],
+) -> Result<OpenedFile> {
     let header = FixedHeader::parse(data)?;
 
     let hlen = header.header_len as usize;
@@ -931,9 +989,18 @@ pub fn open(data: &[u8], keks: &[Kek]) -> Result<OpenedFile> {
         got: data.len(),
     })?;
 
-    // 步骤 5：解包 FEK
-    let (fek, kek_index, slot_index) =
-        unwrap_fek(slot_area, keks, &header.file_uuid, header.cipher_id)?;
+    // 先尝试对称槽。只有没有匹配时才结构定位公钥扩展，避免改变旧文件路径。
+    let (fek, access) = match unwrap_fek(slot_area, keks, &header.file_uuid, header.cipher_id) {
+        Ok((fek, kek_index, slot_index)) => (fek, KeyAccess::Symmetric { kek_index, slot_index }),
+        Err(Error::NoMatchingSlot) if !private_keys.is_empty() => {
+            let set = TlvSet::parse(tlv_blob)?;
+            let entry = key_access_entry(&set)?.ok_or(Error::NoMatchingSlot)?;
+            let (secret, key_index, slot) = crate::asymmetric::open_access(&entry.value, private_keys, &header.file_uuid)?;
+            let slot_index = u16::try_from(slot).map_err(|_| Error::MalformedHeader { reason: "invalid public key slot" })?;
+            (Fek::from_key(secret), KeyAccess::PublicKey { key_index, slot_index })
+        }
+        Err(error) => return Err(error),
+    };
 
     // 步骤 6：立即验证 MAC，失败必须终止
     let covered = data.get(..tlv_end).ok_or(Error::Truncated {
@@ -956,6 +1023,7 @@ pub fn open(data: &[u8], keks: &[Kek]) -> Result<OpenedFile> {
     // 步骤 7：MAC 已确认可信，现在可以安全解读 TLV
     let tlvs = TlvSet::parse(tlv_blob)?;
     tlvs.check_critical()?;
+    key_access_entry(&tlvs)?;
 
     // 压缩文件必须带索引，否则无法定位块
     if header.has_flag(flags::COMPRESSED) && tlvs.find(types::COMPRESSION_INDEX).is_none() {
@@ -963,7 +1031,90 @@ pub fn open(data: &[u8], keks: &[Kek]) -> Result<OpenedFile> {
     }
 
     let payload_key = fek.derive_payload_key(&header.file_uuid);
-    Ok(OpenedFile { header, tlvs, kek_index, slot_index, fek, payload_key })
+    let (kek_index, slot_index) = match access {
+        KeyAccess::Symmetric { kek_index, slot_index } => (Some(kek_index), slot_index),
+        KeyAccess::PublicKey { slot_index, .. } => (None, slot_index),
+    };
+    let opened = OpenedFile { header, tlvs, kek_index, slot_index, access, fek, payload_key };
+    // MAC 可信以后才认证并解读公钥清单；坏清单不能被写路径静默丢弃。
+    opened.public_keys()?;
+    Ok(opened)
+}
+
+fn key_access_entry(tlvs: &TlvSet) -> Result<Option<&TlvEntry>> {
+    let mut entries = tlvs.entries().iter().filter(|e| e.tlv_type == types::KEY_ACCESS);
+    let entry = entries.next();
+    if entries.next().is_some() { return Err(Error::MalformedTlv { tlv_type: types::KEY_ACCESS, reason: "duplicate key access extension" }); }
+    if let Some(e) = entry {
+        if e.flags != tlv_flags::CRITICAL { return Err(Error::MalformedTlv { tlv_type: types::KEY_ACCESS, reason: "key access must be critical and not FEK-encrypted" }); }
+        crate::asymmetric::validate_access(&e.value)?;
+    }
+    Ok(entry)
+}
+
+/// 为已打开的文件重建公钥访问头部，不读取或重加密载荷。
+///
+/// 首次启用会令头部增长 1 KiB，调用方必须原子搬运原密文载荷；后续修改定长。
+/// keys 为空时必须证明至少一个对称入口有效，否则移除最后公钥会毁掉访问权。
+pub fn rewrite_key_access_header(
+    data: &[u8], keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
+) -> Result<Vec<u8>> {
+    crate::asymmetric::validate_public_keys(keys)?;
+    let opened = open_with_keys(data, keks, private_keys)?;
+    if keys.is_empty() && opened.kek_index.is_none() {
+        return Err(Error::MalformedHeader { reason: "cannot remove last public key without a working symmetric credential" });
+    }
+    let mut tlvs = TlvSet::new();
+    let access = TlvEntry::new(types::KEY_ACCESS, tlv_flags::CRITICAL,
+        crate::asymmetric::seal_access(keys, opened.fek.as_key(), &opened.header.file_uuid)?);
+    let mut replaced = false;
+    for entry in opened.tlvs.entries() {
+        if entry.tlv_type == types::KEY_ACCESS { tlvs.push(access.clone()); replaced = true; }
+        else { tlvs.push(entry.clone()); }
+    }
+    if !replaced { tlvs.push(access); }
+    let blob = tlvs.to_bytes();
+    let mut header = opened.header;
+    header.tlv_len = u32::try_from(blob.len()).map_err(|_| Error::MalformedHeader { reason: "key access header too long" })?;
+    header.header_len = u32::try_from(TLV_AREA_OFFSET.saturating_add(blob.len()).saturating_add(HEADER_MAC_LEN))
+        .map_err(|_| Error::MalformedHeader { reason: "key access header too long" })?;
+    let mut covered = Writer::with_capacity(header.header_len as usize);
+    covered.bytes(&header.to_bytes()?).bytes(data.get(SLOT_AREA_OFFSET..TLV_AREA_OFFSET).ok_or(Error::NoMatchingSlot)?).bytes(&blob);
+    let mac_key = opened.fek.derive_header_mac_key(&header.file_uuid);
+    let mac = header_mac(&mac_key, covered.as_slice());
+    covered.bytes(&mac);
+    Ok(covered.into_vec())
+}
+
+/// 原子改写磁盘文件的公钥访问，只按有界缓冲搬运密文，不下载/解密整份内容。
+pub fn rewrite_key_access_file(
+    path: &std::path::Path, keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
+) -> Result<()> {
+    let head = crate::scan::read_header_area(path)?;
+    replace_header_file(path, &rewrite_key_access_header(&head, keks, private_keys, keys)?)
+}
+
+/// 原子地换掉磁盘文件的头部，载荷按有界缓冲原样搬运。
+///
+/// 改密码只动头部，把几 GB 的视频整个读进内存再写一遍，在手机上会被系统结束。
+/// `new_head` 必须出自同一个文件、同一把 FEK，否则后面的载荷解不开——这里不验，
+/// 由调用方在写盘之前确认保留的钥匙都能打开它。
+///
+/// # Errors
+///
+/// 原文件不是 omy 文件、读写失败时返回，此时原文件不变。
+pub fn replace_header_file(path: &std::path::Path, new_head: &[u8]) -> Result<()> {
+    use std::io::Seek as _;
+    let old = peek_header(&crate::scan::read_prefix(path, FIXED_HEADER_LEN)?)?;
+    let mut input = std::fs::File::open(path)?;
+    input.seek(std::io::SeekFrom::Start(u64::from(old.header_len)))?;
+    let mut output = crate::fsatomic::AtomicWriter::create(path)?;
+    output.write_all(new_head)?;
+    std::io::copy(&mut input, &mut output)?;
+    // Windows 源句柄必须在原子替换前释放，否则无法提交。
+    drop(input);
+    output.commit()?;
+    Ok(())
 }
 
 /// 便捷函数：用单个密码打开文件。

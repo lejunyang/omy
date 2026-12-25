@@ -6,7 +6,7 @@ title: Remote locations (cloud / WebDAV / Telegram)
 
 Mount a NAS, cloud drive, or any WebDAV-capable service as a **remote location**, browse its `.omy` files like a local folder, and **stream videos and preview images directly — only ciphertext ever leaves the device, and decryption happens on your machine**.
 
-Two kinds of remote location are supported today: **WebDAV** and **Telegram**.
+Three remote providers are supported: **WebDAV**, **Telegram**, and **Feishu Drive for ordinary files and folders**.
 
 WebDAV is the common standard across most self-hosted NAS (Synology, QNAP, TrueNAS) and aggregators (AList, Nextcloud, ownCloud), so a single WebDAV driver covers a large class of storage without adapting to each vendor.
 
@@ -26,6 +26,8 @@ At the bottom of the sidebar's **Remote locations** section, click **New remote 
 - **Writable**: leave it read-only if you are unsure.
 
 The app runs a read-only probe first: the location is added only if it can connect and list the directory. If the account lacks write permission, it is automatically marked **read-only**.
+
+To change the address, account, password or write access later, right-click the location in the sidebar and choose **Edit…**; on a phone, tap **More** in the location list. Leave the password blank to keep the current one. If you switch to another server you must type the password again: the old one is never sent to the new server. Changes to the address, account or password are tested first and not saved if the connection fails; renaming works offline.
 
 ## Browse, recognize, and stream
 
@@ -64,7 +66,9 @@ Inline preview uses `omystream://` and does not write plaintext to disk, but thi
 
 An editable file is not uploaded on every `FileObserver` event. The observer only marks it as potentially changed; omy checks immediately when it returns to the foreground and batches synchronization every 30 seconds while the process remains alive. If Android kills omy, the edit session, remote revision baseline, and local content fingerprint remain persisted; the next launch checks them again and resumes pending work.
 
-Synchronization never overwrites blindly. omy records the server ETag when the file is opened, falling back to Last-Modified when no ETag is available; if neither exists, "Open for editing" is refused. Uploads are conditional. If another device changed the remote file, omy keeps the local edit and reports a conflict instead of silently replacing the remote version.
+Synchronization never overwrites blindly. omy records the server ETag when the file is opened, falling back to Last-Modified when no ETag is available; if neither exists, "Open for editing" is refused. Before uploading, omy checks the remote version again and then writes conditionally, so a server without `If-Match` support does not cause someone else's change to be overwritten (only the very short moment between the check and the write remains unprotected).
+
+If another device changed or deleted the remote file, omy asks which version to keep when you return to it: **Use mine**, **Use the remote one** (discard the local changes), or **Keep both** (yours is saved as `name-conflict-time.ext`). Until you choose, both versions still exist and you can decide later.
 
 For a `.omy` file, the third-party app receives a decrypted single-file working copy. Synchronization re-encrypts it while preserving the original file UUID, all password slots, device-key slots, recovery-code slots, and format parameters. Encrypted directory containers cannot be edited externally. To cover the window where an upload succeeds but Android kills the process before state is committed, the pending ciphertext is persisted as a transaction file and the exact same bytes are reused after restart.
 
@@ -113,7 +117,7 @@ Commit and cleanup follow the destination's capabilities rather than assuming ev
 
 1. If write, rename, and delete are all supported, omy writes a random temporary name and renames it only after the upload succeeds; failures can delete that exact temporary object.
 2. If either rename or delete is unavailable, omy writes the final name directly. When delete is available it attempts cleanup after failure. When delete is unavailable or cleanup fails, Transfer Management reports that an incomplete object may remain and does not offer Retry until you inspect the destination.
-3. Path-based destinations such as WebDAV refuse to overwrite a same-named existing file.
+3. Path-based destinations such as WebDAV refuse to overwrite a same-named existing file. Uploading from this device works the same way.
 
 Every remote-copy operation appears immediately in **Transfer Management**, showing progress, bytes transferred out of the total, speed, and estimated time remaining, with cancellation and Retry for failures that are safe to retry.
 
@@ -133,9 +137,82 @@ In a Telegram location's conversation list, right-click a group on desktop, or t
 - a time range: all time, the last 7 or 30 days, or custom inclusive dates;
 - a message keyword matched against the message text or media caption.
 
-All selected conditions are combined with **AND**. Confirming creates a global download parent task immediately; child file tasks appear progressively while history is scanned. Files already fully present in temporary cache or permanent storage are marked as skipped. The parent or any child can be paused, resumed, or cancelled; retryable failures can be retried individually or together from the parent. Downloads go to the temporary block cache governed by its size limit and LRU eviction—they are not silently promoted to permanent storage.
+All selected conditions are combined with **AND**. Confirming creates a global download parent task immediately; child file tasks appear progressively while history is scanned. Files already fully present in temporary cache or permanent storage are marked as skipped. The parent or any child can be paused, resumed, or cancelled; retryable failures can be retried individually or together from the parent. Downloads go to the temporary block cache governed by its size limit and LRU eviction—they are not silently promoted to permanent storage. To make room, only blocks older than this batch are evicted, never the ones it has just downloaded; if the batch is larger than the limit, the files that do not fit are marked as failed and you can raise the limit and run it again. If the history cannot be scanned to the end (for example, the network drops), the files already found still finish and the parent is marked incomplete; run it again to continue.
 
-Set the number of simultaneous child downloads under **Settings → Remote locations → Parallel downloads**. This is separate from the directory-scan concurrency setting; raising it consumes more bandwidth and increases the chance of Telegram rate limiting.
+Set the number of simultaneous child downloads under **Settings → Remote locations → Parallel downloads**. This is separate from the directory-scan concurrency setting; raising it consumes more bandwidth and increases the chance of Telegram rate limiting. When Telegram does limit you, tasks show how many seconds are left and then carry on from where they stopped; omy sends no further download requests in the meantime.
+
+## Feishu Drive
+
+Choose **Feishu Drive** in **New remote location** and enter your own **App ID / App Secret**. The optional root is an ordinary folder token or `/drive/folder/` URL; blank means your own Drive. Read-only is the default; enable **Allow uploads and file management** for uploads. On first setup, choose **Enable permissions** to open the Feishu console, come back and choose **Check app**, then **Sign in** once permissions are ready.
+
+- New logins request operation-level user scopes: `space:document:retrieve` and `drive:file:download` for reading; writes add `drive:file:upload`, `space:folder:create`, `space:document:delete`, and `drive:drive.metadata:readonly` (root-token lookup for root uploads). The device page can enable and authorize scopes directly, including its review workflow. Existing umbrella grants remain compatible; new device links do not request legacy umbrellas.
+- Generate the link, open the official authorization page and approve it; omy polls in the background. **No callback URL or local listening port is required.** Windows passes the complete HTTPS URL to the native system open API in a background task. The button shows Opening browser while waiting and offers copying on failure. Closing the dialog cancels the wait.
+- App Secret and tokens are encrypted on this device and never returned in frontend lists. Authorize again on another device. Single-use refresh tokens are protected by shared serialization and atomic storage; uncertain results require reauthorization, not blind replay.
+- Only ordinary `file` / `folder` objects are listed. Online documents and shortcuts are skipped. Listings are fully paginated; unknown file sizes are probed on demand instead of downloading every file before showing a folder.
+- `.omy` authentication, public/private-key opening, preview, and random access reuse the core. Range offsets, total length, and body lengths are checked; seeking never scans a large file from the start.
+- Uploads use bounded 4 MiB parts and commit only after the complete source is read. **Same-name files conflict: no in-place overwrite or rename.** `--force` never deletes an old file before uploading. CLI supports ordinary folder creation and deletion; asynchronous folder deletion must finish before reporting success.
+- Feishu checks resource permissions when an operation runs. Public permission introspection does not enumerate folder; application scopes are not presented as verified folder edit permission. A 403 is not retried.
+- A strong content revision is not confirmed by the public API. Browsing again rotates temporary cache epochs and rereads headers; same-size in-place changes before refreshing are not guaranteed strongly consistent. Permanently retained files are explicit local copies, not proof of the latest remote version.
+- Only Bearer authorization is implemented. DPoP tokens are rejected rather than misused as Bearer. Public third-party Doubao Drive compatibility is unconfirmed and is not claimed.
+
+CLI authorization also needs no callback and accepts no plaintext App Secret argument:
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET --root-folder fldxxx --writable
+omy remote ls <place-ID>
+omy remote upload <place-ID> ./archive.omy /
+omy remote download <place-ID> fs:file:<file-token> ./archive.omy
+```
+
+`--app-secret-file`, `--app-secret-stdin`, or hidden terminal input are alternatives. Name paths such as `/one/two/file` are supported; ambiguous names must use an exact `fs:file:<token>` rather than choosing the first match. Local protocol tests cover the integration; the native type selector, app form, read-only default, and cancellation have been smoke-tested. The current investigation confirms that the new authorization page filters historical scopes and terminates empty-scope flows. New logins now use operation-level scopes; production authorization and Drive operations await acceptance through a new device link.
+
+macOS `open` and Linux `xdg-open` also run in the background with exit-status checks. Android currently uses copying. On Windows the native-open attempt previously showed no browser in PIP and still requires visible-window acceptance; macOS/Linux have not been verified on real devices.
+
+### App checks before first authorization
+
+The check verifies credentials, queries **this app's user scopes**, and lists each required permission: ✓ enabled, ✕ not enabled, ? not readable yet. Until everything is ready the primary button is **Enable permissions**, which opens the Feishu permission page prefilled with the app and scopes; after enabling them in the console, switching back to the omy window **re-checks automatically**. With missing scopes you can still choose **Sign in anyway** and let the Feishu device page enable and authorize them; disabled apps still block starting. **Edit app details** returns to the form (the App Secret must be entered again).
+
+The scope query itself requires the "get app info" permission (`application:application:self_manage`, app identity). The **Enable permissions** link includes it **together with** the work scopes, so the next check can read the list; it is used only for this query and never requested in user authorization. When the query is restricted you can also choose **Sign in anyway** to request the selected read/write scopes. `offline_access` is included only when the query confirms it is enabled; otherwise the connection uses a short-term login. Credentials stay behind a Rust-only handle for up to ten minutes; closing or locking clears it.
+
+At the application-token step, error code `21001` (seen both as `HTTP400 + invalid_scope` and as `HTTP200` without an error field; 5xx excluded) permits one attempt through the public legacy custom-app credential endpoint before continuing the own-app scope query. If the permission-list query itself returns an unknown error code, the result is **Can't check automatically** with the code shown, and **Sign in anyway** stays available instead of blocking setup. An App ID alone is enough for **Enable permissions** to open the scope-filtered permission page, without a Secret.
+
+CLI `app-check` uses the same secret channels; inspect `state` after exit 0. `login` / `reauthorize` check first and request the same operation-level scope set. Missing work scopes can be enabled on the device page; disabled apps return `FEISHU_APP_CHECK_REQUIRED` / `app_preflight`, exit 1. The old `--app-permissions-checked` flag remains compatible but hidden.
+
+```sh
+omy remote feishu app-check --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET --json
+```
+
+### Authorization failure diagnostics
+
+**Error 21001 (platform policy)**: Feishu's platform-side access control rejected the app. It is not a permission or configuration problem, and no client can work around it. Since 2026-10 it mainly affects custom apps created under Doubao accounts: both app-credential endpoints (new and legacy) return 21001, and the authorization page says the current account cannot use the app, listing every permission as not grantable; enabling permissions or publishing versions does not change the result. omy states this cause directly. The workaround reported by the community is to create the custom app under an enterprise account not linked to Doubao and share or move the folders there; Feishu has not published an official explanation.
+
+If the authorization page says the current account cannot use the app and lists every permission as "cannot be granted", first confirm the app has a published version under **Version Management & Release** whose availability includes the account, and that it was approved (sensitive scopes need an organization admin). These are known prerequisites but **not confirmed to be the only cause**: the same message has been seen with all of them met, so keep the step and error code from the authorization dialog when troubleshooting. Reading **My Space** requires user identity; app identity cannot read personal Drive files. Both GUI and CLI show this hint on `access_denied`.
+
+The dialog shows the failed step, a brief reason, and the Feishu error code. `invalid_scope` includes the requested scopes. Official fixed token `status_message` values distinguish no authorizable scopes, pending scope adaptation, an app-owner requirement, and pending review; unknown text remains access_denied. Code 20096 alone is not used to guess a cause. Logs and CLI JSON retain safe classifications and stage/HTTP/code without secrets or free-text responses.
+
+CLI authorization failures exit 1 with `FEISHU_OAUTH_FAILED` and `oauth_diagnostic`. A live attempt recorded `token_poll / access_denied / 400 / 20096`; the first-connection fixes still require live-account acceptance.
+
+### Permission checks and recovery
+
+Click **Check permissions** on a Feishu row in the remote location list (under **More** on mobile). The check reads scopes actually granted to the current login and requests one directory page to verify root listing. It creates no test files and requires no additional app-management scopes.
+
+- **App scope missing**: required scopes are listed with **Enable required permissions**, **Copy link**, and **Show QR code**. The link is bound to the current app and scopes.
+- **Current login scope missing**: authorize and check again after permissions take effect. Existing locations reuse protected app credentials and keep the account, root, and read/write configuration.
+- **Resource access denied**: check sharing permissions for this account or the enterprise security policy.
+- The check reads one directory page and lists each operation's actual token scopes. Uploads and individual downloads validate resource access when performed. Read-only configuration stays read-only.
+- The permission page filters the required scopes; choose **Batch enable** and submit an app version when review is needed. Without `offline_access`, authorize again after expiry.
+
+The CLI uses the same diagnostics and recovery:
+
+```sh
+omy remote feishu check <place-ID>
+omy remote feishu check <place-ID> --json
+omy remote feishu reauthorize <place-ID>
+```
+
+Some byte reads crossing the synchronous core boundary may still report a generic read failure if access is revoked mid-transfer. Open this location's permission check instead; permissions and uploads are not restarted automatically. The new permission dialog has not been native-GUI smoke-tested, and live permission pages, phone scanning and account operations remain untested.
+
+`check` exits 0 when diagnosis completes; inspect `checks`, `directory_access` and `issue` for missing permissions. Connection/login failures exit non-zero. Ordinary permission failures return `FEISHU_PERMISSION_REQUIRED` and `permission_issue` in JSON, or a link and terminal QR code in human output. Authorization/uploads are not retried automatically. Full app-console scope inventories and review status are outside this check.
 
 ## Telegram
 
@@ -153,7 +230,7 @@ At the bottom of the sidebar's **Remote locations** section, click **New remote 
 After importing, omy and the desktop client **share a single sign-in session**, not two: signing out in the desktop client ends it in omy as well.
 :::
 
-The sign-in (which contains account credentials) is encrypted and stored on this machine. The key is held by the system credential store, and **omy never falls back to plain text** when that store is unavailable, at the cost of signing in again on every launch.
+The sign-in (which contains account credentials) is encrypted and stored on this machine. The key is held by the system credential store, and **omy never falls back to plain text** when that store is unavailable: the sign-in keeps working until you quit, and setting a password for the location (see below) saves it so that you only need that password next time. Without one, you sign in again on the next launch.
 
 **Encryption is off by default and optional.** Accounts without an omy password stay as they are and connect automatically as before. To add a layer of omy-password protection to a sensitive account, there are two entry points:
 
@@ -162,7 +239,7 @@ The sign-in (which contains account credentials) is encrypted and stored on this
 
 The key is the password you set. It shares the **same session key pool** as ordinary .omy files and other encrypted locations: omy remembers every encrypted vault it has seen (only the public salt and Argon2 parameters from the file header, never the password), so with the same password, unlocking a local file first or any one location first automatically unlocks all other same-password vaults and Telegram locations without retyping; the "N passwords unlocked" indicator counts distinct passwords.
 
-**Once encrypted**, the location shows as encrypted (with a lock badge). On a cold start, before you type the password, it shows as **locked** — you can see its name but can't enter, with a prompt to unlock first; after you enter the correct password you're in and it connects automatically. The name stays visible while locked. **Locations that are not encrypted are unaffected** and open directly.
+**Once encrypted**, the location shows as encrypted (with a lock badge). On a cold start, before you type the password, it shows as **locked** — you can see its name but can't enter, with a prompt to unlock first; after you enter the correct password you're in and it connects automatically. The name stays visible while locked. **Locations that are not encrypted are unaffected** and open directly. Signing in to the same account again keeps the password; if the location is still locked, omy asks you to open it first.
 
 ::: tip Most networks need a proxy
 Direct connections to Telegram's data centres fail on many networks. Telegram uses one **global proxy policy**, managed under **Settings → Remote locations → Telegram proxy**. Every account and every path—QR sign-in, phone sign-in, tdata import, browsing, downloads, uploads, remote copies, message reading, forwarding, and group creation—uses that same policy.
@@ -186,6 +263,8 @@ There are two ways to get rid of a Telegram location, and their consequences dif
 |---|---|---|
 | **Remove from list** (✕) | Kept on this machine | Add it back directly, no new QR code |
 | **Delete account** (🗑️) | Deleted as well | Scan a QR code or import tdata again |
+
+Accounts you removed are listed under **New remote location**: click **Add back**, or delete the sign-in for good there. Signing in to the same account again also reuses the original location.
 
 The latter cannot be undone, and says so before you confirm. Note also that **removing a location from the list does not delete files you kept permanently** — they still occupy disk space; clear them from the permanent list in Settings.
 
@@ -232,7 +311,7 @@ Inside a conversation, the filter button at the right edge of the search box ope
 
 To mix AND and OR, click **Add group**: a group has its own "All of these / Any of these / Not all of these / None of these" setting and counts as a single condition in the level above. Groups nest up to two levels — for example "video, AND (extension is mkv OR text contains 'outtakes')". The AND / OR labels between conditions can be clicked to switch how that whole group is combined.
 
-Every condition can be negated ("does not contain", "is not", "outside range"). When negated, text-only messages without a file count as matches for the extension and size conditions. Message-text conditions are sent to Telegram's servers, the same as server-side search above.
+Every condition can be negated ("does not contain", "is not", "outside range"). When negated, text-only messages without a file count as matches for the extension and size conditions. Message-text conditions are sent to Telegram's servers, the same as server-side search above. Telegram matches whole words, so part of a word may not be found; when scanning ends, omy notes that the results may be incomplete.
 
 Matches are listed below as the chat is scanned; scrolling to the end keeps scanning older history. **Select all matches** selects *every* match, including messages not scanned yet: when you run an action, omy keeps walking the whole conversation and skips only the items you unticked, so until scanning finishes the count shows as "N+". With a selection you can:
 
@@ -241,11 +320,13 @@ Matches are listed below as the chat is scanned; scrolling to the end keeps scan
 - **Add to virtual remote…**: create a reference to each file in a virtual remote;
 - **Upload to…**: copy to another remote location.
 
-A batch action appears in Transfers as a parent task that can be paused, resumed, cancelled and retried for failed items. File actions skip messages without downloadable files. Forwarding preserves chronological order in batches of up to 100. An uncertain forward result is not blindly retried; check the destination first.
+A batch action appears in Transfers as a parent task that can be paused, resumed, cancelled and retried for failed items. File actions skip messages without downloadable files. Forwarding preserves chronological order in batches of up to 100; service messages such as "X joined the group" never count as matches. An uncertain forward result is not blindly retried; check the destination first.
 
 ### Uploading
 
 When uploading into a writable conversation, omy always sends **as a file** rather than letting the client classify by content. Sending as a photo makes the server re-encode the data, which is fatal for ciphertext — and the resulting failure points at the key rather than at the upload method.
+
+Telegram accepts files up to about 2 GB, or about 4 GB with Premium; anything larger is rejected before uploading starts.
 
 ### Current limitations
 
@@ -304,10 +385,17 @@ Remote locations are not limited to the GUI. The `omy remote` subcommands read a
 
 | Capability | GUI | CLI |
 |---|---|---|
-| WebDAV location: add (with liveness probe) / list / show / rename / remove | ✅ | ✅ |
+| Feishu: own-app preflight, missing-scope blocking and scope-filtered authorization | Wired, live query pending | app-check / login / reauthorize, shared preflight |
+| Feishu: one-step permission link from App ID alone (including app-info management scope) | Wired, live account not tested | permission-link, shared link builder |
+| Feishu: automatic re-check when returning from the console | Wired | Not applicable: a terminal has no window focus; rerun app-check |
+| Feishu: granted-scope checks, permission link/QR, existing-location reauthorization | Wired, live account not tested | check / reauthorize, shared backend |
+| Feishu: own app, callback-free device authorization, read-only default | Wired, live account not tested | Wired, shared authorization backend |
+| Feishu: ordinary file/folder browsing, download, streamed upload/copy, permanent retention | Wired, native GUI not tested | Wired, local protocol verified |
+| Feishu: ordinary mkdir/delete; same-name overwrite and in-place rename | No general mkdir/delete UI; overwrite/rename unsupported | mkdir/delete available; overwrite/rename unsupported |
+| WebDAV location: add (with liveness probe) / list / show / edit / remove | ✅ | ✅ (`edit-webdav`) |
 | Telegram: QR-code login (terminal QR) | ✅ | ✅ |
 | Telegram: phone-number `phone`, import desktop `tdata` | ✅ | ✅ (wired, not tested against a real account) |
-| Telegram: detach (keep session) vs logout (destroy session) | ✅ | ✅ |
+| Telegram: detach (keep session) vs logout (destroy session), and attach to add it back | ✅ | ✅ |
 | Telegram: global proxy proxy-*, pre-login `check`, local `status` | ✅ | ✅ (`check` probes live) |
 | Telegram: custom app identity app-id-* (encrypted envelope) | ✅ | ✅ |
 | Telegram: per-place encrypt / unlock / lock / decrypt (offline) | ✅ | ✅ (offline) |
@@ -329,7 +417,8 @@ A few CLI-specific constraints:
 
 - **Passwords never hit the command line**: the WebDAV password, the Telegram two-step password, the per-place password, the virtual-favorites password, and the custom `api_hash` all come only from interactive hidden input / `--password-stdin` / `--password-file` / `--password-env` (or their `--code-*` / `--passcode-*` / `--hash-*` equivalents); there is no `--password`. Anonymous WebDAV needs an explicit `--anonymous` (mutually exclusive with any password channel) — it is no longer "leave the password blank".
 - **The file commands' `--password-*` is only needed for an encrypted Telegram place**: `ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin|unpin` all carry this place-password channel, but it unlocks a per-place-encrypted Telegram session and is unrelated to the `.omy` file password. WebDAV places, unencrypted places, and places the local machine key can already unlock need none — when it's not needed the command neither prompts nor consumes stdin. `remote copy` splits it per side as `--source-password-*` / `--dest-password-*`; when both ends need a password you can't read both from stdin (a single stdin stream is read once). For `remote decrypt`, `--password-*` is the file password and `--place-password-*` is the place-session password — don't mix them.
-- **Overwriting needs an explicit `--force`**: `upload` / `download` / `copy` / `decrypt` refuse to overwrite an existing same-name target by default; add `--force` to confirm. For `delete`, `--force` skips the "permanent delete" confirm.
+- **Overwriting needs an explicit `--force`**: `upload` / `download` / `copy` / `move` / `decrypt` refuse to overwrite an existing same-name target by default; add `--force` to confirm. A folder with that name is never replaced, even with `--force`. For `delete`, `--force` skips the "permanent delete" confirm.
+- **Telegram items are addressed by id, not by path**: `ls <place>` lists conversations and `ls <place> tg:<chat>` lists the files in one; every row carries its id. `download` / `delete` / `decrypt` / `cache pin` take `tg:<chat>:<message>`, and `upload` takes `tg:<chat>` as its destination. For `copy`, write the destination as `p2:tg:<chat>/new-name`, or just the conversation to keep the source file's name.
 - **Remote paths can't escape**: any `..` segment in a remote path is rejected before a request is sent.
 - **The QR code goes to stderr and never into `--json`**: half-block Unicode in a real terminal, falling back to plain ASCII when piped/redirected (non-TTY), with a copyable `tg://` link always printed — but that short-lived login ticket goes to **stderr only, never into the structured stdout**, so `--json | tee …` can't persist it into a log. In a non-interactive run a wrong two-step password fails after a single attempt.
 - **Proxy and app identity are globally same-source**: `telegram proxy-set` (manual `--url` vs follow-system `--system`, mutually exclusive) applies to every account; the `--proxy` on `login` / `phone` / `tdata import` is a one-off per-login override. `proxy-status` shows what is currently in effect; `proxy-reset` returns to following the system proxy. QR, phone, and tdata login — and every later reconnect / open-session — use the **same** api_id / api_hash and proxy. The one exception is tdata import, which forces the built-in api_id 2040 (that key comes from Telegram Desktop); the proxy stays same-source.
@@ -356,7 +445,11 @@ system to keep.
 This means **copying the configuration file to another machine gets you
 nothing** — the key is not there. Equally, if you move to a new computer or
 clear your keychain, the locations are still listed but you have to enter the
-password again.
+password again (under **Edit…** on the location).
+
+If the keychain just cannot be opened right now (omy started with the system
+and it is still locked, for example), saved passwords are kept as they are and
+omy tries again when you use the location.
 
 ::: warning What it does and does not protect against
 It protects against: the configuration file being copied, the disk being pulled
@@ -372,7 +465,7 @@ needs a "verify your fingerprint every time" tier, which does not exist yet.
 On Linux something implementing Secret Service must be present (installing a
 desktop environment usually brings one). Without it omy does **not** fall back
 to storing the password in plain text — the location is still saved, the
-password is not, and you enter it each time you start. Settings shows which
+password is not, and you enter it under **Edit…** each time you start. Settings shows which
 state you are in.
 
 The kernel keyring (keyutils) would also work, but it is cleared on reboot,

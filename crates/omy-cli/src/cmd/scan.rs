@@ -55,6 +55,10 @@ pub struct Args {
     #[arg(long, value_name = "VAR")]
     pub password_env: Vec<String>,
 
+    /// 使用本机已保存私钥的指纹，可重复；未指定密码时仅用私钥扫描
+    #[arg(long)]
+    pub private_key: Vec<String>,
+
     /// 同时列出未匹配的文件
     #[arg(long)]
     pub show_locked: bool,
@@ -74,7 +78,8 @@ pub struct Args {
 ///
 /// 目录不可访问、密码读取失败，或目录内没有可用于取 salt 的 omy 文件时返回错误。
 pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
-    let passwords = collect_passwords(a)?;
+    let private = super::file_keys::private_keys(ctx, &a.private_key)?;
+    let passwords = zeroize::Zeroizing::new(collect_passwords(a)?);
 
     let dirs: Vec<PathBuf> = if a.dirs.is_empty() {
         if ctx.cfg.scan.paths.is_empty() {
@@ -133,9 +138,10 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     ));
 
     let mut session = SessionKeys::new();
+    for (i, key) in private.into_iter().enumerate() { session.add_private_key(&format!("private-key-{}", i + 1), key)?; }
     let mut derivations = 0usize;
     for (salt, params) in &vaults {
-        for (label, pw) in &passwords {
+        for (label, pw) in passwords.iter() {
             // Argon2 在此处运行：vault 配置数 × 密码数 次，与文件数无关。
             // 同一 salt 下成千上万个文件复用同一个 KEK。
             //
@@ -262,7 +268,7 @@ fn collect_passwords(a: &Args) -> Result<Vec<(String, String)>> {
         let pw = read_password(&src, v, false)?;
         out.push((format!("env:{v}"), String::from_utf8_lossy(&pw).into_owned()));
     }
-    if out.is_empty() {
+    if out.is_empty() && a.private_key.is_empty() {
         let pw = read_password(&PasswordSource::default(), t("prompt.password"), false)?;
         out.push((
             String::from("interactive"),

@@ -143,16 +143,29 @@ impl Kek {
     ///
     /// # Errors
     ///
-    /// Argon2 参数非法（如内存成本过小）时返回 [`Error::KeyDerivation`]。
+    /// Argon2 参数非法、超出解析上界，或内存不够时返回 [`Error::KeyDerivation`]。
     pub fn from_password(password: &[u8], vault_salt: &[u8], params: Argon2Params) -> Result<Self> {
         use argon2::{Algorithm, Argon2, Version};
 
+        params.check_limits().map_err(|_| Error::KeyDerivation {
+            reason: "Argon2 parameters exceed the supported range",
+        })?;
         let p = argon2::Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
             .map_err(|_| Error::KeyDerivation { reason: "invalid Argon2 parameters" })?;
         let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
 
+        // 自己分配工作内存：`hash_password_into` 内部用 `vec!`，分配失败会直接
+        // abort 整个进程。合法的高强度档要 1 GiB，32 位手机上确实可能给不出来，
+        // 那时应当报错，而不是让应用消失
+        let need = a2.params().block_count();
+        let mut blocks: Vec<argon2::Block> = Vec::new();
+        blocks
+            .try_reserve_exact(need)
+            .map_err(|_| Error::KeyDerivation { reason: "not enough memory for Argon2" })?;
+        blocks.resize(need, argon2::Block::default());
+
         let mut out = [0u8; KEY_LEN];
-        a2.hash_password_into(password, vault_salt, &mut out)
+        a2.hash_password_into_with_memory(password, vault_salt, &mut out, &mut blocks)
             .map_err(|_| Error::KeyDerivation { reason: "Argon2 hashing failed" })?;
         Ok(Self(SecretKey::from_bytes(out)))
     }
@@ -313,6 +326,25 @@ impl Argon2Params {
     ///
     /// 仅用于复现测试向量，**生产环境禁用**。
     pub const TEST_WEAK: Self = Self { m_kib: 64, t: 1, p: 1 };
+
+    /// 参数来自不可信的文件时，确认它没有超出解析上界。
+    ///
+    /// # Errors
+    ///
+    /// 超出 [`crate::header::parse_limits`] 时返回 [`Error::MalformedHeader`]。
+    pub fn check_limits(self) -> Result<()> {
+        use crate::header::parse_limits as lim;
+        let work = u64::from(self.m_kib).saturating_mul(u64::from(self.t));
+        if self.m_kib > lim::MAX_ARGON2_M_KIB
+            || work > lim::MAX_ARGON2_WORK
+            || self.p > lim::MAX_ARGON2_P
+        {
+            return Err(Error::MalformedHeader {
+                reason: "Argon2 parameters exceed the parse limit",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for Argon2Params {
@@ -441,7 +473,67 @@ pub fn chunk_aad(file_uuid: &[u8; 16], index: u32) -> [u8; 20] {
 /// 安全性依据：每个 slot 的包裹密钥由 `(KEK, file_uuid, slot_index)` 唯一确定，
 /// 每个 TLV 密钥由 `(FEK, tlv_type)` 唯一确定，因此同一密钥永不重复使用，
 /// 零 nonce 不会导致 nonce 复用。
+///
+/// 前提是这把密钥**只加密一次**。同一个对象里会被改写的内容（槽位目录）不满足
+/// 这一条，改写时用 [`seal_rewritable`]。
 pub const ZERO_NONCE: [u8; NONCE_LEN] = [0u8; NONCE_LEN];
+
+/// [`seal_rewritable`] 比明文多出的字节数，与 AEAD 标签一样长。
+pub const REWRITABLE_OVERHEAD: usize = 16;
+
+/// 加密会在原地反复改写的小块内容（目前只有槽位目录）。
+///
+/// 改写时密钥不变，又没有地方存新的随机数：文件头的长度是写死的，多一个字节就得
+/// 重写整个文件。继续用零 nonce 的话，拿到改写前后两个版本的人把密文一异或，就
+/// 得到两份明文的差，能看出哪个槽加了人、哪个槽删了人。
+///
+/// 所以用 SIV 的构造：标签由明文算出，密钥流再由标签派生。
+///
+/// ```text
+/// tag = HMAC-SHA256(K1, plaintext)[..16]
+/// ct  = tag || plaintext XOR HKDF(K2, salt=tag)
+/// ```
+///
+/// 内容不同则标签不同、密钥流也不同；内容相同则密文相同，只泄露「没有变化」。
+/// 输出与 AEAD 等长，可以原地替换。
+///
+/// # Errors
+///
+/// 明文长到 HKDF 给不出那么多密钥流（约 8 KB）时返回。
+pub fn seal_rewritable(key: &SecretKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let tag = rewritable_tag(key, plaintext);
+    let mut out = tag.to_vec();
+    out.extend_from_slice(plaintext);
+    xor_rewritable(key, &tag, out.get_mut(REWRITABLE_OVERHEAD..).unwrap_or_default())?;
+    Ok(out)
+}
+
+/// 解开 [`seal_rewritable`] 的输出。认证失败返回 `None`。
+#[must_use]
+pub fn open_rewritable(key: &SecretKey, sealed: &[u8]) -> Option<Vec<u8>> {
+    use subtle::ConstantTimeEq;
+    let (tag, body) = sealed.split_at_checked(REWRITABLE_OVERHEAD)?;
+    let mut plain = body.to_vec();
+    xor_rewritable(key, tag, &mut plain).ok()?;
+    bool::from(rewritable_tag(key, &plain).ct_eq(tag)).then_some(plain)
+}
+
+fn rewritable_tag(key: &SecretKey, plaintext: &[u8]) -> [u8; REWRITABLE_OVERHEAD] {
+    // 不直接拿 key 算：它同时是零 nonce 那次加密的密钥，两种用途要分开
+    let mac = header_mac(&derive_from_secret(key, &[0u8; 16], b"omy/v1/rewritable-mac"), plaintext);
+    let mut tag = [0u8; REWRITABLE_OVERHEAD];
+    tag.iter_mut().zip(mac).for_each(|(t, m)| *t = m);
+    tag
+}
+
+fn xor_rewritable(key: &SecretKey, tag: &[u8], data: &mut [u8]) -> Result<()> {
+    let mut stream = zeroize::Zeroizing::new(vec![0u8; data.len()]);
+    Hkdf::<Sha256>::new(Some(tag), key.as_bytes())
+        .expand(b"omy/v1/rewritable-stream", &mut stream)
+        .map_err(|_| Error::MalformedHeader { reason: "rewritable block too long" })?;
+    data.iter_mut().zip(stream.iter()).for_each(|(d, k)| *d ^= k);
+    Ok(())
+}
 
 /// 计算头部 HMAC-SHA256。
 ///
@@ -471,4 +563,38 @@ pub fn content_hash(data: &[u8]) -> [u8; 32] {
     let mut h = Blake2b::<U32>::new();
     h.update(data);
     h.finalize().into()
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "测试里 panic 就是断言失败的表达方式")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritable_blocks_roundtrip_and_reject_tampering() {
+        let key = SecretKey::from_bytes(core::array::from_fn(|i| (i as u8).wrapping_mul(7) ^ 0x3D));
+        let plain: Vec<u8> = (0..24u8).map(|i| i.wrapping_mul(11)).collect();
+        let sealed = seal_rewritable(&key, &plain).unwrap();
+        assert_eq!(sealed.len(), plain.len() + REWRITABLE_OVERHEAD);
+        assert_eq!(open_rewritable(&key, &sealed), Some(plain.clone()));
+        // 每一个字节都要受保护：漏掉一段的话，改密文就能把某个槽改成「空」，
+        // 下次加密码会把别人的槽覆盖掉
+        for i in 0..sealed.len() {
+            let mut bad = sealed.clone();
+            if let Some(b) = bad.get_mut(i) {
+                *b ^= 1;
+            }
+            assert_eq!(open_rewritable(&key, &bad), None, "第 {i} 个字节被改了却没发现");
+        }
+        assert_eq!(open_rewritable(&key, sealed.get(..REWRITABLE_OVERHEAD - 1).unwrap()), None);
+
+        // 只差一个字节，密钥流也要完全不同
+        let mut other = plain.clone();
+        if let Some(b) = other.last_mut() {
+            *b ^= 1;
+        }
+        let changed = seal_rewritable(&key, &other).unwrap();
+        let same = sealed.iter().zip(&changed).filter(|(a, b)| a == b).count();
+        assert!(same * 2 < plain.len(), "有 {same} 个字节没变，像是复用了密钥流");
+    }
 }

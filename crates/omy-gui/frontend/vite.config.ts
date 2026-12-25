@@ -59,6 +59,8 @@ export default defineConfig({
     // 目标跟随 Tauri 的 WebView 下限：
     // Windows 是 WebView2（常青，跟随 Edge），macOS 12+ 的 WKWebView，
     // Linux 的 WebKitGTK 2.36+。es2022 在这三者上都完整支持。
+    // Android 的 WebView 由系统或应用商店更新，可能更旧，读不懂时由
+    // public/boot-check.js 提示；改这里要同步它判断「太旧」的那一行。
     target: 'es2022',
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },

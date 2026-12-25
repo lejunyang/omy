@@ -1,4 +1,4 @@
-/** 加密收尾：漏掉的文件要说出来，转换产生的明文中间文件要清掉。
+/** 加密与还原的收尾：漏掉的文件要说出来，转换产生的明文中间文件要清掉。
  *
  * 这两件事出错时界面看起来都是「加密成功」，所以只能靠测试守着。
  */
@@ -7,12 +7,15 @@ import { flushPromises, mount, shallowMount } from '@vue/test-utils';
 
 const h = vi.hoisted(() => ({
   encryptPaths: vi.fn(),
+  decryptPaths: vi.fn(),
   convertVideo: vi.fn(),
   discardConverted: vi.fn(async (_token: string | null) => {}),
 }));
 
 vi.mock('./api', () => ({
   encryptPaths: h.encryptPaths,
+  decryptPaths: h.decryptPaths,
+  onDecryptProgress: vi.fn(async () => () => {}),
   convertVideo: h.convertVideo,
   discardConverted: h.discardConverted,
   onEncryptProgress: vi.fn(async () => () => {}),
@@ -27,7 +30,7 @@ vi.mock('./store', () => ({ plainUrl: () => 'x' }));
 // 重载列表与本测试无关，且要一整套浏览命令
 vi.mock('./store/local', () => ({
   encryptable: { value: [{ path: '/d/photos' }] },
-  restorable: { value: [] },
+  restorable: { value: [{ path: '/d/x', entry_id: '', is_encrypted_dir: true }] },
   reload: vi.fn(async () => {}),
 }));
 vi.mock('./i18n', () => ({
@@ -38,7 +41,7 @@ vi.mock('./i18n', () => ({
   formatSize: (n: number) => String(n),
 }));
 
-import { encryptSelected } from './store/crypto-ops';
+import { encryptSelected, restoreSelected } from './store/crypto-ops';
 import { state } from './store/state';
 import EncryptDialog from './components/EncryptDialog.vue';
 import VideoDialog from './components/VideoDialog.vue';
@@ -82,6 +85,28 @@ describe('没能加密进去的条目', () => {
     await encryptSelected({});
     expect(state.error).toBe('');
     expect(state.notice).toContain('notice.encrypted');
+  });
+});
+
+describe('没能还原出来的条目', () => {
+  /** 不这样会怎样：界面说「已还原」，用户接着把密文删了，坏掉的那个文件再也没有机会抢救。 */
+  it('要点名，而且不自动消失', async () => {
+    h.decryptPaths.mockResolvedValue({
+      items: [{ output: '/d/photos', skipped: [['a.jpg', 'damaged']] }],
+      failed: [],
+    });
+    await restoreSelected({});
+    expect(state.error).toContain('a.jpg');
+    expect(state.error).toContain('[damaged]');
+    expect(state.notice).toBe('');
+  });
+
+  /** 不这样会怎样：按原名找不到文件，以为少还原了。 */
+  it('被改名的要说出来', async () => {
+    h.decryptPaths.mockResolvedValue({ items: [{ output: '/d/photos', adjusted: ['a:b.txt'] }], failed: [] });
+    await restoreSelected({});
+    expect(state.error).toBe('');
+    expect(state.notice).toContain('a:b.txt');
   });
 });
 

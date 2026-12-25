@@ -123,7 +123,7 @@ onMounted(async () => {
             :class="{ picked: place.id === placeId }"
             @click="openPlace(place)"
           >
-            <span>{{ place.kind === 'telegram' ? 'Telegram' : 'WebDAV' }}</span>
+            <span>{{ place.kind === 'telegram' ? 'Telegram' : place.kind === 'feishu' ? i18n.t('feishu.title') : 'WebDAV' }}</span>
             <strong>{{ place.name }}</strong>
           </button>
         </div>

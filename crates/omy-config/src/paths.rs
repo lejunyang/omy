@@ -189,15 +189,20 @@ pub fn portable_root() -> Option<PathBuf> {
 /// 临时文件再删掉，是唯一可靠的判定。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".omy-write-probe");
-    match std::fs::write(&probe, b"1") {
-        Ok(()) => {
-            // 删不掉不影响可写判定，忽略结果
-            std::fs::remove_file(&probe).ok();
-            true
-        }
-        Err(_) => false,
-    }
+    // 共享探针名会被其它线程/进程先删除；Windows 还会因并发打开同一文件
+    // 暂时报共享冲突，误判目录不可写，令配置和登录态在两个根目录间跳动。
+    static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(".omy-write-probe-{}-{nanos:x}-{seq:x}", std::process::id()));
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) else {
+        return false;
+    };
+    let writable = std::io::Write::write_all(&mut file, b"1").is_ok();
+    drop(file);
+    // 即使写入失败也只清理本次创建的文件，不碰 create_new 拒绝的既有文件。
+    let _ = std::fs::remove_file(&probe);
+    writable
 }
 
 #[cfg(test)]
@@ -245,6 +250,38 @@ mod tests {
 
         let ok = std::env::temp_dir();
         assert!(is_writable(&ok), "临时目录应可写");
+    }
+
+    /// 不这样会怎样：并行探测竞争同一文件，使可写目录被偶发误判成只读、根路径跳变。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn concurrent_write_probes_do_not_share_or_overwrite_files() {
+        let dir = std::env::temp_dir().join(format!("omy-probe-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir(&dir).expect("独立目录");
+        let old_probe = dir.join(".omy-write-probe");
+        std::fs::write(&old_probe, b"untouched").expect("既有文件");
+        let barrier = std::sync::Barrier::new(16);
+        let failed = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let dir = &dir;
+                let barrier = &barrier;
+                let failed = &failed;
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        barrier.wait();
+                        if !is_writable(dir) {
+                            failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(failed.load(std::sync::atomic::Ordering::Relaxed), 0, "并发探测不应使可写目录回退系统根");
+        assert_eq!(std::fs::read(&old_probe).expect("读既有文件"), b"untouched", "探针不能覆盖共享旧文件");
+        assert_eq!(std::fs::read_dir(&dir).expect("列目录").count(), 1, "每个探针只清理自己的临时文件");
+        std::fs::remove_file(old_probe).expect("清既有测试文件");
+        std::fs::remove_dir(dir).expect("清测试目录");
     }
 
     /// 移动端必须不走便携分支。

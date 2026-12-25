@@ -1,149 +1,15 @@
-//! 把 WebDAV 与 Telegram 两种驱动收成一个具体类型，供文件命令无分支复用。
+//! CLI 连接驱动，文件操作统一复用 omy-remote 的 PlaceStore。
 //!
-//! # 为什么是枚举分发而不是 `dyn RemoteStore`
-//!
-//! [`RemoteStore`] 用的是原生 `async fn`（无 `async_trait` 装箱），所以它
-//! **不是对象安全**的——拿不到 `Box<dyn RemoteStore>`。而文件命令（ls/upload/
-//! download/copy/cache）里 `store.list(...)`、`store.read_range(...)` 这些调用
-//! 若要按「是 WebDAV 还是 Telegram」各写一遍，就是把 GUI/CLI 那套「同一业务
-//! 层两处实现」的漂移问题原样复制一遍。
-//!
-//! 枚举分发让两个驱动都通过 [`RemoteStore`] 同一个虚表（静态分发的 match），
-//! 文件命令只面对 [`AnyStore`] 一种类型。新增驱动时只需在这里加一个变体。
+//! RemoteStore 使用原生异步 trait，不能作 dyn 对象；共用枚举分发避免 GUI/CLI
+//! 各维护一份转发逻辑，新驱动的缓存、stat、媒体语义不会只接上一端。
 
 use anyhow::{Result, anyhow, bail};
 use omy_config::SavedPlace;
-use omy_remote::store::Entry;
 use omy_remote::telegram::TelegramStore;
 use omy_remote::webdav::WebDavStore;
-use omy_remote::{Capabilities, RemoteStore, UploadMediaHint};
-use tokio::io::AsyncRead;
 
-/// 一个已连接、可做文件操作的远程驱动。
-#[derive(Debug)]
-pub(crate) enum AnyStore {
-    /// WebDAV。
-    Dav(WebDavStore),
-    /// Telegram（对话即目录）。
-    Tg(TelegramStore),
-}
-
-impl RemoteStore for AnyStore {
-    fn capabilities(&self) -> Capabilities {
-        match self {
-            Self::Dav(s) => s.capabilities(),
-            Self::Tg(s) => s.capabilities(),
-        }
-    }
-
-    async fn effective_capabilities(&self, dir_id: &str) -> omy_remote::Result<Capabilities> {
-        match self {
-            Self::Dav(s) => s.effective_capabilities(dir_id).await,
-            Self::Tg(s) => s.effective_capabilities(dir_id).await,
-        }
-    }
-
-    fn describe(&self) -> String {
-        match self {
-            Self::Dav(s) => s.describe(),
-            Self::Tg(s) => s.describe(),
-        }
-    }
-
-    async fn list(&self, dir_id: &str) -> omy_remote::Result<Vec<Entry>> {
-        match self {
-            Self::Dav(s) => s.list(dir_id).await,
-            Self::Tg(s) => s.list(dir_id).await,
-        }
-    }
-
-    async fn read_range(&self, id: &str, offset: u64, len: u64) -> omy_remote::Result<Vec<u8>> {
-        match self {
-            Self::Dav(s) => s.read_range(id, offset, len).await,
-            Self::Tg(s) => s.read_range(id, offset, len).await,
-        }
-    }
-
-    async fn search(&self, dir_id: &str, query: &str, limit: usize) -> omy_remote::Result<Vec<Entry>> {
-        match self {
-            Self::Dav(s) => s.search(dir_id, query, limit).await,
-            Self::Tg(s) => s.search(dir_id, query, limit).await,
-        }
-    }
-
-    fn child_id(&self, dir_id: &str, name: &str) -> Option<String> {
-        match self {
-            Self::Dav(s) => s.child_id(dir_id, name),
-            Self::Tg(s) => s.child_id(dir_id, name),
-        }
-    }
-
-    async fn upload_media_hint(&self, id: &str) -> omy_remote::Result<Option<UploadMediaHint>> {
-        match self {
-            Self::Dav(s) => s.upload_media_hint(id).await,
-            Self::Tg(s) => s.upload_media_hint(id).await,
-        }
-    }
-
-    async fn write(&self, dir_id: &str, name: &str, data: &[u8]) -> omy_remote::Result<Entry> {
-        match self {
-            Self::Dav(s) => s.write(dir_id, name, data).await,
-            Self::Tg(s) => s.write(dir_id, name, data).await,
-        }
-    }
-
-    async fn write_stream(
-        &self,
-        dir_id: &str,
-        name: &str,
-        size: u64,
-        reader: Box<dyn AsyncRead + Unpin + Send>,
-    ) -> omy_remote::Result<Entry> {
-        match self {
-            Self::Dav(s) => s.write_stream(dir_id, name, size, reader).await,
-            Self::Tg(s) => s.write_stream(dir_id, name, size, reader).await,
-        }
-    }
-
-    async fn write_stream_with_hint(
-        &self,
-        dir_id: &str,
-        name: &str,
-        size: u64,
-        reader: Box<dyn AsyncRead + Unpin + Send>,
-        hint: Option<&UploadMediaHint>,
-    ) -> omy_remote::Result<Entry> {
-        match self {
-            Self::Dav(s) => {
-                s.write_stream_with_hint(dir_id, name, size, reader, hint).await
-            }
-            Self::Tg(s) => {
-                s.write_stream_with_hint(dir_id, name, size, reader, hint).await
-            }
-        }
-    }
-
-    async fn delete(&self, id: &str) -> omy_remote::Result<()> {
-        match self {
-            Self::Dav(s) => s.delete(id).await,
-            Self::Tg(s) => s.delete(id).await,
-        }
-    }
-
-    async fn rename(&self, id: &str, new_name: &str) -> omy_remote::Result<()> {
-        match self {
-            Self::Dav(s) => s.rename(id, new_name).await,
-            Self::Tg(s) => s.rename(id, new_name).await,
-        }
-    }
-
-    async fn create_dir(&self, parent_id: &str, name: &str) -> omy_remote::Result<Entry> {
-        match self {
-            Self::Dav(s) => s.create_dir(parent_id, name).await,
-            Self::Tg(s) => s.create_dir(parent_id, name).await,
-        }
-    }
-}
+/// 已连接驱动统一使用共享 PlaceStore，不在 CLI 再维护一份方法转发。
+pub(crate) type AnyStore = omy_remote::PlaceStore;
 
 /// 从一条配置记录连接出一个可用的驱动。
 ///
@@ -172,6 +38,10 @@ pub(crate) async fn connect_store(
         "webdav" => connect_webdav(sp),
         // Telegram 位置需要联网：先确认本机能拿到登录态，拿不到就提前报错。
         "telegram" => connect_telegram(sp, password, config_path).await,
+        "feishu" => {
+            let path = omy_remote::feishu::register::config_path(config_path)?;
+            Ok(AnyStore::Feishu(omy_remote::feishu::register::store(sp, &path)?))
+        }
         other => bail!("位置 {} 是不支持的类型 {other:?}", sp.id),
     }
 }
@@ -192,7 +62,7 @@ fn connect_webdav(sp: &SavedPlace) -> Result<AnyStore> {
         bail!("位置 {} 缺少 URL", sp.id);
     }
     let store = WebDavStore::new(wcfg).map_err(|e| anyhow!("构造 WebDAV 客户端失败: {e}"))?;
-    Ok(AnyStore::Dav(store))
+    Ok(AnyStore::WebDav(store))
 }
 
 /// 用已保存的 Telegram 登录态连上去。
@@ -219,7 +89,7 @@ async fn connect_telegram(
     let conn = connect::connect_with_password(ctx.app(), ctx.device(), ctx.proxy(), &sp.id, password)
         .await
         .map_err(|e| map_connect_err(&sp.id, password.is_some(), e))?;
-    Ok(AnyStore::Tg(TelegramStore::from_connection(
+    Ok(AnyStore::Telegram(TelegramStore::from_connection(
         conn.client,
         conn.runner,
     )))

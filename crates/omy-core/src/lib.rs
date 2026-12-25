@@ -55,6 +55,7 @@
     )
 )]
 
+pub mod asymmetric;
 pub mod container;
 pub mod crypto;
 pub mod error;

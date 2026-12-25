@@ -26,6 +26,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 mod lock;
+
+/// 长操作使用的独立跨进程锁，不占配置写锁；OAuth 单次刷新等事务用。
+/// 锁随句柄析构或进程退出自动释放，调用方必须传独立的状态文件路径。
+pub struct OperationLock { _guard: lock::FileLock }
+impl OperationLock {
+    /// 获取独占锁，等待有明确上限，不修改状态文件内容。
+    pub fn acquire(path: &Path, timeout: Duration) -> Result<Self> {
+        lock::FileLock::acquire(path, timeout).map(|guard| Self { _guard: guard }).map_err(|e| match e {
+            lock::AcquireError::Io { path, source } => Error::LockAcquire { path, source },
+            lock::AcquireError::Timeout { path, waited } => Error::LockTimeout { path, waited },
+        })
+    }
+}
 mod paths;
 #[cfg(target_os = "android")]
 pub use paths::set_android_dirs;
@@ -112,6 +125,22 @@ pub struct Config {
     pub password_managers: PasswordManagers,
     /// 远程位置与缓存。
     pub remote: Remote,
+    /// 文件公钥与加密保存的私钥，与局域网设备身份完全独立。
+    pub file_keys: Vec<SavedFileKey>,
+}
+
+/// 保存的文件密钥条目。最多八个是单对象限制，不限制本清单长度。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFileKey {
+    /// 公钥指纹，作为稳定条目标识。
+    pub id: String,
+    /// 用户给密钥起的名字。
+    pub name: String,
+    /// 可以分享的公钥文本。
+    pub public_key: String,
+    /// 机器保护的私钥信封，绝不明文保存或返回给前端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_secret: Option<String>,
 }
 
 /// 默认加密参数。
@@ -185,8 +214,13 @@ pub struct Serve {
     pub device_name: Option<String>,
     /// 默认有效期，如 `24h`。
     pub default_expire: Option<String>,
-    /// 启动时自动开启共享。
+    /// 设备库打开后自动继续上次的共享。
+    ///
+    /// 不是应用一启动就开：共享要用本机身份握手，而身份在设备库里加密存着，
+    /// 用户输入设备库密码之前谁也拿不到。
     pub autostart: bool,
+    /// 上次共享的目录，`autostart` 用它。
+    pub last_dir: Option<String>,
 }
 
 /// 界面配置。
@@ -338,6 +372,11 @@ pub struct Remote {
     /// 解开需要本机凭据库里的密钥。配置文件本身被拷走也用不了。
     #[serde(default)]
     pub places: Vec<SavedPlace>,
+    /// 从列表移除、但登录态还留在本机的 Telegram 位置，用来加回来。
+    ///
+    /// 不记的话只剩一个 `telegram-session-pN.json`，不知道是谁的，也没有入口用它。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<SavedPlace>,
     /// 用户自己的 Telegram `api_id`；`None` 表示用内置那一份。
     ///
     /// # 为什么要给这个口子
@@ -414,6 +453,18 @@ pub struct SavedPlace {
     /// 拿到后再补上。少了这个默认，老配置会直接反序列化失败、所有位置丢失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<i64>,
+    /// 飞书公开应用/账号/根目录；App Secret 与令牌另行机器保护，不在配置中。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<FeishuPlace>,
+}
+
+/// 飞书普通云盘的公开定位信息，不含凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeishuPlace {
+    pub app_id: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub root_folder: String,
 }
 
 impl Default for Remote {
@@ -432,6 +483,7 @@ impl Default for Remote {
             telegram_proxy_mode: String::from("system"),
             telegram_proxy: String::new(),
             places: Vec::new(),
+            detached: Vec::new(),
             // 默认用内置 api_id。填自己那一对是逃生口，不是常规配置
             telegram_api_id: None,
             telegram_api_hash: None,
@@ -505,6 +557,12 @@ impl Config {
     ///
     /// 序列化或写盘失败时返回错误。
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.write_over(path, &toml::Table::new())
+    }
+
+    /// `before` 是这次修改之前的样子：那时有、现在没有的键，是被清空了，要从文件里
+    /// 删掉。空值序列化后不产生键，只合并的话清空的设置永远不生效。
+    fn write_over(&self, path: &Path, before: &toml::Table) -> Result<()> {
         let mut table = match std::fs::read_to_string(path) {
             Ok(text) => text.parse::<toml::Table>().unwrap_or_default(),
             // 文件不存在是正常的首次保存；其它读取错误（权限等）也不该
@@ -513,6 +571,7 @@ impl Config {
         };
 
         let mine = toml::Table::try_from(self)?;
+        remove_cleared(&mut table, before, &mine);
         merge_into(&mut table, mine);
 
         let text = toml::to_string_pretty(&table)?;
@@ -562,8 +621,8 @@ impl Config {
     /// 1. 获取锁（阻塞但有超时，见 [`DEFAULT_ACQUIRE_TIMEOUT`](lock::DEFAULT_ACQUIRE_TIMEOUT)）；
     /// 2. **锁内重读**磁盘最新内容（而不是用调用方更早拿到的快照）；
     /// 3. 交给闭包修改这份最新配置；
-    /// 4. **锁内**经 [`save_to`](Self::save_to) 原子写回（tmp + rename，
-    ///    且保留本版本不认识的键）；
+    /// 4. **锁内**原子写回（tmp + rename）。保留本版本不认识的键；闭包清空的
+    ///    设置（`None`、空列表）从文件里删掉；
     /// 5. Drop 释放锁；进程崩溃时内核自动释放，不留残留锁。
     ///
     /// 闭包**不要**再调用别的 `update`/`save`——同进程重入会自己等自己。
@@ -611,16 +670,16 @@ impl Config {
             }
         };
 
+        let before = toml::Table::try_from(&fresh).map_err(Error::from)?;
         let out = f(&mut fresh)?;
-        fresh.save_to(path)?;
+        fresh.write_over(path, &before)?;
         Ok(out)
     }
 
     /// 跨进程锁内对**原始 TOML 表**做读-改-写。
     ///
-    /// 用于 `Config` 结构体表达不了的写：把一个 `Option` 字段对应的键整个删掉
-    /// ——设成 `None` 序列化后不产生键，合并写入删不掉旧值（GUI 的「恢复内置
-    /// Telegram api_id」正是这种）。闭包拿到磁盘上的整份 TOML 表，改完原子写回。
+    /// 用于 `Config` 结构体表达不了的写。只是清空一个字段的话用 [`update_at`]
+    /// 就行。闭包拿到磁盘上的整份 TOML 表，改完原子写回。
     /// 锁、超时、崩溃释放语义与 [`update_at`] 完全一致，只是操作对象是原始表。
     ///
     /// # Errors
@@ -669,6 +728,22 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
         .map(|raw| unknown_keys(&raw, &config))
         .unwrap_or_default();
     Ok(Loaded { config, unknown_keys })
+}
+
+/// 从 `dst` 里删掉 `before` 有而 `after` 没有的键。`dst` 里别的键（本版本不认识的）
+/// 不在 `before` 里，不受影响。
+fn remove_cleared(dst: &mut toml::Table, before: &toml::Table, after: &toml::Table) {
+    for (k, old) in before {
+        match (old, after.get(k), dst.get_mut(k)) {
+            (_, None, _) => {
+                dst.remove(k);
+            }
+            (toml::Value::Table(old), Some(toml::Value::Table(new)), Some(toml::Value::Table(d))) => {
+                remove_cleared(d, old, new);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 用 `src` 的键覆盖 `dst`，逐层合并而不是整表替换。
@@ -872,6 +947,33 @@ theme = \"dark\"
         assert!(r.telegram_proxy.is_empty(), "自动模式不应携带手动代理地址");
     }
 
+    /// 清空的设置要真的从文件里消失，别的键不能跟着丢。
+    ///
+    /// 不这样会怎样：KeePassXC 的自定义路径清空后还是用旧的，永远回不到自动探测；
+    /// 加回来的 Telegram 账号一直列在「移除过的」里。
+    #[test]
+    fn cleared_settings_disappear_from_disk() {
+        let p = tmp("cleared");
+        let raw = "[password_managers.keepassxc]\nproxy_path = \"/old\"\nfuture = 1\n[remote]\nfuture = 2\n";
+        std::fs::write(&p, raw).expect("写初始配置");
+        let set = |path: Option<&str>, detached: Vec<SavedPlace>| {
+            Config::update_at(&p, |c| {
+                c.password_managers.keepassxc.proxy_path = path.map(String::from);
+                c.remote.detached = detached;
+                Ok::<(), Error>(())
+            })
+            .expect("保存");
+            std::fs::read_to_string(&p).expect("读回")
+        };
+        let text = set(Some("/new"), vec![place_with_id("p1")]);
+        assert!(text.contains("/new") && text.contains("p1"), "{text}");
+        let text = set(None, Vec::new());
+        let c = parse(&text, &p).expect("解析").config;
+        assert_eq!(c.password_managers.keepassxc.proxy_path, None, "{text}");
+        assert!(c.remote.detached.is_empty(), "{text}");
+        assert!(text.contains("future = 1") && text.contains("future = 2"), "新版本写的键丢了：{text}");
+    }
+
     /// 合并是逐层的，不能整表替换。
     #[test]
     fn merge_is_recursive() {
@@ -897,6 +999,7 @@ theme = \"dark\"
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         }
     }
 

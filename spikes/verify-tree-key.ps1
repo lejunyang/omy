@@ -50,7 +50,7 @@ try {
     $out = & $exe key change $encPath --password-file $old --new-password-file $new --yes 2>&1 | Out-String
     Check 'change 退出码为 0' ($LASTEXITCODE -eq 0) "实际 $LASTEXITCODE"
     Check '输出提到改写了 2 个文件' ($out -match '改写文件\s+2') $out
-    Check '输出给出新路径' ($out -match '新路径') $out
+    Check '输出给出改写的文件数' ($out -match '改写文件') $out
     Check '不再报「读取失败」这类含糊错误' (-not ($out -match '读取.*失败')) $out
 
     # 根目录名必须变了

@@ -13,6 +13,7 @@ type BackHandler = (source: BackSource) => boolean;
 
 type AndroidBridge = {
   setVideoLandscape(enabled: boolean): void;
+  setHideInRecents(enabled: boolean): void;
 };
 
 declare global {
@@ -37,6 +38,12 @@ export function registerMobileBack(handler: BackHandler): () => void {
 export function requestVideoLandscape(enabled: boolean) {
   document.documentElement.classList.toggle('omy-video-landscape', enabled);
   window.omyAndroid?.setVideoLandscape(enabled);
+}
+
+/** 「最近任务」里不显示应用画面。只有 Android 需要：系统在切走那一刻截图，
+ * 页面还没来得及换成锁定界面。 */
+export function hideInRecents(enabled: boolean) {
+  window.omyAndroid?.setHideInRecents(enabled);
 }
 
 /** 把一次返回 / Esc 交给最上层处理器；有人处理返回 true。 */

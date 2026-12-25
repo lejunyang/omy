@@ -4,6 +4,10 @@ title: Encrypt and decrypt
 
 # Encrypt and decrypt
 
+## Public-key encryption
+
+**Also openable with private keys** in the encrypt dialog, or `--public-key` / `--public-key-file` in the CLI, adds public keys alongside a password. `--no-password` enables public-key-only encryption. Standalone files, `container` and `tree` all work without holding a private key on the encrypting device. Public-key-only mode keeps originals; verify private-key decryption before removing them. See [Public/private keys](passwords.md#public-private-keys-and-key-access).
+
 ## Choosing a cipher
 
 ```bash
@@ -121,6 +125,10 @@ omy decrypt --output-dir ./out *.omy    # batch
 omy decrypt --stdout file.omy | vlc -   # pipe to a player, nothing on disk
 omy decrypt --verify-only file.omy      # check only, write nothing
 ```
+
+If a file or folder of that name already exists, the command fails. Add `--force` to overwrite it.
+
+If some files in a folder are damaged, the others are still restored and the damaged ones are listed. Keep the encrypted copy in that case. The command line and the app both work this way.
 
 For a slice of the content, `cat` takes byte ranges:
 

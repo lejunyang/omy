@@ -96,6 +96,18 @@ pub struct Entry {
     pub media_tab: Option<&'static str>,
 }
 
+/// 目标名字已经被占用时怎么办。
+///
+/// 做成必填参数而不是默认覆盖：WebDAV 的 PUT 与 MOVE 天生会盖掉旧文件，
+/// 哪个调用方忘了想这件事，用户的旧文件就没了，而且没有任何提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnExisting {
+    /// 报 [`crate::Error::AlreadyExists`]，不动原来的文件。
+    Refuse,
+    /// 用户明确同意覆盖。只对文件生效，文件夹永远不会被一个文件替换掉。
+    Replace,
+}
+
 /// 远程存储契约。
 ///
 /// 实现者只需做字节搬运与目录列举；识别 omy 文件、解密、播放全部由
@@ -120,6 +132,14 @@ pub trait RemoteStore: Send + Sync {
     /// 显示写入口」这类粗判断。
     fn capabilities(&self) -> Capabilities;
 
+    /// 服务端要求暂停请求时，还要等多久；没有限制时为空。
+    ///
+    /// 限制期内读取会直接返回 [`crate::Error::RateLimited`]，不再碰网络：继续请求
+    /// 只会让限制更久，对账号也有风险。长任务据此等到时间再接着做。
+    fn cooldown(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// 在某个目录下的**有效能力**。
     ///
     /// 默认等于位置级能力——这对目录间能力一致的位置（本地、WebDAV）是正确的，
@@ -129,6 +149,9 @@ pub trait RemoteStore: Send + Sync {
     /// 位置级声明不再是上界，那么任何基于位置级做的粗判断（例如「整个位置只读，
     /// 不必显示上传按钮」）都会漏掉该目录，表现为「某个目录里明明能传，
     /// 入口却不出现」。
+    ///
+    /// 不支持目录权限探测的驱动只能按配置和真实授权 scope 收窄，并明确注明
+    /// 资源权限仍由服务端执行时检查；调用方不能把这类结果说成“已验证目录可写”。
     ///
     /// # Errors
     ///
@@ -141,6 +164,21 @@ pub trait RemoteStore: Send + Sync {
 
     /// 位置的可读描述，用于错误信息与日志。
     fn describe(&self) -> String;
+
+    /// 远端缺少强版本时用会话世代隔离普通块缓存，不能把同长度当成未修改。
+    fn cache_namespace(&self) -> String { String::new() }
+
+    /// `id` 现在是哪个版本，本机缓存拿它区分新旧。内容换了它就要变。
+    ///
+    /// `None` 表示不知道，这时不能用以前存的文件头：换成同样大小的新文件后，
+    /// 旧文件头会一直解出旧内容，而且怎么刷新都不变。默认是空串，给内容不会就地
+    /// 改变的存储用（Telegram 改文件等于换一条消息）。
+    ///
+    /// 只看已经知道的，不发请求：列目录时每个文件都要问一次。
+    fn content_version(&self, id: &str) -> Option<String> { let _ = id; Some(String::new()) }
+
+    /// 按需补齐未知大小等元信息；默认驱动继续使用列目录得到的元信息。
+    async fn stat(&self, id: &str) -> Result<Option<Entry>> { let _ = id; Ok(None) }
 
     /// 列出目录内容。`dir_id` 为空表示根。
     ///
@@ -196,6 +234,18 @@ pub trait RemoteStore: Send + Sync {
     fn child_id(&self, dir_id: &str, name: &str) -> Option<String> {
         let _ = (dir_id, name);
         None
+    }
+
+    /// 目录里叫这个名字的条目，没有时返回 `None`。
+    ///
+    /// 默认列一遍目录；能按路径直接问的驱动应当覆盖，目录里有几万个文件时
+    /// 逐个上传会把同一份列表拉几万遍。
+    ///
+    /// # Errors
+    ///
+    /// 网络失败、认证失败或目录不存在时返回。
+    async fn lookup(&self, dir_id: &str, name: &str) -> Result<Option<Entry>> {
+        Ok(self.list(dir_id).await?.into_iter().find(|e| e.name == name))
     }
 
     /// 查询一个源条目在“下载后重新上传”时应保留的媒体语义。
@@ -274,9 +324,10 @@ pub trait RemoteStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// 位置只读或目标不存在时返回。
-    async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
-        let _ = (id, new_name);
+    /// 位置只读或目标不存在时返回；新名字已被占用而 `existing` 要求拒绝时返回
+    /// [`crate::Error::AlreadyExists`]。
+    async fn rename(&self, id: &str, new_name: &str, existing: OnExisting) -> Result<()> {
+        let _ = (id, new_name, existing);
         Err(crate::Error::Unsupported("rename"))
     }
 
@@ -329,7 +380,7 @@ mod tests {
             Err(crate::Error::Unsupported("write"))
         ));
         assert!(matches!(
-            rt.block_on(s.rename("x", "y")),
+            rt.block_on(s.rename("x", "y", OnExisting::Refuse)),
             Err(crate::Error::Unsupported("rename"))
         ));
     }

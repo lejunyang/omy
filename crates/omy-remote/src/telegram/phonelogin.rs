@@ -18,11 +18,12 @@
 use std::sync::Arc;
 
 use grammers_client::{tl, Client, InvocationError, SignInError};
-use grammers_mtsender::{ConnectionParams, SenderPool};
+use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolHandle};
 use grammers_session::storages::MemorySession;
 
 use crate::telegram::appid::AppId;
 use crate::telegram::auth::{shape_of, SendCodeOutcome, SentCodeKind};
+use crate::telegram::dc::{migrate_target, move_home};
 use crate::telegram::device::DeviceInfo;
 use crate::telegram::login::CodeShape;
 use crate::telegram::qrlogin::QrError;
@@ -57,6 +58,7 @@ pub enum PhoneEvent {
 /// drop 时断开。
 pub struct PhoneSession {
     client: Client,
+    pool: SenderPoolHandle,
     session: Arc<MemorySession>,
     app: AppId,
     /// 驱动 I/O 的后台任务。drop 掉连接就断，现象是所有请求超时。
@@ -112,12 +114,14 @@ impl PhoneSession {
         // 用 `..` 忽略它，但 runner 必须 spawn，否则请求只排队不发出
         let SenderPool { runner, handle, .. } =
             SenderPool::with_configuration(Arc::clone(&session), app.id(), params);
+        let pool = handle.thin.clone();
         let client = Client::new(handle);
         let runner = tokio::spawn(async move {
             runner.run().await;
         });
         Ok(Self {
             client,
+            pool,
             session,
             app,
             runner,
@@ -142,6 +146,26 @@ impl PhoneSession {
     #[must_use]
     pub const fn app(&self) -> &AppId {
         &self.app
+    }
+
+    /// 发一个登录请求；服务端说账号在别的数据中心时，切过去再发一次。
+    ///
+    /// 不跟过去的话，账号不在默认数据中心的人永远登录不了：第一步要验证码就被
+    /// `PHONE_MIGRATE_X` 挡下来，重试多少次都是同一个结果。
+    async fn invoke_at_home<R: tl::RemoteCall>(
+        &self,
+        req: &R,
+    ) -> Result<R::Return, InvocationError> {
+        let e = match self.client.invoke(req).await {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        let Some(dc) = migrate_target(&e) else { return Err(e) };
+        // 切不过去时报原来的错误：它说明了账号在哪，比「写 session 失败」有用
+        if move_home(&self.session, &self.pool, dc).await.is_err() {
+            return Err(e);
+        }
+        self.client.invoke(req).await
     }
 
     /// 给某个号码发验证码。
@@ -169,7 +193,7 @@ impl PhoneSession {
             api_hash: String::from(self.app.hash()),
             settings: tl::enums::CodeSettings::Settings(settings),
         };
-        let sent = match self.client.invoke(&req).await {
+        let sent = match self.invoke_at_home(&req).await {
             Ok(s) => s,
             Err(e) => return Err(map_send_err(&e)),
         };
@@ -240,7 +264,7 @@ impl PhoneSession {
             phone_code: Some(code.to_owned()),
             email_verification: None,
         };
-        match self.client.invoke(&req).await {
+        match self.invoke_at_home(&req).await {
             Ok(tl::enums::auth::Authorization::Authorization(_)) => Ok(PhoneEvent::LoggedIn),
             // authorizationSignUpRequired：号码没注册过。第三方应用不能注册新
             // 账号，只能如实说明要先用官方客户端注册

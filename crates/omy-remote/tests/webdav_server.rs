@@ -33,7 +33,7 @@ use omy_core::file::{encrypt, open, EncryptOptions, RandomMaterial};
 use omy_core::source::read_source_range;
 use omy_remote::cache::BlockCache;
 use omy_remote::source::RemoteSource;
-use omy_remote::store::RemoteStore;
+use omy_remote::store::{OnExisting, RemoteStore};
 use omy_remote::webdav::{Vendor, WebDavConfig, WebDavStore};
 use omy_remote::{
     DecryptStreamRequest, commit_upload, decrypt_stream_to_local, ensure_remote_dir,
@@ -97,6 +97,15 @@ impl Server {
 ///
 /// `auth = Some((user, pass))` 时整个站点要求 Basic 认证。
 async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
+    spawn_server_with(root, auth, false).await
+}
+
+/// `ignore_conditions` 模拟不看 `If-Match` 的服务端：把条件头去掉再处理。
+async fn spawn_server_with(
+    root: PathBuf,
+    auth: Option<(&str, &str)>,
+    ignore_conditions: bool,
+) -> Server {
     let fs = LocalFs::new(&root, false, false, false);
     let handler = DavHandler::builder()
         .filesystem(fs)
@@ -123,7 +132,7 @@ async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
             let auth = auth.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| {
+                let svc = service_fn(move |mut req: Request<Incoming>| {
                     let handler = handler.clone();
                     let records = Arc::clone(&records);
                     let auth = auth.clone();
@@ -155,6 +164,10 @@ async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
                                     .expect("401 响应可构造");
                                 return Ok::<_, Infallible>(resp);
                             }
+                        }
+                        if ignore_conditions {
+                            req.headers_mut().remove(header::IF_MATCH);
+                            req.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
                         }
                         Ok(handler.handle(req).await)
                     }
@@ -531,7 +544,7 @@ async fn writable_roundtrip_and_readonly_refuses() {
     assert!(listed.iter().any(|e| e.name == "a.omy"), "列出刚上传的文件");
 
     // MOVE 改名
-    w.rename("/movies/a.omy", "b.omy").await.expect("改名");
+    w.rename("/movies/a.omy", "b.omy", OnExisting::Refuse).await.expect("改名");
     assert!(!root.join("movies").join("a.omy").exists(), "旧名应消失");
     assert!(root.join("movies").join("b.omy").exists(), "新名应存在");
 
@@ -557,7 +570,7 @@ async fn writable_roundtrip_and_readonly_refuses() {
         Err(RemoteError::Unsupported("write"))
     ));
     assert!(matches!(
-        ro.rename("/movies", "z").await,
+        ro.rename("/movies", "z", OnExisting::Refuse).await,
         Err(RemoteError::Unsupported("rename"))
     ));
     assert!(matches!(
@@ -574,45 +587,69 @@ async fn writable_roundtrip_and_readonly_refuses() {
 
     server.shutdown().await;
 }
-
-/// 外部编辑必须按打开时的远端版本条件覆盖；另一客户端先改过时，旧基线应返回
-/// Conflict，且不能把对方内容静默覆盖掉。
+/// 另一台设备改过的文件不能被覆盖，服务端支不支持 `If-Match` 都一样。
+///
+/// 不这样会怎样：只靠条件头的话，不看这个头的服务端（Go 官方 WebDAV 库就是）会
+/// 直接写入并返回成功，对方刚改的内容没了，两边都没有任何提示。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conditional_replace_detects_remote_conflict() {
-    let root = unique_dir("conditional_replace");
-    std::fs::write(root.join("note.txt"), b"base").expect("写初始文件");
-    let server = spawn_server(root.clone(), None).await;
-    let store = store_for(&server.base_url(), "", "", true);
+    for ignore_conditions in [false, true] {
+        let root = unique_dir(&format!("conditional_replace_{ignore_conditions}"));
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"base").expect("写初始文件");
+        let server = spawn_server_with(root.clone(), None, ignore_conditions).await;
+        let store = store_for(&server.base_url(), "", "", true);
+        let ours = |now: Option<&[u8]>| now == Some(b"base");
 
-    let (initial, baseline) = store
-        .read_with_revision("/note.txt")
-        .await
-        .expect("同时读取初始内容与版本");
-    assert_eq!(initial, b"base", "下载内容必须来自该版本响应");
-    let baseline = baseline.expect("测试服务器应提供 ETag 或 Last-Modified");
-    // Last-Modified 可能只有秒级精度；跨过一秒才能确保只提供时间戳的服务端也变更版本。
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    store
-        .replace_if_revision("/note.txt", b"other device", Some(&baseline))
-        .await
-        .expect("另一设备持有当前版本时应允许覆盖");
+        let (initial, baseline) = store.read_with_revision("/note.txt").await.expect("读初始版本");
+        assert_eq!(initial, b"base", "下载内容必须来自该版本响应");
+        let baseline = baseline.expect("测试服务器应提供 ETag 或 Last-Modified");
+        // Last-Modified 可能只有秒级精度；跨过一秒才能确保只提供时间戳的服务端也变更版本。
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        std::fs::write(&file, b"other device").expect("另一台设备改了它");
 
-    let err = store
-        .replace_if_revision("/note.txt", b"stale local edit", Some(&baseline))
-        .await
-        .expect_err("旧版本条件写必须失败");
-    assert!(
-        matches!(err, RemoteError::Conflict),
-        "应分类为远端冲突: {err:?}"
-    );
-    assert_eq!(
-        std::fs::read(root.join("note.txt")).expect("读冲突后的远端文件"),
-        b"other device",
-        "冲突时不能覆盖其他设备的版本"
-    );
+        for expected in [Some(baseline.as_str()), None] {
+            let err = store
+                .replace_if_unchanged("/note.txt", b"stale local edit", expected, ours)
+                .await
+                .expect_err("远端已被别处修改");
+            assert!(matches!(err, RemoteError::Conflict), "应分类为远端冲突: {err:?}");
+            assert_eq!(std::fs::read(&file).expect("读"), b"other device");
+        }
 
-    server.shutdown().await;
+        // 用户选了「用我的覆盖」之后才写，并且之后能凭新版本继续同步
+        let revision = store
+            .replace_if_unchanged("/note.txt", b"mine", Some(&baseline), |now| {
+                now == Some(b"other device")
+            })
+            .await
+            .expect("用户已经同意覆盖这一份");
+        assert_eq!(std::fs::read(&file).expect("读"), b"mine");
+        store
+            .replace_if_unchanged("/note.txt", b"mine again", revision.as_deref(), |now| {
+                now == Some(b"mine")
+            })
+            .await
+            .expect("没人动过就直接写");
+
+        // 上次其实传成功了、只是没来得及记下版本：内容一致就不算冲突
+        store
+            .replace_if_unchanged("/note.txt", b"mine again", Some(&baseline), |_| false)
+            .await
+            .expect("内容已经是要传的那份");
+
+        // 远端文件被删掉也要问，不能悄悄把它重新建出来
+        std::fs::remove_file(&file).expect("别处删掉了它");
+        let err = store
+            .replace_if_unchanged("/note.txt", b"x", revision.as_deref(), ours)
+            .await
+            .expect_err("文件不见了");
+        assert!(matches!(err, RemoteError::Conflict), "{err:?}");
+        assert!(!file.exists());
+        server.shutdown().await;
+    }
 }
+
 /// Basic 认证：错误密码要被分类成 `Unauthorized`（界面据此弹重新登录，
 /// 而不是笼统报「操作失败」）；正确密码正常工作。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -787,7 +824,7 @@ async fn commit_upload_temp_name_then_renames_without_residue() {
     let payload = b"committed-bytes".to_vec();
     let reader = Box::new(std::io::Cursor::new(payload.clone()))
         as Box<dyn tokio::io::AsyncRead + Unpin + Send>;
-    let entry = commit_upload(&store, caps, "", "final.omy", payload.len() as u64, reader, None)
+    let entry = commit_upload(&store, caps, "", "final.omy", payload.len() as u64, reader, None, OnExisting::Refuse)
         .await
         .expect("commit_upload");
     assert_eq!(entry.name, "final.omy");
@@ -939,11 +976,12 @@ async fn failed_stream_length_keeps_source_and_cleans_temporary_upload() {
     let store = store_for(&server.base_url(), "", "", true);
     for declared in [3, bytes.len() as u64 + 1] {
         let reader = tokio::fs::File::open(&source).await.expect("打开本地源");
-        let error = commit_upload(&store, store.capabilities(), "", "final.txt", declared, Box::new(reader), None)
+        let error = commit_upload(&store, store.capabilities(), "", "final.txt", declared, Box::new(reader), None, OnExisting::Refuse)
             .await.expect_err("不匹配的源长度不能成功");
         assert!(!error.residue, "可精确删除的临时对象必须清理干净");
         assert!(!root.join("final.txt").exists(), "失败不能落最终名");
-        assert!(store.list("").await.expect("失败后列目录").is_empty(), "失败不能残留临时名");
+        let leftovers = store.list("").await.expect("失败后列目录");
+        assert!(leftovers.is_empty(), "失败不能残留临时名；declared={declared} error={error:?} leftovers={leftovers:?} requests={:?}", server.snapshot());
         assert_eq!(std::fs::read(&source).expect("源仍在"), bytes, "上传失败不得删除或修改本地源");
     }
     server.shutdown().await;
@@ -958,7 +996,7 @@ async fn exact_upload_handles_empty_and_one_byte_sources() {
     let store = store_for(&server.base_url(), "", "", true);
     for bytes in [b"".as_slice(), b"x".as_slice()] {
         let entry = commit_upload(&store, store.capabilities(), "", "small.txt", bytes.len() as u64,
-            Box::new(std::io::Cursor::new(bytes.to_vec())), None).await.expect("完整边界上传");
+            Box::new(std::io::Cursor::new(bytes.to_vec())), None, OnExisting::Replace).await.expect("完整边界上传");
         assert_eq!(entry.size, Some(bytes.len() as u64), "大小与源一致");
         assert_eq!(std::fs::read(root.join("small.txt")).expect("最终文件"), bytes, "不能丢最后一个字节");
     }
@@ -990,7 +1028,7 @@ async fn chinese_reserved_paths_roundtrip_all_dav_verbs() {
     let dir = store.create_dir("", "中文 #%").await.expect("建特殊字符目录");
     let bytes = b"upload-complete";
     let entry = commit_upload(&store, store.capabilities(), &dir.id, "文件 #%.omy", bytes.len() as u64,
-        Box::new(std::io::Cursor::new(bytes.to_vec())), None).await.expect("临时名上传再 MOVE");
+        Box::new(std::io::Cursor::new(bytes.to_vec())), None, OnExisting::Refuse).await.expect("临时名上传再 MOVE");
     assert_eq!(store.read_range(&entry.id, 0, bytes.len() as u64).await.expect("读回"), bytes,
         "特殊字符必须保持原名，不能改变目标路径");
     let listed = store.list(&dir.id).await.expect("列中文目录");
@@ -998,7 +1036,7 @@ async fn chinese_reserved_paths_roundtrip_all_dav_verbs() {
     assert_eq!(listed[0].id, entry.id, "列表与上传返回同一个稳定身份");
     store.write(&dir.id, "普通写 #%.txt", b"plain").await.expect("非流式 PUT 同样要编码");
     store.delete(&store.child_id(&dir.id, "普通写 #%.txt").expect("路径身份")).await.expect("DELETE 同样要编码");
-    store.rename(&entry.id, "改名 #%.omy").await.expect("MOVE 源目标都要编码");
+    store.rename(&entry.id, "改名 #%.omy", OnExisting::Refuse).await.expect("MOVE 源目标都要编码");
     let renamed = store.child_id(&dir.id, "改名 #%.omy").expect("改名身份");
     store.delete(&renamed).await.expect("删特殊字符文件");
     assert!(store.list(&dir.id).await.expect("清空目录").is_empty(), "删除必须命中同一个对象");
@@ -1046,7 +1084,7 @@ async fn interrupted_upload_stream_cleans_up_without_committing() {
         "final.txt",
         100,
         Box::new(reader),
-        None,
+        None, OnExisting::Refuse,
     )
     .await
     .expect_err("取消读流不能被当成完整上传");
@@ -1060,4 +1098,85 @@ async fn interrupted_upload_stream_cleans_up_without_committing() {
         "取消不能留下临时对象或最终对象"
     );
     server.shutdown().await;
+}
+
+/// 同名文件默认不动，明确同意才覆盖，文件夹则无论如何都不会被文件替换掉。
+///
+/// 不这样会怎样：WebDAV 的 PUT 与不带 Overwrite 的 MOVE 都会直接盖掉旧文件，
+/// 用户从图形界面传一个同名文件，远端原来那份就没了，而且没有任何提示。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_never_replaces_an_existing_file_unless_asked() {
+    let root = unique_dir("no_clobber");
+    std::fs::write(root.join("a.txt"), b"old").expect("旧文件");
+    std::fs::create_dir(root.join("folder")).expect("文件夹");
+    std::fs::write(root.join("folder").join("inner.txt"), b"keep me").expect("里面的文件");
+    let server = spawn_server(root.clone(), None).await;
+    let store = store_for(&server.base_url(), "", "", true);
+    let upload = async |name: &str, existing| {
+        commit_upload(&store, store.capabilities(), "", name, 3,
+            Box::new(std::io::Cursor::new(b"new".to_vec())), None, existing).await
+    };
+
+    let e = upload("a.txt", OnExisting::Refuse).await.expect_err("同名必须拒绝");
+    assert!(matches!(e.inner, RemoteError::AlreadyExists(_)) && !e.residue, "{e:?}");
+    assert_eq!(std::fs::read(root.join("a.txt")).expect("读"), b"old");
+    assert!(server.snapshot().iter().all(|r| r.method != "PUT"), "传之前就该发现，不能白传一遍");
+
+    for how in [OnExisting::Refuse, OnExisting::Replace] {
+        let e = upload("folder", how).await.expect_err("文件不能替换文件夹");
+        assert!(matches!(e.inner, RemoteError::AlreadyExists(_)), "{e:?}");
+    }
+    assert_eq!(std::fs::read(root.join("folder").join("inner.txt")).expect("读"), b"keep me");
+
+    upload("a.txt", OnExisting::Replace).await.expect("明确同意就覆盖");
+    assert_eq!(std::fs::read(root.join("a.txt")).expect("读"), b"new");
+
+    // 上传前没有、改名那一刻才冒出来的同名文件也不能盖掉
+    std::fs::write(root.join("late.txt"), b"from another device").expect("晚到的文件");
+    let e = store.rename("/a.txt", "late.txt", OnExisting::Refuse).await.expect_err("改名撞名");
+    assert!(matches!(e, RemoteError::AlreadyExists(_)), "{e:?}");
+    assert_eq!(std::fs::read(root.join("late.txt")).expect("读"), b"from another device");
+    assert!(root.join("a.txt").exists(), "被拒绝的改名不能动源文件");
+    server.shutdown().await;
+}
+
+/// 远端文件换成同样大小的新版本后，刷新一次目录就能看到新的。
+///
+/// 不这样会怎样：文件头按「路径加大小」缓存，大小没变就一直用旧的，解出来的始终
+/// 是旧内容，重启应用也一样，只有清空缓存才好。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_size_replacement_is_noticed_after_listing() {
+    let root = unique_dir("same-size");
+    let cache_dir = root.with_extension("cache");
+    std::fs::create_dir_all(&root).expect("建目录");
+    let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let kek = Kek::from_password(b"pw", &salt, Argon2Params::INTERACTIVE).expect("派生");
+    let write = |text: &[u8]| {
+        let opts = EncryptOptions::default();
+        let ct = encrypt(text, &[kek.duplicate()], &salt, &opts, &RandomMaterial::generate())
+            .expect("加密");
+        std::fs::write(root.join("a.omy"), &ct.bytes).expect("写文件");
+        ct.bytes.len() as u64
+    };
+    let server = spawn_server(root.clone(), None).await;
+    let store = store_for(&server.base_url(), "", "", true);
+    let cache = BlockCache::new(&cache_dir, 0).expect("建缓存");
+    let head = async |size| {
+        store.list("").await.expect("列目录");
+        omy_remote::fetch_header(&store, "/a.omy", size, Some(&cache), "nas").await.expect("读头")
+    };
+
+    let size = write(b"first version");
+    let gets = || server.snapshot().iter().filter(|r| r.method == "GET").count();
+    let old = head(size).await;
+    let first = gets();
+    assert_eq!(head(size).await, old);
+    assert_eq!(gets(), first, "没换过就该用缓存，刷新目录不能让每个文件头都重新下载");
+
+    // 有些服务端的修改时间只精确到秒
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(write(b"other version"), size, "两个版本要一样大");
+    assert_ne!(head(size).await, old);
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }

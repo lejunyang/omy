@@ -283,16 +283,14 @@ async fn empty_and_overflow_ranges_do_not_send_requests() {
 /// 不这样会怎样：网络故障被当成允许写入；只允许 PUT 的服务器却亮起删除按钮。
 #[tokio::test]
 async fn options_capabilities_only_narrow_and_network_failure_is_visible() {
-    let f = fixture(
-        response(
-            200,
-            "Allow: get, propfind, PUT\r\nContent-Length: 0\r\n",
-            "",
-        ),
-        false,
-    )
+    let (store, task) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        let reply = response(200, "Allow: get, propfind, PUT\r\nContent-Length: 0\r\n", "");
+        let _ = socket.write_all(reply.as_bytes()).await;
+    })
     .await;
-    let caps = f.store.effective_capabilities("/").await.expect("有效能力");
+    let caps = store.effective_capabilities("/").await.expect("有效能力");
+    task.abort();
     assert!(caps.write && caps.range_read, "PUT 和已有读能力必须保留");
     assert!(
         !caps.delete && !caps.rename && !caps.create_dir && !caps.random_write,
@@ -430,4 +428,132 @@ async fn rotating_redirect_urls_are_resolved_from_stable_path_each_time() {
             .all(|s| s.to_ascii_lowercase().contains("range: bytes=0-2\r\n")),
         "重定向不能丢失范围头"
     );
+}
+
+/// 按 `serve` 处理每条连接的服务端，返回超时为 300 毫秒的客户端。
+async fn serving<F, Fut>(serve: F) -> (WebDavStore, tokio::task::JoinHandle<()>)
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("随机端口");
+    let address = listener.local_addr().expect("地址");
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve(socket));
+        }
+    });
+    let store = WebDavStore::new(WebDavConfig {
+        base_url: format!("http://{address}/"),
+        writable: true,
+        timeout: Duration::from_millis(300),
+        ..WebDavConfig::default()
+    })
+    .expect("客户端");
+    (store, task)
+}
+
+/// 只要还在往前走，传多久都不算超时；真的卡住才放弃。
+///
+/// 不这样会怎样：按总时限算的话，10 Mbps 上行时三十几兆以上的文件永远传不上去，
+/// 重试多少次都一样。
+#[tokio::test]
+async fn only_a_stalled_transfer_times_out() {
+    // 每 100 毫秒收一点，总时长是超时的好几倍，收完再等一会儿才答复
+    let (slow, a) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        let mut left = 600_000usize;
+        let mut buf = vec![0u8; 100_000];
+        while left > 0 {
+            let n = left.min(buf.len());
+            if socket.read_exact(&mut buf[..n]).await.is_err() {
+                return;
+            }
+            left -= n;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = socket.write_all(response(201, "Content-Length: 0\r\n", "").as_bytes()).await;
+    })
+    .await;
+    slow.write("/", "big.bin", &vec![7u8; 600_000]).await.expect("一直有进展就不该超时");
+
+    // 源暂停（用户点了暂停，或另一端下载得慢）时是网络在等我们，也不算
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let feed = async {
+        writer.write_all(b"half").await.expect("前半");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        writer.write_all(b"done").await.expect("后半");
+        drop(writer);
+    };
+    let (quick, b) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        let mut body = [0u8; 8];
+        if socket.read_exact(&mut body).await.is_ok() {
+            let _ = socket.write_all(response(201, "Content-Length: 0\r\n", "").as_bytes()).await;
+        }
+    })
+    .await;
+    let (sent, ()) = tokio::join!(quick.write_stream("/", "f", 8, Box::new(reader)), feed);
+    sent.expect("暂停期间不能判超时");
+
+    // 下载同理：每块之间都没超时，加起来超过也没关系
+    let (drip, c) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        let head = "HTTP/1.1 206 Test\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        for byte in b"abcdef" {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = socket.write_all(&[*byte]).await;
+        }
+    })
+    .await;
+    assert_eq!(drip.read_range("/f", 0, 6).await.expect("慢速下载"), b"abcdef");
+
+    // 服务端完全不收了：必须放弃，不能永远挂着
+    let (stuck, d) = serving(|mut socket| async move {
+        let _ = request_head(&mut socket).await;
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let endless = tokio::io::AsyncReadExt::take(tokio::io::repeat(1), 1 << 30);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        stuck.write_stream("/", "f", 1 << 30, Box::new(endless)),
+    )
+    .await
+    .expect("不能一直挂着");
+    assert!(matches!(outcome, Err(Error::Network(_))), "{outcome:?}");
+    for task in [a, b, c, d] {
+        task.abort();
+    }
+}
+
+/// 目录自己不列 PUT 时，要问「能不能在里面新建」才算数。
+///
+/// 不这样会怎样：Go 官方 WebDAV 库对已存在的目录不列 PUT，基于它的 AList、rclone
+/// 全被当成只读，界面上没有上传按钮。
+#[tokio::test]
+async fn a_directory_that_does_not_list_put_can_still_be_writable() {
+    // `inside` 是不存在的子路径的 Allow
+    let caps_with = async |inside: &'static str| {
+        let (store, task) = serving(move |mut socket| async move {
+            let head = request_head(&mut socket).await;
+            let allow = if head.contains(".omy-upload-probe") {
+                inside
+            } else {
+                "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
+            };
+            let reply = response(200, &format!("Allow: {allow}\r\nContent-Length: 0\r\n"), "");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        })
+        .await;
+        let caps = store.effective_capabilities("/dir").await.expect("能力");
+        task.abort();
+        caps
+    };
+    let go = caps_with("OPTIONS, LOCK, PUT, MKCOL").await;
+    assert!(go.write && go.create_dir && go.delete && go.rename, "{go:?}");
+    let readonly = caps_with("OPTIONS, PROPFIND").await;
+    assert!(!readonly.write && !readonly.create_dir, "{readonly:?}");
 }

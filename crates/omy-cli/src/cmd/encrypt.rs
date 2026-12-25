@@ -69,6 +69,16 @@ pub struct Args {
     #[arg(long)]
     pub password_stdin: bool,
 
+    /// 仅公钥加密，不提示输入密码；必须提供公钥并保留原件
+    #[arg(long, conflicts_with_all = ["password_env", "password_file", "password_stdin", "add_password"])]
+    pub no_password: bool,
+    /// 公钥文本或本机保存的公钥指纹，可重复，单对象最多 8 个
+    #[arg(long)]
+    pub public_key: Vec<String>,
+    /// 公钥文本文件，可重复
+    #[arg(long)]
+    pub public_key_file: Vec<PathBuf>,
+
     /// 追加更多密码 slot（可重复，最多 8 个）。仅交互式输入。
     #[arg(long, action = clap::ArgAction::Count)]
     pub add_password: u8,
@@ -331,8 +341,13 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         file: a.password_file.clone(),
         stdin: a.password_stdin,
     };
-    let mut passwords: Vec<Vec<u8>> = Vec::new();
-    passwords.push(read_password(&src, t("prompt.password"), src.is_interactive())?);
+    let public_keys = super::file_keys::public_keys(ctx, &a.public_key, &a.public_key_file)?;
+    if a.no_password && public_keys.is_empty() { bail!("--no-password 必须提供至少一个公钥"); }
+    if a.no_password && original != OriginalAction::Keep { bail!("仅公钥加密必须 --original keep，确认对应私钥可以解密后再处理原件"); }
+    let mut passwords = zeroize::Zeroizing::new(Vec::<Vec<u8>>::new());
+    if !a.no_password {
+        passwords.push(read_password(&src, t("prompt.password"), src.is_interactive())?);
+    }
     for i in 0..a.add_password {
         let p = read_password(
             &PasswordSource::default(),
@@ -384,7 +399,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     ));
 
     let mut keks = Vec::with_capacity(passwords.len());
-    for pw in &passwords {
+    for pw in passwords.iter() {
         keks.push(Kek::from_password(pw, &vault_salt, params)?);
     }
 
@@ -392,9 +407,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     let mut total_in = 0u64;
     let mut total_out = 0u64;
 
-    // 本次已经写出的密文（真实路径）。大小写不敏感的文件系统上 `A.jpg` 与
-    // `a.jpg` 是同一个输出，光比字面路径查不出来
-    let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut outputs = super::outputs::Outputs::new(a.force);
 
     for job in &jobs {
         let p = job.input.as_path();
@@ -424,10 +437,10 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         // 没有单一的「明文载荷 + 密文字节」可以交给下面那条流水线。
         // 硬塞进去的话，进度条、媒体探测、JSON 契约全都要加分支判断，
         // 而它们对树形模式没有一个是适用的
+        let mut base_opts = opts_base(name_mode, compress, level, chunk_u32, cipher, params, slot_dir.clone());
+        base_opts.public_keys = public_keys.clone();
         if meta.is_dir() && a.mode == DirMode::Tree {
-            let one = encrypt_as_tree(ctx, p, a, &keks, &vault_salt, &opts_base(
-                name_mode, compress, level, chunk_u32, cipher, params, slot_dir.clone(),
-            ), original)?;
+            let one = encrypt_as_tree(ctx, p, a, &keks, &vault_salt, &base_opts, original)?;
             total_in += one.0;
             total_out += one.1;
             results.push(one.2);
@@ -457,17 +470,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
 
         let out_path = job.output.clone();
         // 临写之前再查一次：规划之后到现在可能过了很久
-        if let Ok(real) = out_path.canonicalize() {
-            if written.contains(&real) {
-                bail!(
-                    "{} 刚由本次命令写出，再写会覆盖前一个输入的密文；请分开加密到不同目录",
-                    out_path.display()
-                );
-            }
-            if !a.force {
-                return Err(output_exists(&out_path));
-            }
-        }
+        outputs.claim(p, &out_path)?;
 
         // 媒体准备：探测并产出 media_meta / moov_cache / thumbnail。
         //
@@ -507,6 +510,8 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             moov_cache: prepared.moov_cache.clone(),
             folder_index: folder_placeholder,
             slot_directory: slot_dir.clone(),
+            public_keys: public_keys.clone(),
+            reserve_key_access: false,
         };
 
         let plain_len = match &plan {
@@ -556,9 +561,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             }
         };
         writer.commit()?;
-        if let Ok(real) = out_path.canonicalize() {
-            written.insert(real);
-        }
+        outputs.done(&out_path);
         // 必须在打印结果之前清掉，否则进度条残留会和成功信息挤在一行
         bar.finish();
 
@@ -805,6 +808,7 @@ fn skip_why(reason: SkipReason) -> &'static str {
         SkipReason::NotRegular => "非常规文件（设备/管道/套接字）",
         SkipReason::Unreadable => "读取失败（权限不足，或文件正被占用）",
         SkipReason::TooDeep => "目录层级超过上限",
+        SkipReason::BadName => "名字里有冒号等存不进去的字符，改名后再加密",
     }
 }
 
@@ -903,16 +907,12 @@ fn plan_outputs(a: &Args, original: OriginalAction) -> Result<Vec<Job>> {
                 );
             }
             if !a.force && output.exists() {
-                return Err(output_exists(&output));
+                return Err(super::outputs::output_exists(&output));
             }
         }
         jobs.push(Job { input, output });
     }
     Ok(jobs)
-}
-
-fn output_exists(p: &Path) -> anyhow::Error {
-    anyhow::anyhow!("{} 已存在；确认要覆盖请加 --force", p.display())
 }
 
 /// 把没有名字的输入（`.`、`..`、`photos/..`）换成真实路径，其余原样返回。

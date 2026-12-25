@@ -56,6 +56,10 @@ pub struct MergeArgs {
     /// 输出文件路径
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<PathBuf>,
+
+    /// 覆盖已存在的输出文件（默认报错）
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// `shard check` 的参数。
@@ -171,14 +175,12 @@ fn split(ctx: &Ctx<'_>, a: &SplitArgs) -> Result<()> {
 }
 
 fn merge(ctx: &Ctx<'_>, a: &MergeArgs) -> Result<()> {
-    let (base, parts) = load_parts(&a.input)?;
-    if parts.is_empty() {
-        bail!("未找到 {} 的任何分片", a.input.display());
+    let out = a.output.clone().unwrap_or_else(|| base_of(&a.input));
+    if !a.force && out.exists() {
+        return Err(super::outputs::output_exists(&out));
     }
-    ctx.out.detail(&format!("找到 {} 个分片", parts.len()));
-
+    let parts = load_parts(ctx, &a.input)?;
     let merged = omy_core::shard::merge(&parts)?;
-    let out = a.output.clone().unwrap_or_else(|| base.clone());
     omy_core::fsatomic::write_atomic(&out, &merged)?;
 
     ctx.out.success(&format!(
@@ -199,10 +201,7 @@ fn merge(ctx: &Ctx<'_>, a: &MergeArgs) -> Result<()> {
 }
 
 fn check(ctx: &Ctx<'_>, a: &CheckArgs) -> Result<()> {
-    let (_, parts) = load_parts(&a.input)?;
-    if parts.is_empty() {
-        bail!("未找到 {} 的任何分片", a.input.display());
-    }
+    let parts = load_parts(ctx, &a.input)?;
 
     let cov = omy_core::shard::analyze_coverage(&parts)?;
     let complete = cov.missing.is_empty();
@@ -269,48 +268,72 @@ fn check(ctx: &Ctx<'_>, a: &CheckArgs) -> Result<()> {
     Ok(())
 }
 
-/// 载入某个基名对应的全部分片。
-///
-/// `input` 可以是 `a.omy`、`a.omy.000` 中任一形式。
-fn load_parts(input: &Path) -> Result<(PathBuf, Vec<Vec<u8>>)> {
-    let name = input.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let dir = input.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-
-    // 若传入的是 xxx.omy.000，去掉序号得到基名
-    let base_name = match name.rsplit_once('.') {
-        Some((stem, suffix)) if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) => {
-            stem.to_string()
+/// 去掉 `xxx.omy.000` 末尾的序号；不带序号的原样返回。
+pub(super) fn base_of(input: &Path) -> PathBuf {
+    let name = input.file_name().unwrap_or_default().to_string_lossy();
+    match name.rsplit_once('.') {
+        Some((stem, n)) if n.len() >= 3 && n.chars().all(|c| c.is_ascii_digit()) => {
+            input.with_file_name(stem)
         }
-        _ => name.clone(),
-    };
-    let base = dir.join(&base_name);
+        _ => input.to_path_buf(),
+    }
+}
 
-    let mut parts = Vec::new();
-    // 关键：遇到缺失的序号**不能**立刻 break。
-    // 缺片正是需要检测的情况——若在缺口处停下，只会读到缺口之前的片，
-    // 于此 analyze_coverage 看到的 shard_total 与片数矛盾，
-    // 报出的会是格式错误而不是「缺片」，退出码也就不是约定的 6。
-    //
-    // 策略：连续 miss 达到阈值才认为真的到头了。
-    let mut consecutive_miss = 0u32;
-    const MISS_TOLERANCE: u32 = 64;
-    for i in 0..10_000u32 {
-        let p = dir.join(format!("{base_name}.{i:03}"));
-        if p.exists() {
-            consecutive_miss = 0;
-            parts.push(std::fs::read(&p).with_context(|| format!("读取 {} 失败", p.display()))?);
-        } else {
-            // 一片都还没找到就连续缺失，说明这个基名没有分片
-            if parts.is_empty() && i > 0 {
-                break;
-            }
-            consecutive_miss = consecutive_miss.saturating_add(1);
-            if consecutive_miss >= MISS_TOLERANCE {
-                break;
-            }
+/// `input` 所属基名下的全部分片，按序号排好。`input` 可以是 `a.omy` 或 `a.omy.000`。
+///
+/// 按目录里实际有哪些序号来找，而不是从 000 往上数到第一个缺口：缺片正是要
+/// 检测的情况，数到缺口就停会把「缺片」误报成格式错误，退出码也就不是约定的 6。
+///
+/// # Errors
+///
+/// 目录读不了时返回错误。
+pub(super) fn shard_files(input: &Path) -> Result<Vec<PathBuf>> {
+    let base = base_of(input);
+    let prefix = format!("{}.", base.file_name().unwrap_or_default().to_string_lossy());
+    let dir = match base.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(|| format!("读取目录 {} 失败", dir.display()))? {
+        let e = e?;
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(n) = name.strip_prefix(&prefix) else { continue };
+        if n.len() < 3 || !n.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(i) = n.parse::<u32>() {
+            found.push((i, e.path()));
         }
     }
-    Ok((base, parts))
+    found.sort();
+    Ok(found.into_iter().map(|(_, p)| p).collect())
+}
+
+/// 载入 `input` 所属的那一套分片。
+///
+/// # Errors
+///
+/// 一片都没有、读不了，或某片不是分片文件时返回错误。
+pub(super) fn load_parts(ctx: &Ctx<'_>, input: &Path) -> Result<Vec<Vec<u8>>> {
+    let found = shard_files(input)?;
+    if found.is_empty() {
+        bail!("未找到 {} 的任何分片", input.display());
+    }
+    let mut parts = Vec::with_capacity(found.len());
+    for p in &found {
+        parts.push(std::fs::read(p).with_context(|| format!("读取分片 {} 失败", p.display()))?);
+    }
+    let (set, ignored) = omy_core::shard::pick_set(parts)?;
+    if ignored > 0 {
+        ctx.out.warn(&format!(
+            "{} 旁边有 {ignored} 个分片来自另一次切分，已忽略",
+            base_of(input).display()
+        ));
+    }
+    ctx.out.detail(&format!("找到 {} 个分片", set.len()));
+    Ok(set)
 }
 
 #[cfg(test)]
@@ -319,19 +342,13 @@ mod tests {
 
     #[test]
     fn base_name_extraction() {
-        // 传入分片路径时应能推出基名
-        let (b, _) = load_parts(Path::new("/tmp/nonexistent/a.omy.000")).unwrap();
-        assert!(b.to_string_lossy().ends_with("a.omy"));
-
-        // 传入基名时保持不变
-        let (b2, _) = load_parts(Path::new("/tmp/nonexistent/a.omy")).unwrap();
-        assert!(b2.to_string_lossy().ends_with("a.omy"));
-    }
-
-    #[test]
-    fn non_numeric_suffix_is_not_shard_index() {
-        // .omy 不该被当成序号剥掉
-        let (b, _) = load_parts(Path::new("/tmp/nonexistent/movie.omy")).unwrap();
-        assert!(b.to_string_lossy().ends_with("movie.omy"));
+        let base = |p: &str| base_of(Path::new(p)).to_string_lossy().into_owned();
+        assert!(base("/tmp/a.omy.000").ends_with("a.omy"));
+        // 第 1000 片起序号是四位
+        assert!(base("/tmp/a.omy.1234").ends_with("a.omy"));
+        assert!(base("/tmp/a.omy").ends_with("a.omy"));
+        // .omy 与短数字后缀不是序号，剥掉就会去找别的文件
+        assert!(base("/tmp/movie.omy").ends_with("movie.omy"));
+        assert!(base("/tmp/track.01").ends_with("track.01"));
     }
 }

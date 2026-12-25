@@ -1,4 +1,4 @@
-"""检查 .vue 里用到的 i18n 键是否都在文案文件里。
+"""检查前端用到的 i18n 键与后端返回的错误码是否都有文案。
 
 缺键的症状是界面上直接显示 `remote.readonly` 这种原始键名——
 构建不会报错，测试也不会失败，只有肉眼看到才发现。
@@ -34,14 +34,26 @@ have = flat(loc)
 haveerr = set(errloc.keys())
 
 # i18n.t('x.y') / i18n.tn('x.y', n) / i18n.te('code')
-pat_t = re.compile(r"i18n\.t\(\s*'([a-zA-Z0-9_.]+)'")
+# `import * as i18n` 之后写 i18n.t，也有几处把 t 单独取出来用
+pat_t = re.compile(r"(?<![\w.])(?:i18n\.)?t\(\s*'([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)'")
 pat_tn = re.compile(r"i18n\.tn\(\s*'([a-zA-Z0-9_.]+)'")
 pat_e = re.compile(r"i18n\.te\(\s*'([a-zA-Z0-9_.]+)'")
 
+# te 的第二个参数是兜底文案，直接写键名的话界面上显示的就是键名
+pat_raw = re.compile(r"i18n\.te\([^\n]*?,\s*'([a-zA-Z0-9_.]+)'\s*\)")
+
+# te 两处都找，见 i18n.ts
+haveerr_all = haveerr | {k[len('errors.'):] for k in have if k.startswith('errors.')}
+
 missing = []
 missing_err = []
-for f in glob.glob(os.path.join(base, 'src', '**', '*.vue'), recursive=True) + \
-         glob.glob(os.path.join(base, 'src', '*.js')):
+raw_fallback = []
+sources = [f for ext in ('vue', 'ts')
+           for f in glob.glob(os.path.join(base, 'src', '**', f'*.{ext}'), recursive=True)
+           if '.test.' not in os.path.basename(f)]
+if not sources:
+    raise SystemExit('没有找到任何前端源码，检查的目录不对')
+for f in sources:
     s = io.open(f, encoding='utf-8').read()
     name = os.path.basename(f)
     for k in pat_t.findall(s):
@@ -53,8 +65,21 @@ for f in glob.glob(os.path.join(base, 'src', '**', '*.vue'), recursive=True) + \
             if f'{k}{suffix}' not in have:
                 missing.append((name, f'{k}{suffix}'))
     for k in pat_e.findall(s):
-        if k not in haveerr:
+        if k not in haveerr_all:
             missing_err.append((name, k))
+    for k in pat_raw.findall(s):
+        raw_fallback.append((name, k))
+
+# 后端返回的错误码。漏翻的表现是用户只看到「内部错误」，不知道该怎么办
+pat_rs = re.compile(r'(?:CmdError::(?:code|with)|TaskState::failed)\(\s*"([a-z0-9_]+)"')
+# 这几个文件把错误码当字符串放在结果里带回去，不经过 CmdError
+pat_rs_str = re.compile(r'(?:map_err\(\|_\| |Err\(|failed\.push\(\(\S+, |code: )String::from\("([a-z0-9_]+)"\)')
+_rust = os.path.join(os.path.dirname(base), 'src')
+for f in glob.glob(os.path.join(_rust, '**', '*.rs'), recursive=True):
+    s = io.open(f, encoding='utf-8').read().split('#[cfg(test)]\nmod tests')[0]
+    for k in pat_rs.findall(s) + pat_rs_str.findall(s):
+        if k not in haveerr_all:
+            missing_err.append((os.path.basename(f), k))
 
 # 占位符必须写成 {{name}}：i18n.js 的 interpolate 只认双花括号。
 # 写成单花括号不会报任何错，界面上直接显示字面量 {n}——而且这类文案往往
@@ -97,12 +122,16 @@ if ui_diff:
     print('UI KEY SET MISMATCH zh-CN vs en:')
     for k in sorted(ui_diff):
         print(f'  {k}  （只在 {"zh-CN" if k in have else "en"}）')
+if raw_fallback:
+    print('RAW KEY PASSED AS FALLBACK TEXT（要写成 i18n.t(...)）:')
+    for n, k in sorted(set(raw_fallback)):
+        print(f'  {n}: {k}')
 if err_diff:
     print('ERROR KEY SET MISMATCH zh-CN vs en:')
     for k in sorted(err_diff):
         print(f'  {k}  （只在 {"zh-CN" if k in haveerr else "en"}）')
 
-if not (missing or missing_err or bad_ph or ui_diff or err_diff):
+if not (missing or missing_err or raw_fallback or bad_ph or ui_diff or err_diff):
     print(f'all keys present ({len(have)} ui, {len(haveerr)} err)')
 else:
     raise SystemExit(1)

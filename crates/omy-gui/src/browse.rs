@@ -223,10 +223,13 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase());
 
-        // 判断是不是加密文件：读文件头，不看后缀。
-        // 用户可能把 .omy 改名成 .jpg 做伪装，也可能有别的 .omy 文件
-        // 其实不是我们的格式
-        let encrypted = probe_encrypted(&path);
+        // 这里只给 `.omy` 读头部：别的 .omy 文件可能不是我们的格式，必须读头确认。
+        //
+        // 改了后缀伪装的密文（.omy 改成 .jpg）交给 `probe_disguised` 在后台补查。
+        // 以前每个文件都在这里打开读头：「下载」这类几百个文件、满是压缩包和
+        // 安装包的目录，第一次进入时系统缓存是冷的、杀毒软件还要逐个扫描刚被打开
+        // 的文件，整个列目录要转好几秒。
+        let encrypted = has_omy_ext(&path) && probe_encrypted(&path);
 
         // 登记 token。加密文件也登记：「在文件管理器中显示」对它
         // 同样适用，那个操作不需要解密。
@@ -238,7 +241,7 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
         let (preview, mime) = if encrypted {
             (None, None)
         } else {
-            let (k, m) = crate::mime::by_extension(&name);
+            let (k, m) = crate::mime::by_name(&name, Some(md.len()));
             (Some(k.to_owned()), Some(m))
         };
 
@@ -277,6 +280,43 @@ fn list_dir(root: &Path, state: &Shared) -> CmdResult<Vec<DirEntry>> {
     Ok(dirs)
 }
 
+/// 后缀是不是 `.omy`（不分大小写）。列目录只对这类文件同步读头部。
+fn has_omy_ext(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("omy"))
+}
+
+/// 第二阶段：找出目录里改了后缀的加密文件，返回它们的路径。
+///
+/// 与 `browse_directory` 分开调用，前端先显示列表再等这一步，慢也不挡浏览。
+/// 只看当前一层，与列目录的范围一致。
+///
+/// # Errors
+///
+/// - `not_a_directory`：路径不是目录
+#[tauri::command]
+pub async fn probe_disguised(dir: String) -> CmdResult<Vec<String>> {
+    let root = PathBuf::from(&dir);
+    if !root.is_dir() {
+        return Err(CmdError::code("not_a_directory"));
+    }
+    tauri::async_runtime::spawn_blocking(move || disguised_in(&root))
+        .await
+        .map_err(|_| CmdError::code("internal"))
+}
+
+fn disguised_in(root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|item| item.metadata().is_ok_and(|m| m.is_file()))
+        .map(|item| item.path())
+        // .omy 已在列目录时判过，这里不重复打开
+        .filter(|path| !has_omy_ext(path) && probe_encrypted(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// 读文件头判断是不是本应用的加密文件。
 ///
 /// 只读前 64 字节：magic 在最前面，没必要为此把大文件读进来。
@@ -308,44 +348,8 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
         return;
     }
 
-    // 取 vault 参数的样本：先在当前目录里找，找不到再往加密子目录里找。
-    //
-    // 「往子目录里找」是必要的：用户站在密文树的**根的父目录**时，当前层
-    // 只有一个加密目录、没有任何 .omy 文件，此时拿不到 salt 就解不出那个
-    // 目录的名字——而这恰好是最常见的场景（刚加密完，站在原地看产物）。
-    let Some(sample) = omy_core::tree::find_any_file(root) else {
-        return;
-    };
-    // 4 KiB 足够覆盖固定头 + slot 区：这里只要 vault_salt 与 KDF 参数
-    let Ok(prefix) = read_head(&sample, 4096) else {
-        return;
-    };
-    let Ok(header) = omy_core::file::peek_header(&prefix) else {
-        return;
-    };
-
-    let keks: Vec<omy_core::crypto::Kek> = state
-        .with_session(|s| {
-            s.all_for(&header.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keks.is_empty() {
-        return;
-    }
-    // 目录名由每个目录自己的 .omy-keys 边车提供密钥。
-    //
-    // 不再用 DirnameKey::derive(kek)：目录名改成两层结构之后，加密它的
-    // 是一个随机的目录密钥 DK，而 DK 被每把 KEK 各包一份放在边车里。
-    // 沿用旧路径的后果实测过——GUI 里加密文件夹永远解不开，而错误提示
-    // 说「密码不正确」，把人引向完全错误的方向（CLI 明明能开）。
-    //
-    // 顺带解决了一个旧隐患：以前逐个 KEK 派生再逐个试，而 all_for 底层
-    // 是 HashMap、返回顺序每次运行都可能不同，表现为「同一个目录这次
-    // 名字解开了下次变回 base32」。现在任一把钥匙都能从边车解出同一个
-    // DK，顺序不再有影响。
+    // 整层共用的后备样本，只在某个子文件夹自己是空的时才用得上
+    let of_root = std::cell::LazyCell::new(|| crate::state::sample_header(root));
     for e in entries.iter_mut() {
         if e.is_encrypted_dir {
             let dir = Path::new(&e.path);
@@ -353,12 +357,11 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             else {
                 continue;
             };
-            let Ok((dk, _)) = omy_core::dirsidecar::open_sidecar(
-                &blob,
-                &keks,
-                &header.vault_salt,
-                header.cipher_id,
-            ) else {
+            // 样本要从这个文件夹里取。并排的两个加密文件夹各有各的盐，拿整层随便
+            // 一个文件去开的话，只有一个能显示真名，另一个密码正确也打不开。
+            // 带公钥的边车自描述，用不到样本
+            let sample = crate::state::sample_header(dir).or_else(|| of_root.clone());
+            let Ok((dk, cipher)) = state.open_directory(&blob, sample.as_ref()) else {
                 continue;
             };
             // 超长名截断过时，完整密文在 .omy-name 里。它与 .omy-keys
@@ -368,7 +371,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
                 &e.name,
                 long_name.as_deref(),
                 &dk,
-                header.cipher_id,
+                cipher,
             ) {
                 e.real_name = Some(real);
                 e.unlocked = true;
@@ -379,10 +382,10 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             // 而浏览进密文树时没人调过 scan——所以这里要自己解一次。
             //
             // 这一支本来就是把整组 keks 传下去逐个试的，没有上面那个缺陷
-            if let Some(real) = real_name_of(Path::new(&e.path), &keks) {
+            if let Some(real) = real_name_of(Path::new(&e.path), state) {
                 e.unlocked = true;
                 // 真名的后缀才是有意义的那个：磁盘上一律是 .omy
-                let (kind, mime) = crate::mime::by_extension(&real);
+                let (kind, mime) = crate::mime::by_name(&real, e.size);
                 e.preview = Some(kind.to_owned());
                 e.mime = Some(mime);
                 e.ext = std::path::Path::new(&real)
@@ -394,22 +397,13 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
     }
 }
 
-/// 只读文件开头若干字节。
-///
-/// `commands.rs` 与 `encrypt.rs` 里各有一份等价实现，它们是 `pub(self)` 的。
-/// 这里没有第四次复制的必要——若将来要统一，三处一起收进 `crate::util`
-/// 之类的地方，**改一处就要改三处**。
-fn read_head(p: &Path, n: usize) -> std::io::Result<Vec<u8>> {
-    omy_core::scan::read_prefix(p, n)
-}
-
 /// 读出一个加密文件在 TLV 里记的真实文件名。
 ///
-/// 只读头部区域：文件名在 TLV 区，不需要把载荷读进来。1 MiB 与
-/// `enrich_file` 取同一个上限——那里的注释说明了它足够覆盖含缩略图的 TLV 区。
-fn real_name_of(path: &Path, keks: &[omy_core::crypto::Kek]) -> Option<String> {
-    let bytes = read_head(path, 1 << 20).ok()?;
-    let opened = omy_core::file::open(&bytes, keks).ok()?;
+/// 只读头部区域，按文件自己记的头部长度读，通常几 KB。文件名在 TLV 区，不需要
+/// 把载荷读进来。
+fn real_name_of(path: &Path, state: &Shared) -> Option<String> {
+    let bytes = omy_core::scan::read_header_area(path).ok()?;
+    let opened = state.open_file(&bytes).ok()?;
     opened.filename().ok()
 }
 
@@ -785,6 +779,43 @@ mod tests {
         assert!(!looks_encrypted("MY-BACKUP.omy"));
     }
 
+    /// 并排的两个加密文件夹，密码不同、盐也不同，都要能显示真名。
+    ///
+    /// 不这样会怎样：两个密码都输对了，仍有一个文件夹显示成一串乱码，
+    /// 点进去才知道是哪个。
+    #[test]
+    fn side_by_side_encrypted_folders_both_show_real_names() {
+        use omy_core::crypto::{Argon2Params, Kek};
+        let root = std::env::temp_dir().join(format!("omy-browse-two-trees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = std::sync::Arc::new(crate::state::AppState::new());
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut want = Vec::new();
+        for (n, name) in ["相册", "账本"].iter().enumerate() {
+            let src = root.join("src").join(name);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), b"a").unwrap();
+            let salt: [u8; 16] = core::array::from_fn(|i| u8::try_from(i + n * 16).unwrap());
+            let kek = Kek::from_password(name.as_bytes(), &salt, Argon2Params::INTERACTIVE).unwrap();
+            let opts = omy_core::file::EncryptOptions::default();
+            omy_core::tree::encrypt_tree(&src, &out, &[kek], &salt, &opts, None).unwrap();
+            state
+                .with_session(|s| s.unlock_password(name, &salt, name, Argon2Params::INTERACTIVE))
+                .unwrap()
+                .unwrap();
+            want.push((*name).to_owned());
+        }
+
+        let entries = list_dir(&out, &state).unwrap();
+        let mut got: Vec<String> = entries.into_iter().filter_map(|e| e.real_name).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn encrypted_dir_stays_a_directory_for_the_frontend() {
         // 加密目录必须仍然 is_dir=true。前端已有的「双击进目录」逻辑靠这个
@@ -898,6 +929,27 @@ mod tests {
         #[cfg(not(windows))]
         let root = "/";
         assert!(parent_of(String::from(root)).is_none());
+    }
+
+    /// 不这样会怎样：列目录改成只按后缀读头后，伪装成 .jpg 的密文就被当成普通图片
+    /// 预览（显示损坏），而用户以为加密文件丢了。
+    #[test]
+    fn disguised_ciphertext_found_in_second_phase_only() {
+        let dir = std::env::temp_dir().join(format!("omy-disguise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let mut head = omy_core::header::MAGIC_FILE.to_vec();
+        head.extend((0..56).map(|i| (i as u8).wrapping_mul(13)));
+        std::fs::write(dir.join("photo.jpg"), &head).expect("写伪装密文");
+        std::fs::write(dir.join("real.omy"), &head).expect("写正常密文");
+        std::fs::write(dir.join("plain.jpg"), b"plain jpeg bytes").expect("写普通文件");
+        std::fs::create_dir_all(dir.join("sub.jpg")).expect("同名目录");
+
+        let found = disguised_in(&dir);
+        assert_eq!(found.len(), 1, "只报伪装的那一个，.omy 已在列目录时判过，目录和普通文件不算：{found:?}");
+        assert!(found[0].ends_with("photo.jpg"));
+        assert!(has_omy_ext(&dir.join("x.OMY")), "后缀判断要不分大小写，否则大写后缀的密文两阶段都漏掉");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

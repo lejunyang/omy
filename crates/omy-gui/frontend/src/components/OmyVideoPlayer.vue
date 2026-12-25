@@ -21,6 +21,9 @@ import * as i18n from '../i18n';
 const props = defineProps({
   src: { type: String, required: true },
   autoplay: { type: Boolean, default: true },
+  /** 不生成拖动进度条时的画面预览。它要在全片取几十帧，视频在网盘上时
+   *  等于每次打开都多下载几十 MB，手机流量和限速的网盘都受不了。 */
+  noTimelinePreview: { type: Boolean, default: false },
 });
 
 const emit = defineEmits<{
@@ -123,6 +126,7 @@ async function mountPlayer() {
   // canplay 就再开隐藏 video 抽帧，会让两边互相等，表现为手机本地 MP4 永远转圈。
   // 等主视频能播之后再做低优先级抽帧；桌面端也复用同一时序，减少无谓竞争。
   current.once(Events.CANPLAY, () => {
+    if (props.noTimelinePreview) return;
     if (generation === mountGeneration && player === current) {
       window.setTimeout(() => void prepareTimelineThumbnail(current, generation), 300);
     }

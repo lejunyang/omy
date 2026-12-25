@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use omy_core::crypto::Kek;
 use omy_remote::placebook::protect_key;
 use omy_remote::telegram::appid_store::{self, ResolveError};
 use omy_remote::telegram::login::CodeShape;
@@ -45,7 +46,9 @@ use serde_json::json;
 use crate::cmd::KdfProfile;
 use crate::password::{PasswordSource, read_password};
 
-use super::{Ctx, find_place, mutate_places, qrterm, rt};
+use super::{
+    Ctx, PlacePasswordArgs, find_place, mutate_places, mutate_remote, qrterm, resolve_place_password, rt,
+};
 
 /// Telegram 子命令。
 #[derive(Debug, Subcommand)]
@@ -58,6 +61,8 @@ pub enum Cmd {
     Logout(NameArgs),
     /// 从列表移除位置，但保留本机登录态（之后可重新加回而不必重登）
     Detach(NameArgs),
+    /// 把移除过的账号加回列表，不用重新登录；不带参数时列出能加回来的
+    Attach(AttachArgs),
     /// 从 Telegram Desktop 的 tdata 目录导入登录态
     #[command(subcommand)]
     Tdata(TdataCmd),
@@ -101,6 +106,13 @@ pub enum Cmd {
     Group(GroupArgs),
     /// 查看 Telegram 位置的本地会话状态（不联网）
     Status(StatusArgs),
+}
+
+/// `omy remote telegram attach [位置]`。
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// 位置 id（如 p1）或显示名
+    pub place: Option<String>,
 }
 
 /// `omy remote telegram login`（扫码）。
@@ -368,6 +380,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
         Cmd::Phone(a) => phone(ctx, a),
         Cmd::Logout(a) => logout(ctx, a),
         Cmd::Detach(a) => detach(ctx, a),
+        Cmd::Attach(a) => attach(ctx, a),
         Cmd::Tdata(c) => tdata(ctx, c),
         Cmd::ProxyStatus => proxy_status(ctx),
         Cmd::ProxySet(a) => proxy_set(ctx, a),
@@ -783,14 +796,19 @@ fn register_and_report(
     }
     let (id, duplicate) = {
         let mut chosen: Option<(String, bool)> = None;
-        mutate_places(ctx, |places| {
-            chosen = Some(register::fold_into_places(places, user_id, &label));
+        mutate_remote(ctx, |remote| {
+            chosen = Some(register::fold_into_places(remote, user_id, &label));
             Ok(())
         })?;
         chosen.expect("闭包必然给 chosen 赋值")
     };
 
-    if let Err(e) = session::adopt_pending(&id) {
+    let app = resolve_app(AppIdChoice::FromConfig, ctx.config_path).map_err(|e| anyhow!("{e}"))?;
+    let keks = existing_place_keks(ctx, &id, duplicate)?;
+    if let Err(e) = session::adopt_pending(&app, &id, &keks) {
+        if duplicate {
+            bail!("登录成功，但没能更新位置 {id} 的登录态：{e}");
+        }
         ctx.out.warn(&format!("收编登录态失败（不影响本次已登录）：{e}"));
     }
 
@@ -804,6 +822,24 @@ fn register_and_report(
     };
     ctx.out.result(&human, &success_payload(&id, &label, duplicate, user_id, session_saved));
     Ok(())
+}
+
+/// 重新登录一个已有的位置时，打开它要用的钥匙。设过密码的会当场问。
+///
+/// 没有钥匙就换不了里面的登录态；直接覆盖的话，这个位置的密码就没了。
+fn existing_place_keks(ctx: &Ctx<'_>, id: &str, existing: bool) -> Result<Vec<Kek>> {
+    let sp = existing
+        .then(|| match ctx.config_path {
+            Some(p) => omy_config::Config::load_from(p),
+            None => omy_config::Config::load(),
+        })
+        .transpose()?
+        .and_then(|c| c.remote.places.into_iter().find(|p| p.id == id));
+    let password = match &sp {
+        Some(sp) => resolve_place_password(sp, &PlacePasswordArgs::default())?,
+        None => None,
+    };
+    connect::place_keks(id, password.as_deref()).map_err(|e| anyhow!("{e}"))
 }
 
 /// 登录成功的结构化结果。**绝不**放任何秘密（验证码、二步密码、tg:// 票据）。
@@ -935,15 +971,16 @@ async fn run_tdata_import(
     // 3. 去重 + 分配 id。
     let (id, duplicate) = {
         let mut chosen: Option<(String, bool)> = None;
-        mutate_places(ctx, |places| {
-            chosen = Some(register::fold_into_places(places, user_id, &label));
+        mutate_remote(ctx, |remote| {
+            chosen = Some(register::fold_into_places(remote, user_id, &label));
             Ok(())
         })?;
         chosen.expect("闭包必然给 chosen 赋值")
     };
 
     // 4. 落 session 到该 id（独立副本，与 Telegram Desktop 再无关系）。
-    let saved_ok = match session::save_current(&saved, &id) {
+    let keks = existing_place_keks(ctx, &id, duplicate)?;
+    let saved_ok = match session::replace(&saved, &id, &keks) {
         Ok(_) => true,
         Err(session::SessionError::NoProtector) => {
             ctx.out.warn("这台机器没有可用的凭据库，导入的登录态不会保存");
@@ -1282,10 +1319,13 @@ fn place_decrypt(ctx: &Ctx, a: &PlacePwArgs) -> Result<()> {
 /// 密码通道未指定时不主动提示：未加密位置用不到密码，加密位置会由 connect 报
 /// `[tg_locked]` 并提示加 `--password-*`。这样脚本里不会因为位置本来就不要密码
 /// 而卡在交互提示上。
+///
+/// 运行时随连接一起返回，调用方要用**这一个**来发请求。连接由跑在它上面的后台
+/// 任务驱动，丢掉它、另建一个的话，第一个请求就会失败。
 fn connect_tg(
     ctx: &Ctx,
     conn: &TgConnArgs,
-) -> Result<(omy_config::SavedPlace, omy_remote::telegram::TelegramStore)> {
+) -> Result<(tokio::runtime::Runtime, omy_remote::telegram::TelegramStore)> {
     let sp = require_telegram(ctx, &conn.place)?;
     let src = conn.source();
     let pw = if src.is_interactive() {
@@ -1297,10 +1337,8 @@ fn connect_tg(
     let store = rt
         .block_on(super::connect_store(&sp, pw.as_deref(), ctx.config_path))?;
     match store {
-        super::stores::AnyStore::Tg(tg) => Ok((sp, tg)),
-        super::stores::AnyStore::Dav(_) => {
-            bail!("位置 {} 是 WebDAV，这些是 Telegram 专属操作", sp.id)
-        }
+        super::stores::AnyStore::Telegram(tg) => Ok((rt, tg)),
+        _ => bail!("位置 {} 不是 Telegram，这些是 Telegram 专属操作", sp.id),
     }
 }
 
@@ -1353,8 +1391,7 @@ fn collect_entries(entries: &[String], json: &Option<PathBuf>) -> Result<(String
 
 /// `omy remote telegram targets`。
 fn targets(ctx: &Ctx, a: &TgConnArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, a)?;
-    let rt = rt()?;
+    let (rt, tg) = connect_tg(ctx, a)?;
     let targets = rt
         .block_on(tg.forward_targets())
         .map_err(|e| anyhow!("[tg_targets] 拉取转发目标失败: {e}"))?;
@@ -1371,9 +1408,8 @@ fn targets(ctx: &Ctx, a: &TgConnArgs) -> Result<()> {
 
 /// `omy remote telegram forward`。
 fn forward(ctx: &Ctx, a: &ForwardArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let (source_dir, ids) = collect_entries(&a.entries, &a.entries_json)?;
-    let rt = rt()?;
     let n = rt
         .block_on(tg.forward_messages(&source_dir, &a.target, &ids))
         .map_err(|e| anyhow!("[tg_forward] 转发失败: {e}"))?;
@@ -1386,9 +1422,8 @@ fn forward(ctx: &Ctx, a: &ForwardArgs) -> Result<()> {
 
 /// `omy remote telegram search`。
 fn search(ctx: &Ctx, a: &SearchArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let dir = a.dir.clone().unwrap_or_default();
-    let rt = rt()?;
     use omy_remote::RemoteStore as _;
     let rows = rt
         .block_on(tg.search(&dir, &a.query, a.limit as usize))
@@ -1412,13 +1447,12 @@ fn advanced_search(ctx: &Ctx, a: &AdvancedSearchArgs) -> Result<()> {
     let query: omy_remote::telegram::advanced::Query = serde_json::from_slice(&bytes).context("高级搜索条件不是有效 JSON")?;
     query.validate()?;
     omy_remote::telegram::Conversation::parse_dir_id(&a.dir)?;
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
-    let runtime = rt()?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let mut cursor = None;
     let mut hits = Vec::new();
     let scanned = loop {
         let want = (a.limit as usize - hits.len()).min(100);
-        let page = runtime.block_on(tg.advanced_search(&a.dir, &query, cursor.as_deref(), want))?;
+        let page = rt.block_on(tg.advanced_search(&a.dir, &query, cursor.as_deref(), want))?;
         hits.extend(page.hits);
         cursor = page.cursor;
         if hits.len() >= a.limit as usize || cursor.is_none() { break page.scanned; }
@@ -1429,8 +1463,7 @@ fn advanced_search(ctx: &Ctx, a: &AdvancedSearchArgs) -> Result<()> {
 
 /// `omy remote telegram group`。
 fn create_group(ctx: &Ctx, a: &GroupArgs) -> Result<()> {
-    let (_sp, tg) = connect_tg(ctx, &a.conn)?;
-    let rt = rt()?;
+    let (rt, tg) = connect_tg(ctx, &a.conn)?;
     let target = rt
         .block_on(tg.create_self_group(&a.title))
         .map_err(|e| anyhow!("[tg_group] 创建私密群失败: {e}"))?;
@@ -1510,6 +1543,28 @@ fn logout(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     Ok(())
 }
 
+fn attach(ctx: &Ctx, a: &AttachArgs) -> Result<()> {
+    let detached = &ctx.cfg.remote.detached;
+    let Some(needle) = &a.place else {
+        let human = detached.iter().map(|p| format!("{}（{}）", p.id, p.name)).collect::<Vec<_>>();
+        let human = if human.is_empty() { String::from("没有移除过的账号") } else { human.join("\n") };
+        let rows: Vec<_> = detached.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        ctx.out.result(&human, &json!({ "detached": rows }));
+        return Ok(());
+    };
+    let mut hits = detached.iter().filter(|p| p.id == *needle || p.name == *needle);
+    let sp = match (hits.next(), hits.next()) {
+        (Some(sp), None) => sp,
+        (None, _) => bail!("没有移除过 {needle:?}（不带参数运行可以列出能加回来的）"),
+        _ => bail!("{needle:?} 对应好几个账号，请改用 id"),
+    };
+    mutate_remote(ctx, |remote| {
+        register::reattach(remote, &sp.id).map(|_| ()).ok_or_else(|| anyhow!("{} 刚刚被删除了", sp.id))
+    })?;
+    ctx.out.result(&format!("已加回位置 {}（{}）", sp.id, sp.name), &json!({ "id": sp.id }));
+    Ok(())
+}
+
 fn detach(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     let sp = require_telegram(ctx, &a.place)?;
     if !ctx.out.confirm(
@@ -1522,8 +1577,8 @@ fn detach(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     ) {
         bail!("已取消");
     }
-    mutate_places(ctx, |places| {
-        places.retain(|p| p.id != sp.id);
+    mutate_remote(ctx, |remote| {
+        register::detach(remote, &sp.id);
         Ok(())
     })?;
     ctx.out.result(

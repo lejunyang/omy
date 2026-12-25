@@ -133,8 +133,7 @@ pub fn from_image_bytes_with_quality(
 ) -> Result<Thumbnail> {
     // 显式限定格式猜测：不依赖扩展名，只看实际内容。
     // 扩展名可以撒谎，而我们要把这些字节喂给解码器。
-    let img = image::load_from_memory(data)
-        .map_err(|e| MediaError::Image(format!("解码失败：{e}")))?;
+    let img = decode_upright(data).map_err(|e| MediaError::Image(format!("解码失败：{e}")))?;
 
     let (w, h) = (img.width(), img.height());
     let (tw, th) = fit_within(w, h, max_edge);
@@ -157,6 +156,23 @@ pub fn from_image_bytes_with_quality(
         height: th,
         format,
     })
+}
+
+/// 解码并按照片自带的方向信息转正。
+///
+/// 手机竖拍时存的是横的像素，另记一个「显示时转 90 度」。缩略图里没有地方放这个
+/// 标记，不在这里转正就永远是横的，而点开的大图是正的。
+fn decode_upright(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()?
+        .into_decoder()?;
+    // 读不出方向就当没有，图片本身还是好的
+    let orientation =
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// 编码并确保结果落在 [`SIZE_LIMIT`] 内，必要时逐步降质量重试。
@@ -227,7 +243,7 @@ fn encode(img: &image::DynamicImage, format: ThumbFormat, quality: u8) -> Result
 /// 用 `image` crate 编码 JPEG（纯 Rust，不需要外部工具）。
 fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
-    let rgb = img.to_rgb8();
+    let rgb = if img.color().has_alpha() { over_white(img) } else { img.to_rgb8() };
     // 用带质量参数的编码器，而不是 write_to：后者用固定的默认质量，
     // 无法配合 SIZE_LIMIT 做取舍
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -241,19 +257,39 @@ fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// JPEG 没有透明，把图叠在白底上。
+///
+/// 直接丢掉透明通道的话，透明处露出的是它底下没人在意的颜色，多半是黑的，
+/// 黑线条的图标就整个看不见了。
+fn over_white(img: &image::DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let image::Rgba([r, g, b, a]) = *rgba.get_pixel(x, y);
+        let blend = |c: u8| {
+            let (c, a) = (u32::from(c), u32::from(a));
+            u8::try_from((c * a + 255 * (255 - a)) / 255).unwrap_or(u8::MAX)
+        };
+        image::Rgb([blend(r), blend(g), blend(b)])
+    })
+}
+
 /// 用 FFmpeg 的 libwebp 编码有损 WebP。
 ///
-/// 走 rawvideo 管道输入：把 RGB 裸数据喂进去，避免先编成 PNG 再解一遍。
+/// 走 rawvideo 管道输入：把裸像素喂进去，避免先编成 PNG 再解一遍。
 fn encode_webp_lossy(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = img.to_rgb8();
-    let (w, h) = (rgb.width(), rgb.height());
+    let (w, h) = (img.width(), img.height());
+    let (pix_fmt, pixels) = if img.color().has_alpha() {
+        ("rgba", img.to_rgba8().into_raw())
+    } else {
+        ("rgb24", img.to_rgb8().into_raw())
+    };
     let size = format!("{w}x{h}");
     let q = format!("{quality}");
     let args = [
         "-v", "error",
-        // 输入是裸 RGB，必须显式告知尺寸与像素格式，FFmpeg 无从推断
+        // 输入是裸像素，必须显式告知尺寸与像素格式，FFmpeg 无从推断
         "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
+        "-pix_fmt", pix_fmt,
         "-s", size.as_str(),
         "-i", "-",
         "-frames:v", "1",
@@ -271,7 +307,7 @@ fn encode_webp_lossy(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> 
         "-",
     ];
 
-    let out = crate::ffprobe::run_piped(Tool::Ffmpeg, &args, rgb.into_raw())?;
+    let out = crate::ffprobe::run_piped(Tool::Ffmpeg, &args, pixels)?;
     if out.stdout.is_empty() {
         return Err(MediaError::ProbeFailed {
             code: out.code,
@@ -336,7 +372,30 @@ pub fn from_video_bytes(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result
         data
     };
 
-    extract_frame(prepared, at_seconds, max_edge)
+    extract_frame(&FrameInput::Piped(&prepared), at_seconds, max_edge)
+}
+
+/// 从本地视频文件抽取指定时间点的帧，不读进内存。
+///
+/// 只用于大到不能整份读进内存的文件：文件可以跳转，几十 GB 也能直接定位到
+/// 用户选的那一帧。
+///
+/// # Errors
+///
+/// 与 [`from_video_bytes`] 一致。
+pub fn from_video_file(path: &std::path::Path, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
+    if !at_seconds.is_finite() || at_seconds < 0.0 {
+        return Err(MediaError::InvalidInput { reason: format!("时间点 {at_seconds} 非法") });
+    }
+    extract_frame(&FrameInput::File(path), at_seconds, max_edge)
+}
+
+/// 抽帧的来源。
+enum FrameInput<'a> {
+    /// 内存里的内容，经管道喂过去，不能跳转。
+    Piped(&'a [u8]),
+    /// 磁盘上的文件。
+    File(&'a std::path::Path),
 }
 
 /// 实际执行抽帧。
@@ -357,14 +416,14 @@ pub fn from_video_bytes(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result
 /// 所以先试快的，失败再退到输出级 seek（`-ss` 放 `-i` 之后，解码到
 /// 目标时间点再输出，慢但不需要 seek）。最后退到「不 seek 取第一帧」：
 /// 有画面总比没有好。
-fn extract_frame(data: Vec<u8>, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
+fn extract_frame(input: &FrameInput<'_>, at_seconds: f64, max_edge: u32) -> Result<Thumbnail> {
     // 三种策略依次尝试。快的在前，兜底的在后。
     //
     // 时间点为 0 时输入级与输出级 seek 等价，但仍走同一条链，
     // 避免为「零」单独写一个分支——那种特例后来总会被漏掉。
     let mut last_err = None;
     for seek in [SeekMode::Input, SeekMode::Output, SeekMode::None] {
-        match try_extract(&data, at_seconds, max_edge, seek) {
+        match try_extract(input, at_seconds, max_edge, seek, ffprobe::has_libwebp()) {
             Ok(t) => return Ok(t),
             Err(e) => last_err = Some(e),
         }
@@ -384,42 +443,57 @@ enum SeekMode {
 }
 
 /// 按指定的 seek 策略跑一次 FFmpeg。
+///
+/// `webp` 为 `false` 表示这份 FFmpeg 不带 libwebp（Homebrew 的就是），这时先取无损的
+/// PNG，再和图片一样压成 JPEG。照旧要 WebP 的话三种 seek 全会失败，视频没有封面。
 fn try_extract(
-    data: &[u8],
+    input: &FrameInput<'_>,
     at_seconds: f64,
     max_edge: u32,
     seek: SeekMode,
+    webp: bool,
 ) -> Result<Thumbnail> {
     let ss = format!("{at_seconds:.3}");
     let scale = format!("scale='min({max_edge},iw)':-2");
     let q = format!("{DEFAULT_QUALITY}");
 
-    let mut args: Vec<&str> = vec!["-v", "error"];
+    let mut args: Vec<&std::ffi::OsStr> = vec!["-v".as_ref(), "error".as_ref()];
     if seek == SeekMode::Input {
-        args.extend_from_slice(&["-ss", ss.as_str()]);
+        args.extend(["-ss".as_ref(), std::ffi::OsStr::new(&ss)]);
     }
-    args.extend_from_slice(&["-i", "-"]);
+    let source = match input {
+        FrameInput::Piped(_) => std::ffi::OsStr::new("-"),
+        FrameInput::File(path) => path.as_os_str(),
+    };
+    args.extend(["-i".as_ref(), source]);
     if seek == SeekMode::Output {
-        args.extend_from_slice(&["-ss", ss.as_str()]);
+        args.extend(["-ss".as_ref(), std::ffi::OsStr::new(&ss)]);
     }
-    args.extend_from_slice(&[
+    args.extend([
         "-frames:v", "1",
         "-vf", scale.as_str(),
         // 不要音频，省解码开销
         "-an",
+    ].map(std::ffi::OsStr::new));
+    // 输出到 stdout 必须显式指定格式
+    let encoder: &[&str] = if webp {
         // 显式有损 + 指定质量。不指定的话 libwebp 用默认 75，
         // 而我们要与图片路径保持一致（同一个库里两种质量会让
-        // 相邻的两张缩略图清晰度肉眼可辨）
-        "-c:v", "libwebp",
-        "-lossless", "0",
+        // 相邻的两张缩略图清晰度肉眼可辨）。
         // 同上：必须用 -q:v，-quality 在某些构建上被静默忽略
-        "-q:v", q.as_str(),
-        // 输出到 stdout 必须显式指定格式
-        "-f", "webp",
-        "-",
-    ]);
+        &["-c:v", "libwebp", "-lossless", "0", "-q:v", q.as_str(), "-f", "webp", "-"]
+    } else {
+        &["-c:v", "png", "-f", "image2pipe", "-"]
+    };
+    args.extend(encoder.iter().map(std::ffi::OsStr::new));
 
-    let out = ffprobe::run_piped(Tool::Ffmpeg, &args, data.to_vec())?;
+    let out = match input {
+        FrameInput::Piped(data) => ffprobe::run_piped(Tool::Ffmpeg, &args, data.to_vec())?,
+        FrameInput::File(_) => {
+            let args: Vec<_> = args.into_iter().map(std::ffi::OsStr::to_owned).collect();
+            ffprobe::run_with_timeout(Tool::Ffmpeg, &args, Some(ffprobe::FRAME_TIMEOUT))?
+        }
+    };
 
     // 判据是**产物能否解码**，不是退出码。
     // FFmpeg 对某些输入会带警告地成功，也会以 0 退出码产出垃圾。
@@ -438,6 +512,11 @@ fn try_extract(
         ))
     })?;
     let (w, h) = (img.width(), img.height());
+
+    if !webp {
+        let bytes = encode_within_limit(&img, ThumbFormat::Jpeg, DEFAULT_QUALITY)?;
+        return Ok(Thumbnail { bytes, width: w, height: h, format: ThumbFormat::Jpeg });
+    }
 
     if out.stdout.len() > SIZE_LIMIT {
         // 超限则重新编码压一遍，而不是直接失败。
@@ -469,6 +548,56 @@ fn try_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 给 JPEG 插一段只含方向标记的 EXIF。
+    fn with_orientation(jpeg: &[u8], value: u8) -> Vec<u8> {
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+        exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0, 0, 0, 0, 0]);
+        let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        [&jpeg[..2], &[0xFF, 0xE1], &len, &exif, &jpeg[2..]].concat()
+    }
+
+    /// 竖拍的照片，缩略图也是竖的，内容跟着转。
+    ///
+    /// 不这样会怎样：相册里竖拍的照片全是横躺的，点开大图却是正的。
+    #[test]
+    fn portrait_photos_get_upright_thumbnails() {
+        // 左红右蓝的横图，标记为「顺时针转 90 度显示」→ 上红下蓝的竖图
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(80, 40, |x, _| {
+            image::Rgb(if x < 40 { [230, 20, 20] } else { [20, 20, 230] })
+        }));
+        let jpeg = with_orientation(&encode_jpeg(&img, 95).unwrap(), 6);
+        let t = from_image_bytes(&jpeg, 320, ThumbFormat::Jpeg).unwrap();
+        assert_eq!((t.width, t.height), (40, 80));
+        let back = image::load_from_memory(&t.bytes).unwrap().to_rgb8();
+        assert!(back.get_pixel(20, 10)[0] > 150, "上半应当是红的");
+        assert!(back.get_pixel(20, 70)[2] > 150, "下半应当是蓝的");
+    }
+
+    /// 透明的地方不能变黑：能编 WebP 时保留透明，不能时垫白底。
+    ///
+    /// 不这样会怎样：黑线条的透明图标，缩略图是一整块黑。
+    #[test]
+    fn transparent_images_do_not_turn_black() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 64, |x, _| {
+            image::Rgba([0, 0, 0, if x < 32 { 255 } else { 0 }])
+        }));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+
+        let jpeg = from_image_bytes(png.get_ref(), 320, ThumbFormat::Jpeg).unwrap();
+        let back = image::load_from_memory(&jpeg.bytes).unwrap().to_rgb8();
+        assert!(back.get_pixel(50, 32)[0] > 240, "透明处应当是白的");
+        assert!(back.get_pixel(10, 32)[0] < 20, "不透明处不受影响");
+
+        // 只看有没有 FFmpeg 不够，Homebrew 的不带 libwebp
+        if ffprobe::has_libwebp() {
+            let webp = from_image_bytes(png.get_ref(), 320, ThumbFormat::WebP).unwrap();
+            let back = image::load_from_memory(&webp.bytes).unwrap().to_rgba8();
+            assert!(back.get_pixel(50, 32)[3] < 20, "透明要保留");
+            assert!(back.get_pixel(10, 32)[3] > 240);
+        }
+    }
 
     #[test]
     fn fit_preserves_aspect_ratio() {
@@ -728,6 +857,22 @@ mod tests {
         // 顺序也重要：快的在前。反过来会让所有视频都走慢路径
         assert_eq!(modes.first(), Some(&SeekMode::Input), "应先试最快的输入级 seek");
         assert_eq!(modes.last(), Some(&SeekMode::None), "最后兜底才是不 seek");
+    }
+
+    /// FFmpeg 不带 libwebp 时，视频照样有封面，而且是挑的那一帧。
+    ///
+    /// 不这样会怎样：在 macOS 上用 Homebrew 的 FFmpeg 加密视频，全都没有封面，图片却有。
+    #[test]
+    fn video_frames_fall_back_to_jpeg_without_libwebp() {
+        let Some(path) = crate::prepare::tests::red_then_blue("no-webp.mp4") else { return };
+        for (at, channel) in [(2.0, 0), (8.0, 2)] {
+            let t = try_extract(&FrameInput::File(&path), at, 320, SeekMode::Input, false).expect("应当有封面");
+            assert_eq!(image::guess_format(&t.bytes).expect("是图片"), image::ImageFormat::Jpeg);
+            assert_eq!((t.format, t.width, t.height), (ThumbFormat::Jpeg, 160, 120));
+            let img = image::load_from_memory(&t.bytes).expect("能解码").to_rgb8();
+            assert!(img.get_pixel(80, 60)[channel] > 150, "第 {at} 秒");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

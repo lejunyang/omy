@@ -35,6 +35,10 @@ pub enum NetError {
     #[error("配对失败：PIN 不匹配或对方已取消")]
     PairingFailed,
 
+    /// 配对码被猜错太多次，已作废。
+    #[error("配对码输错次数过多，已作废")]
+    PinExhausted,
+
     /// 对方声称的协议版本不受支持。
     #[error("协议版本不兼容：对方 {theirs}，本机支持 {ours}")]
     VersionMismatch {
@@ -76,6 +80,7 @@ impl NetError {
             Self::Io(_) => "IO_ERROR",
             Self::Noise(_) => "NOISE_ERROR",
             Self::PairingFailed => "PAIRING_FAILED",
+            Self::PinExhausted => "PIN_EXHAUSTED",
             Self::VersionMismatch { .. } => "VERSION_MISMATCH",
             Self::Remote { code, .. } => code,
             Self::Timeout => "TIMEOUT",
@@ -101,6 +106,7 @@ mod tests {
             NetError::MalformedFrame,
             NetError::FrameTooLarge,
             NetError::PairingFailed,
+            NetError::PinExhausted,
             NetError::Timeout,
             NetError::SessionInvalid,
             NetError::VersionMismatch { theirs: 2, ours: 1 },

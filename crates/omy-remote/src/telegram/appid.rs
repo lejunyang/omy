@@ -244,14 +244,26 @@ impl SessionIdentity {
     /// 不匹配时界面要说的是「你改了 api_id，需要重新登录一次」，而**不是**
     /// 「登录已失效」。后者会让用户以为账号出了问题——去官方客户端查会话、
     /// 怀疑被盗号，而真正的原因是他刚在设置里改了一个数字。
-    pub const fn check(&self, app: &AppId) -> Result<(), SessionMismatch> {
-        if self.api_id == app.id {
-            Ok(())
+    pub fn check(&self, app: &AppId) -> Result<(), SessionMismatch> {
+        self.app_for(app).map(|_| ())
+    }
+
+    /// 这份 session 该用哪个应用身份接着连。
+    ///
+    /// 用内置身份建的，一直用内置身份：从 Telegram Desktop 导入的就是这种，它与
+    /// 设置里填的那对无关。只拿配置去比的话，填过自己 api_id 的人导入后当时能用，
+    /// 重启就说登录态不匹配。
+    ///
+    /// # Errors
+    ///
+    /// 是用另一对自定义身份建的，而那对现在已经不在配置里。
+    pub fn app_for(&self, configured: &AppId) -> Result<AppId, SessionMismatch> {
+        if self.api_id == configured.id {
+            Ok(configured.clone())
+        } else if self.api_id == BUILTIN_API_ID {
+            Ok(AppId::builtin())
         } else {
-            Err(SessionMismatch {
-                saved_api_id: self.api_id,
-                current_api_id: app.id,
-            })
+            Err(SessionMismatch { saved_api_id: self.api_id, current_api_id: configured.id })
         }
     }
 }
@@ -419,31 +431,43 @@ mod tests {
         );
     }
 
-    /// 换了 api_id 之后旧 session 必须被拒，且原因要说清楚。
+    /// 换成另一对自己的 api_id 之后旧 session 必须被拒，且原因要说清楚。
     ///
     /// 不这样会怎样：auth key 是在某个 api_id 下协商的，换了 id 继续复用会以
     /// 难解释的方式失败。而若只报「登录已失效」，用户会以为账号出了问题——
     /// 去官方客户端查会话、怀疑被盗号，真正原因只是他刚改了一个数字。
     #[test]
     fn changed_api_id_invalidates_saved_session_with_a_clear_reason() {
-        let builtin = AppId::builtin();
-        let mine = AppId::custom(999, "0123456789abcdef0123456789abcdef").expect("合法");
-        let saved = SessionIdentity::of(&builtin);
+        let hash = "0123456789abcdef0123456789abcdef";
+        let old = AppId::custom(777, hash).expect("合法");
+        let mine = AppId::custom(999, hash).expect("合法");
+        let saved = SessionIdentity::of(&old);
 
-        assert!(saved.matches(&builtin), "同一个 api_id 应当沿用");
-        assert!(saved.check(&builtin).is_ok());
+        assert!(saved.matches(&old), "同一个 api_id 应当沿用");
+        assert!(saved.check(&old).is_ok());
 
         assert!(!saved.matches(&mine), "换了 api_id 不能沿用");
         let err = saved.check(&mine).expect_err("应当拒绝");
-        assert_eq!(err.saved_api_id, 2040);
+        assert_eq!(err.saved_api_id, 777);
         assert_eq!(err.current_api_id, 999);
 
         let text = err.to_string();
         // 要点名「凭据变更」并澄清与账号无关，否则用户会往盗号方向想
-        assert!(text.contains("2040") && text.contains("999"), "两个 id 都要写出来便于排查");
+        assert!(text.contains("777") && text.contains("999"), "两个 id 都要写出来便于排查");
         assert!(text.contains("重新登录"), "要告诉用户该做什么");
         assert!(text.contains("与账号本身无关"), "必须澄清不是账号出了问题");
         // 凭据不能出现在这条信息里
-        assert!(!text.contains(BUILTIN_API_HASH));
+        assert!(!text.contains(hash));
+    }
+
+    /// 用内置身份建的登录态，填了自己的 api_id 之后照样用内置身份连。
+    ///
+    /// 不这样会怎样：从 Telegram Desktop 导入的登录态只能用内置身份，填过自己
+    /// api_id 的人导入后当时能用，重启就说登录态不匹配。
+    #[test]
+    fn builtin_sessions_survive_a_custom_app_id() {
+        let mine = AppId::custom(999, "0123456789abcdef0123456789abcdef").expect("合法");
+        let app = SessionIdentity::of(&AppId::builtin()).app_for(&mine).expect("应当可用");
+        assert!(app.is_builtin(), "必须用建立它的那个身份去连");
     }
 }

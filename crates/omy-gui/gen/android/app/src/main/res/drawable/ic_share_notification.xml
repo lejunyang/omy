@@ -1,0 +1,11 @@
+<!-- 通知栏图标只看透明度，应用图标放进去会变成一个白方块。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,4 h6 l2,2 h8 a2,2 0 0 1 2,2 v10 a2,2 0 0 1 -2,2 h-16 a2,2 0 0 1 -2,-2 v-12 a2,2 0 0 1 2,-2 z M12,9 l-4,4 h2.5 v4 h3 v-4 h2.5 z"
+        android:fillType="evenOdd" />
+</vector>

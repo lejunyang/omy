@@ -33,11 +33,16 @@ on:
     branches: [main]
   # 允许手动触发，便于在改完平台适配后单独验一次
   workflow_dispatch:
+  # 发布流水线（release.yml）把整套测试当门禁调用
+  workflow_call:
 
 # 同一分支上新的推送会取消仍在跑的旧任务：这里的任务动辄十几分钟，
 # 连续推几次会把并发额度堆满
 concurrency:
-  group: test-${{ github.ref }}
+  # 必须带上 workflow 名：发布时 main 上会同时有两份测试，一份由推送触发、一份由发布
+  # 流水线调用（此时 github.workflow 是「发布」）。同组的话后启动的会取消先启动的，
+  # 发布就因为「测试被取消」而中止
+  group: test-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

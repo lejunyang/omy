@@ -20,9 +20,9 @@ Unlocked entries show the **decrypted original filename and thumbnail**, with a 
 
 Opening an unlocked media file previews it in place:
 
-- **Video**: scrub the timeline with a preview of the target frame, adjust volume and playback speed, or jump 10 seconds backward/forward. On mobile, swipe to seek with a frame preview and hold for 2× playback. Timeline thumbnails are generated in memory on demand; nothing is decrypted to disk first
+- **Video**: scrub the timeline with a preview of the target frame, adjust volume and playback speed, or jump 10 seconds backward/forward. On mobile, swipe to seek with a frame preview and hold for 2× playback. Timeline thumbnails are generated in memory on demand; nothing is decrypted to disk first. Videos on a cloud location get no thumbnails, which would otherwise download tens of extra megabytes each time
 - **Audio**: double-click an unlocked audio file on desktop or tap it on mobile to open the player. It shows the name, format, duration and buffered ranges, with play/pause, seeking, 10-second jumps, 0.5–2× speed, volume and mute. Closing, switching files or locking stops playback and releases media buffers
-- **Images and text**: displayed inline
+- **Images and text**: displayed inline. Most systems cannot show HEIC or TIFF; you will be told to open them in another program. Text shows at most the first 8 MB and may be UTF-8, UTF-16 or GBK
 
 Audio uses the same Range path as video to read and decrypt on demand, without making a plaintext copy first. Local standalone files and container entries no longer read the entire ciphertext into memory per request; local audio/video responses are capped at 2 MiB even for an initial request without Range. Common MP3, M4A/M4B, WAV, FLAC, Ogg/Opus and AAC files can be played directly when the current WebView supports their codecs and containers.
 
@@ -38,7 +38,8 @@ Everything travels over the custom `omystream://` protocol, so plaintext is neve
 | Decrypt / restore | Restore one or many to a chosen location |
 | Browse | Mixed listing of plain files and `.omy`, with lock state visible |
 | Preview and playback | Video seeking, volume, speed, 10-second jumps and mobile press-to-speed-up; images, audio and text inline; arrow keys, the side buttons or a horizontal swipe flip to the previous / next file in the folder; images support pinch zoom, double-click zoom and Ctrl + wheel |
-| Password management | Add key slots, change passwords, re-encrypt |
+| Password management | Add slots, change passwords, re-encrypt; **Also openable with private keys** lists and edits a file's or tree's public keys |
+| Public & private keys | **Manage** under Security settings: create pairs, save others' public keys, load private keys, import/export password-protected backups; pick public keys in the encrypt dialog |
 | Drag to encrypt (desktop) | Drag files from one folder in your system file manager onto the window: omy opens that folder, selects them and shows the encrypt dialog |
 | Keyboard (desktop) | Arrow keys move the current item, Shift + arrows or Shift + click selects a range; Enter opens, Delete moves to trash, Shift + Delete deletes permanently (with confirmation), F2 renames, Esc closes the topmost dialog or preview |
 | Sorting | Sort by name, size, modified time or type (folders always first); click a column header in list view; the choice is remembered on this device |
@@ -123,5 +124,7 @@ cargo run --release -p omy-gui
 ```
 
 Android: install the APK from [Releases](https://github.com/lejunyang/omy/releases).
+
+If omy says "The system WebView is too old", update "Android System WebView" and Chrome in your app store, then reopen omy. The interface is drawn by the system WebView, and a phone or emulator that has not been updated for a long time may not be able to read it (for example version 83, which ships with the Android 11 emulator).
 
 Full build steps are in [Building from source](/en/guide/building).

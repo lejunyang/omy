@@ -42,9 +42,12 @@
 //! 界面上必须这么说。反过来说会让用户因为开了它而把密码设得更弱，
 //! 那是净损失。
 
-use crate::crypto::{Kek, SecretKey};
+use crate::crypto::{Argon2Params, Kek, SecretKey};
+use crate::error::Result;
+use crate::tree::RekeyReport;
 use hkdf::Hkdf;
 use sha2::Sha256;
+use std::path::{Path, PathBuf};
 
 /// HKDF info：把 OS 密钥库保管的那把密钥派生成 KEK。
 ///
@@ -85,6 +88,198 @@ pub fn kek_from_secret(secret: &[u8; SECRET_LEN], vault_salt: &[u8; 16]) -> Kek 
     hk.expand(INFO_DEVICE, &mut out)
         .unwrap_or_else(|_| unreachable!("HKDF expand 32 bytes cannot fail"));
     Kek::from_key(SecretKey::from_bytes(out))
+}
+
+/// 给一个位置启用免密时要做的事。
+#[derive(Debug, Default)]
+pub struct EnrollPlan {
+    /// 按库分好组。一把设备密钥只管一个 `vault_salt`，同一个普通文件夹里可能
+    /// 有好几个库，每个都要一把。
+    pub vaults: Vec<EnrollVault>,
+    /// 给的密码打不开的加密文件。它们多半用着别的密码，不算失败，
+    /// 但要让用户知道免密覆盖不到它们。
+    pub skipped: Vec<PathBuf>,
+}
+
+/// 同一个库里要挂上设备密钥的文件与文件夹。
+#[derive(Debug)]
+pub struct EnrollVault {
+    /// 库的盐，决定用哪一把设备密钥。
+    pub vault_salt: [u8; 16],
+    items: Vec<EnrollItem>,
+}
+
+#[derive(Debug)]
+struct EnrollItem {
+    path: PathBuf,
+    current: Kek,
+    /// 加密文件夹整棵处理，为 None 时是单个文件。
+    tree_cipher: Option<crate::crypto::CipherId>,
+}
+
+/// 用密码试出 `target` 里哪些东西可以挂设备密钥，**不改动任何文件**。
+///
+/// `target` 可以是单个文件、加密文件夹，也可以是里面放着加密文件的普通文件夹；
+/// 普通文件夹只看直接的子项，与浏览、解锁看到的范围一致。
+///
+/// 两个列表都为空表示这里没有加密文件；只有 `skipped` 有内容表示密码不对。
+///
+/// # Errors
+///
+/// `target` 读不了、单个文件不是 omy 文件、或派生密钥失败时返回。
+pub fn plan_enroll(target: &Path, password: &[u8]) -> Result<EnrollPlan> {
+    let mut plan = EnrollPlan::default();
+    // 同一个库的文件共用一套参数，每个都重新跑一次 Argon2 会慢上几百倍
+    let mut derived: Vec<([u8; 16], Argon2Params, Kek)> = Vec::new();
+    let single = !target.is_dir();
+    for (path, sample, tree) in candidates(target)? {
+        let done = plan.consider(&path, &sample, tree, password, &mut derived);
+        // 文件夹里读不了的个别文件跳过；用户点名的那一个则要说清楚
+        if single {
+            done?;
+        }
+    }
+    Ok(plan)
+}
+
+/// `target` 里有哪些库，范围与 [`plan_enroll`] 相同。
+///
+/// # Errors
+///
+/// `target` 读不了、或单个文件不是 omy 文件时返回。
+pub fn vaults_at(target: &Path) -> Result<Vec<[u8; 16]>> {
+    let mut salts = Vec::new();
+    for (_, sample, _) in candidates(target)? {
+        let head = crate::scan::read_prefix(&sample, crate::header::FIXED_HEADER_LEN)?;
+        let salt = crate::file::peek_header(&head)?.vault_salt;
+        if !salts.contains(&salt) {
+            salts.push(salt);
+        }
+    }
+    Ok(salts)
+}
+
+/// 列出 `(路径, 用来判断密码的样本, 是不是加密文件夹)`。
+fn candidates(target: &Path) -> Result<Vec<(PathBuf, PathBuf, bool)>> {
+    let tree = |dir: &Path| {
+        dir.join(crate::dirsidecar::KEYS_SIDECAR)
+            .is_file()
+            .then(|| crate::tree::find_any_file(dir).map(|s| (dir.to_path_buf(), s, true)))
+    };
+    if !target.is_dir() {
+        return Ok(vec![(target.to_path_buf(), target.to_path_buf(), false)]);
+    }
+    if let Some(found) = tree(target) {
+        return Ok(found.into_iter().collect());
+    }
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(target)?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(tree(&p).flatten());
+        } else if crate::scan::read_prefix(&p, crate::header::FIXED_HEADER_LEN)
+            .is_ok_and(|b| crate::file::peek_header(&b).is_ok())
+        {
+            out.push((p.clone(), p, false));
+        }
+    }
+    Ok(out)
+}
+
+impl EnrollPlan {
+    fn consider(
+        &mut self,
+        path: &Path,
+        sample: &Path,
+        tree: bool,
+        password: &[u8],
+        derived: &mut Vec<([u8; 16], Argon2Params, Kek)>,
+    ) -> Result<()> {
+        let head = crate::scan::read_header_area(sample)?;
+        let header = crate::file::peek_header(&head)?;
+        let (salt, params) = (header.vault_salt, header.argon2_params());
+        let current = match derived.iter().find(|(s, p, _)| *s == salt && *p == params) {
+            Some((_, _, k)) => k.duplicate(),
+            None => {
+                let k = Kek::from_password(password, &salt, params)?;
+                derived.push((salt, params, k.duplicate()));
+                k
+            }
+        };
+        let opens = if tree {
+            crate::tree::verify_tree_password(path, &current, None, &salt, header.cipher_id)
+        } else {
+            crate::file::open(&head, &[current.duplicate()]).map(|_| ())
+        };
+        if opens.is_err() {
+            self.skipped.push(path.to_path_buf());
+            return Ok(());
+        }
+        let item = EnrollItem {
+            path: path.to_path_buf(),
+            current,
+            tree_cipher: tree.then_some(header.cipher_id),
+        };
+        match self.vaults.iter_mut().find(|v| v.vault_salt == salt) {
+            Some(v) => v.items.push(item),
+            None => self.vaults.push(EnrollVault { vault_salt: salt, items: vec![item] }),
+        }
+        Ok(())
+    }
+}
+
+impl EnrollVault {
+    /// 给这个库的每一项挂上设备密钥，原来的密码与恢复码都保留。
+    ///
+    /// 失败的逐个记在报告里，不中断其余的。一个都没改成时，调用方应当把刚生成
+    /// 的设备密钥删掉：留着的话界面会显示「已启用」，而它什么也打不开。
+    #[must_use]
+    pub fn enroll(&self, device: &Kek) -> RekeyReport {
+        use crate::keyslot::{Newcomer, OtherSlots};
+        // 类型如实记成 device，否则用户在清单里分不出哪个是指纹解锁
+        let kind = crate::slotdir::SlotKind::Device;
+        let mut total = RekeyReport::default();
+        for item in &self.items {
+            let unlock = [item.current.duplicate()];
+            let keep = [item.current.duplicate(), device.duplicate()];
+            let done = match item.tree_cipher {
+                Some(cipher) => crate::tree::rekey_tree_with_progress(
+                    &item.path,
+                    &unlock,
+                    &keep,
+                    crate::tree::RekeyParams {
+                        vault_salt: &self.vault_salt,
+                        cipher,
+                        rotate: false,
+                        others: OtherSlots::Carry,
+                        newcomer: kind,
+                    },
+                    None,
+                ),
+                None => crate::keyslot::rewrite_slots_file(
+                    &item.path,
+                    &unlock,
+                    &keep,
+                    OtherSlots::Carry,
+                    Newcomer { kind, slot: None },
+                )
+                .map(|out| RekeyReport {
+                    changed: 1,
+                    may_have_evicted: out.may_have_evicted,
+                    ..RekeyReport::default()
+                }),
+            };
+            match done {
+                Ok(rep) => {
+                    total.changed = total.changed.saturating_add(rep.changed);
+                    total.may_have_evicted |= rep.may_have_evicted;
+                    total.failed.extend(rep.failed);
+                }
+                Err(e) => total.failed.push((item.path.clone(), e.to_string())),
+            }
+        }
+        total
+    }
 }
 
 #[cfg(test)]

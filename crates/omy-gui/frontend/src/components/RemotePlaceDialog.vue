@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 添加一个远程位置（WebDAV）。
+/** 添加或编辑一个远程位置（WebDAV）。给了 `placeId` 就是编辑。
  *
  * # 为什么默认不勾「允许写入」
  *
@@ -19,7 +19,8 @@ import { ref, computed, onMounted, useTemplateRef } from 'vue';
 import * as i18n from '../i18n';
 import * as api from '../api';
 
-const emit = defineEmits(['added', 'cancel']);
+const props = defineProps<{ placeId?: string }>();
+const emit = defineEmits<{ added: [id: string]; edited: []; cancel: [] }>();
 
 const name = ref('');
 const url = ref('');
@@ -31,7 +32,31 @@ const busy = ref(false);
 const error = ref('');
 
 const nameInput = useTemplateRef('nameInput');
-onMounted(() => nameInput.value?.focus());
+/** 原来存着密码。编辑时留空表示沿用它，不能当成「改成没有密码」。 */
+const hasPassword = ref(false);
+const passwordUnopened = ref(false);
+/** 编辑时明确要求去掉密码。 */
+const dropPassword = ref(false);
+
+onMounted(async () => {
+  nameInput.value?.focus();
+  if (!props.placeId) return;
+  busy.value = true;
+  try {
+    const f = await api.remotePlaceForm(props.placeId);
+    name.value = f.name;
+    url.value = f.url;
+    username.value = f.username;
+    vendor.value = f.vendor;
+    writable.value = f.writable;
+    hasPassword.value = f.has_password;
+    passwordUnopened.value = f.password_unopened;
+  } catch (e) {
+    error.value = i18n.te(api.errCode(e), i18n.t('rplace.edit_failed'));
+  } finally {
+    busy.value = false;
+  }
+});
 
 /** URL 必须是 http(s)。
  *
@@ -45,6 +70,13 @@ const urlProblem = computed(() => {
   return '';
 });
 
+/** 密码会以明文经过网络。判断规则与 omy-remote 的 `sends_in_clear` 相同，两边要一起改。 */
+const sendsInClear = computed(
+  () =>
+    /^http:\/\//i.test(url.value.trim()) &&
+    !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])([:/]|$)/i.test(url.value.trim()),
+);
+
 const canSubmit = computed(
   () => !busy.value && name.value.trim() && !urlProblem.value,
 );
@@ -53,20 +85,34 @@ async function submit() {
   if (!canSubmit.value) return;
   busy.value = true;
   error.value = '';
+  const fields = {
+    name: name.value.trim(),
+    url: url.value.trim(),
+    username: username.value,
+    vendor: vendor.value,
+    writable: writable.value,
+  };
   try {
-    const id = await api.remotePlaceAdd({
-      name: name.value.trim(),
-      url: url.value.trim(),
-      username: username.value,
-      password: password.value,
-      vendor: vendor.value,
-      writable: writable.value,
-    });
+    if (props.placeId) {
+      const keep = !password.value && hasPassword.value && !dropPassword.value;
+      await api.remotePlaceEdit({
+        ...fields,
+        id: props.placeId,
+        password: keep ? null : dropPassword.value ? '' : password.value,
+      });
+      password.value = '';
+      emit('edited');
+      return;
+    }
+    const id = await api.remotePlaceAdd({ ...fields, password: password.value });
     // 提交成功后立刻清掉密码：它已经交给后端了，前端再留着没有用途
     password.value = '';
     emit('added', id);
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'rplace.add_failed');
+    const code = api.errCode(e);
+    const fallback = i18n.t(props.placeId ? 'rplace.edit_failed' : 'rplace.add_failed');
+    // 通用文案是「登录已失效，请重新连接」，而这里是刚填的账号密码不对
+    error.value = code === 'remote_unauthorized' ? i18n.t('rplace.bad_login') : i18n.te(code, fallback);
   } finally {
     busy.value = false;
   }
@@ -75,8 +121,8 @@ async function submit() {
 
 <template>
   <div class="mask" @click.self="$emit('cancel')">
-    <div class="dlg" data-rp="add">
-      <div class="dh">{{ i18n.t('rplace.new_webdav') }}</div>
+    <div class="dlg" :data-rp="placeId ? 'edit' : 'add'">
+      <div class="dh">{{ i18n.t(placeId ? 'rplace.edit_title' : 'rplace.new_webdav') }}</div>
 
       <label class="f">
         <span class="fl">{{ i18n.t('rplace.name') }}</span>
@@ -93,6 +139,7 @@ async function submit() {
           @keydown.enter="submit"
         />
         <span v-if="urlProblem === 'scheme'" class="warn">{{ i18n.t('rplace.url_scheme') }}</span>
+        <span v-else-if="sendsInClear" class="warn">{{ i18n.t('rplace.url_clear') }}</span>
       </label>
 
       <label class="f">
@@ -102,7 +149,20 @@ async function submit() {
 
       <label class="f">
         <span class="fl">{{ i18n.t('rplace.password') }}</span>
-        <input v-model="password" data-rf="password" type="password" autocomplete="off" @keydown.enter="submit" />
+        <input
+          v-model="password"
+          data-rf="password"
+          type="password"
+          autocomplete="off"
+          :disabled="dropPassword"
+          :placeholder="hasPassword ? i18n.t('rplace.password_keep') : ''"
+          @keydown.enter="submit"
+        />
+        <span v-if="passwordUnopened" class="warn">{{ i18n.t('rplace.password_unopened') }}</span>
+      </label>
+      <label v-if="hasPassword" class="chk">
+        <input v-model="dropPassword" data-rf="drop-password" type="checkbox" />
+        <span>{{ i18n.t('rplace.password_drop') }}</span>
       </label>
 
       <label class="f">

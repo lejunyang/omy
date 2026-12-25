@@ -32,12 +32,13 @@
 use std::sync::Arc;
 
 use grammers_client::{tl, Client, InvocationError, SignInError};
-use grammers_mtsender::{ConnectionParams, SenderPool};
+use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolHandle};
 use grammers_session::storages::MemorySession;
 use grammers_session::updates::UpdatesLike;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::telegram::appid::AppId;
+use crate::telegram::dc::{migrate_target, move_home};
 use crate::telegram::device::DeviceInfo;
 use crate::telegram::qr::token_url;
 
@@ -105,6 +106,7 @@ pub enum QrEvent {
 /// 一步失败都会让这次已经在服务端生效的登录白费。
 pub struct QrSession {
     client: Client,
+    pool: SenderPoolHandle,
     session: Arc<MemorySession>,
     app: AppId,
     /// 服务端推来的更新流。扫码确认就是靠这里的 `updateLoginToken`。
@@ -258,6 +260,7 @@ impl QrSession {
             handle,
             updates,
         } = SenderPool::with_configuration(Arc::clone(&session), app.id(), params);
+        let pool = handle.thin.clone();
         let client = Client::new(handle);
         // runner 必须 spawn 起来，否则所有请求都只是排进队列、永远不会发出去
         let runner = tokio::spawn(async move {
@@ -265,6 +268,7 @@ impl QrSession {
         });
         Ok(Self {
             client,
+            pool,
             session,
             app,
             updates,
@@ -334,14 +338,14 @@ impl QrSession {
         };
         let res = match self.client.invoke(&req).await {
             Ok(r) => r,
-            // 服务端说「该换个数据中心了」也可能以 RPC 303 的形式出现，
-            // 而不是 loginTokenMigrateTo。两条路都要走通，否则在需要迁移的
-            // 账号上登录会随机失败
-            Err(InvocationError::Rpc(ref r)) if r.code == 303 => {
-                let dc = i32::try_from(r.value.unwrap_or(0)).unwrap_or(0);
-                return self.migrate_home_dc(dc).await;
-            }
             Err(e) => {
+                // 服务端说「该换个数据中心了」也可能以 RPC 303 的形式出现，
+                // 而不是 loginTokenMigrateTo。两条路都要走通，否则在需要迁移的
+                // 账号上登录会随机失败
+                if let Some(dc) = migrate_target(&e) {
+                    self.move_home(dc).await?;
+                    return Ok(QrEvent::Migrating { dc });
+                }
                 // 服务端在这里回「需要云密码」，意味着手机端已经确认过了。
                 // 这条路径是真实存在的：确认与我们取结果之间有时间差
                 if e.is("SESSION_PASSWORD_NEEDED") {
@@ -384,16 +388,8 @@ impl QrSession {
         }
     }
 
-    /// 服务端以 RPC 303 要求换数据中心：切过去，然后重新导出。
-    async fn migrate_home_dc(&mut self, dc: i32) -> Result<QrEvent, QrError> {
-        use grammers_session::Session as _;
-        self.session
-            .set_home_dc_id(dc)
-            .await
-            .map_err(|e| QrError::Invocation(e.to_string()))?;
-        // 旧连接留着没用，且会占一个连接配额
-        self.client.disconnect();
-        Ok(QrEvent::Migrating { dc })
+    async fn move_home(&self, dc: i32) -> Result<(), QrError> {
+        move_home(&self.session, &self.pool, dc).await.map_err(QrError::Invocation)
     }
 
     /// `loginTokenMigrateTo`：去目标数据中心 `auth.importLoginToken`。
@@ -401,8 +397,6 @@ impl QrSession {
     /// 这是**中间态**。返回 `Migrating` 让界面显示「正在切换数据中心…」，
     /// 而不是显示失败——做成失败会让一次本来会成功的登录被用户点掉。
     async fn import_into_dc(&mut self, dc: i32, token: Vec<u8>) -> Result<QrEvent, QrError> {
-        use grammers_session::Session as _;
-
         // **先切 home_dc，再发请求。**
         //
         // 这一步的位置是真机实测钉下来的。原先放在 import 成功之后，于是
@@ -417,10 +411,7 @@ impl QrSession {
         //
         // 提前切没有坏处：服务端已经明说这次登录属于 dc，旧 DC 上本来就没有
         // 它的授权。
-        self.session
-            .set_home_dc_id(dc)
-            .await
-            .map_err(|e| QrError::Invocation(e.to_string()))?;
+        self.move_home(dc).await?;
 
         let req = tl::functions::auth::ImportLoginToken { token };
         let res = match self.client.invoke_in_dc(dc, &req).await {

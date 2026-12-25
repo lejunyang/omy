@@ -27,6 +27,15 @@ describe('选择', () => {
     expect(state.selected).toEqual(['/d/a', '/d/b']);
   });
 
+  it('搜索过滤掉的条目不再算选中，不这样会怎样：点删除会把看不见的文件一起删掉', () => {
+    state.selected = ['/d/a', '/d/b', '/d/c'];
+    state.query = 'b';
+    expect(state.selected).toEqual(['/d/b']);
+    // 清空搜索词不会把它们选回来：用户已经看着「选中 1 项」了
+    state.query = '';
+    expect(state.selected).toEqual(['/d/b']);
+  });
+
   it('方向键移动当前项，Shift 时扩展', () => {
     moveSelection(1, false);
     expect(state.selected).toEqual(['/d/a']);

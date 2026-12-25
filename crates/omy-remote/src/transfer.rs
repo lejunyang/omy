@@ -132,8 +132,9 @@ impl From<&crate::Error> for FailCause {
     fn from(e: &crate::Error) -> Self {
         match e {
             crate::Error::Network(_) => Self::Network,
-            crate::Error::Unauthorized | crate::Error::Forbidden => Self::Unauthorized,
-            crate::Error::Unsupported(_) | crate::Error::Conflict => Self::Unsupported,
+            crate::Error::Unauthorized | crate::Error::Forbidden | crate::Error::FeishuPermission(_) | crate::Error::FeishuOAuth(_) | crate::Error::FeishuPreflight(_) => Self::Unauthorized,
+            // 结果不确定时不能提供自动重试，否则一次性刷新或完成上传会被重放。
+            crate::Error::Uncertain(_) | crate::Error::Unsupported(_) | crate::Error::AlreadyExists(_) | crate::Error::TooLarge(_) | crate::Error::Conflict => Self::Unsupported,
             // 限流**不是失败**，不该走到这里：它要变成 Waiting，由
             // TransferManager::rate_limited 处理。映射成可重试的 Other 是
             // 兜底，真正的修法是调用方别把它当错误报上来

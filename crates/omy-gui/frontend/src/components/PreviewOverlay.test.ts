@@ -52,4 +52,13 @@ describe('PreviewOverlay 翻看', () => {
     expect(im.attributes('style')).toContain('scale(1)');
     w.unmount();
   });
+
+  it('图片显示不出来时说明原因，不这样会怎样：HEIC 点开是一片空白，用户以为文件坏了', async () => {
+    const w = mount(PreviewOverlay, { props: { file: { ...img, name: 'a.heic' }, plain: true }, global: { stubs } });
+    await w.find('img').trigger('error');
+    expect(w.find('img').exists()).toBe(false);
+    expect(w.find('.overlay-msg').text()).toContain('playback.image_failed');
+    expect(w.find('.overlay-msg button').exists()).toBe(true);
+    w.unmount();
+  });
 });

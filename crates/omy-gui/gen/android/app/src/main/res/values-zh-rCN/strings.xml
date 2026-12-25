@@ -7,4 +7,7 @@
     <string name="file_chooser_remember_no_ext">默认用此应用打开无扩展名文件</string>
     <string name="file_chooser_manage_hint">稍后可在“设置 → 播放与预览”中清除</string>
     <string name="file_chooser_no_extension">无扩展名</string>
+    <string name="share_notification_channel">文件夹共享</string>
+    <string name="share_notification_title">正在共享文件夹</string>
+    <string name="share_notification_text">已配对的设备可以连接。打开 omy 可停止共享。</string>
 </resources>

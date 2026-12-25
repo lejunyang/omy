@@ -3,53 +3,9 @@
 //! 走真实二进制而不是调内部函数：这几条守的都是「命令成功退出、文件却没了」，
 //! 只有从用户敲命令的那一层看才算数。
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-/// 每个用例独立的目录，结束时删掉。
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("omy-cli-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("建目录");
-        Self(d)
-    }
-    fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
-        let p = self.0.join(rel);
-        std::fs::create_dir_all(p.parent().expect("父目录")).expect("建目录");
-        std::fs::write(&p, data).expect("写文件");
-        p
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn omy(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_omy"))
-        .current_dir(cwd)
-        .env("OMY_TEST_PW", "correct horse")
-        .args(args)
-        .output()
-        .expect("启动 omy")
-}
-
-fn encrypt(cwd: &Path, args: &[&str]) -> Output {
-    let mut all = vec![
-        "encrypt", "--password-env", "OMY_TEST_PW", "--kdf-profile", "interactive", "--yes",
-    ];
-    all.extend_from_slice(args);
-    omy(cwd, &all)
-}
-
-fn text(o: &Output) -> String {
-    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-}
+use common::{Dir, encrypt, omy, text};
 
 /// 正常情况下「删原件」必须真的删，而且密文能还原。
 ///

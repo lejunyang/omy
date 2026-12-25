@@ -221,23 +221,31 @@ chore: 准备 0.1.0 发布 [publish]
 jq 从事件 JSON（`GITHUB_EVENT_PATH`）读出，不插值进 shell，避免反引号 /
 `$()` 注入。
 
-一次触发依次做两件事，且共享同一组构建门禁：
+一次触发依次做两件事，且共享同一组门禁（测试与构建）：
 
 1. 构建四个平台产物并创建 **GitHub Release**（自动打 `v{version}` 标签，
    版本取自根 `Cargo.toml` 的 workspace 版本）；
-2. 发布到 **crates.io**（在所有平台构建全绿、且 `crates-io` environment
+2. 发布到 **crates.io**（在测试与所有平台构建全绿、且 `crates-io` environment
    放行之后）。
 
 旧设计是「推 `v*` 标签出 Release、`[publish]` 发 crates.io」两套入口。
 现在统一成一个入口：发布必须同时产出全部平台产物与 registry 包，不允许
 只做一半；标签由流水线自动创建，不再手工打。
 
+### 测试门禁
+
+`tests` 任务直接调用 `test.yml`，和平时推送跑的是同一份，没过就不发布。只验证构建
+（`build_only=true`）时不跑。
+
+`test.yml` 的 concurrency 组名带 `github.workflow`：发布时 main 上会同时有两份测试，
+同组的话会互相取消。改组名时要保留这一段。
+
 ### 构建门禁：所有目标全部必过
 
 | 任务 | runner | 产物 |
 |---|---|---|
 | build-windows | windows-latest | Windows x86_64 综合 zip（内置 FFmpeg）与独立 CLI zip |
-| build-android | ubuntu-latest | ARM64 / x86_64 两个未签名 APK，按 ABI 分包 |
+| build-android | ubuntu-latest | ARM64 / x86_64 两个 APK，按 ABI 分包；配了密钥才签名 |
 | build-linux | ubuntu-22.04 | Linux x86_64 deb/rpm/AppImage（内置 FFmpeg） |
 | build-linux-cli | ubuntu-22.04 / ubuntu-22.04-arm | x86_64 / ARM64 的 GNU / musl 独立 CLI，共四份 tar.gz |
 | build-macos | macos-latest | macOS aarch64 / x86_64 的综合包与独立 CLI，共四份 tar.gz |
@@ -378,5 +386,34 @@ publish 的第一步就显式检查 token 非空（`--dry-run` 不查 token，�
   **同一个版本号不能重复使用**，发版后再触发会在上传对应包时失败。
 - **首次发布会持续约 13 分钟**（6 个新包撞上新 crate 限流，第 5 个后要等
   10 分钟冷却，见上节），不要因为任务停在 publish 步骤就以为它挂了。
-- APK 始终是**未签名**的；签名密钥不进仓库，需要正式签名版时本地签或
-  另配 secret 加签名步骤。
+- 版本号写在两处：根 `Cargo.toml` 与 `crates/omy-gui/tauri.conf.json`。后者不能
+  删，Android 的 versionName / versionCode 由它生成。漏改一处时 omy-gui 的
+  `version_is_the_same_everywhere` 会失败，而测试没过就不会发布。
+- 每次 Release 附带 `SHA256SUMS.txt`。
+- APK 默认**未签名**，装不上。要发签名版，见下节。
+
+### 给 APK 签名
+
+`scripts/sign-apk.sh` 在四个 secret 都配好时签名并验证；一个都没配就照旧发未签名的，
+只配了一部分则失败。
+
+1. 本地生成密钥（只做一次）：
+
+   ```bash
+   keytool -genkeypair -v -keystore omy-release.jks -alias omy \
+     -keyalg RSA -keysize 4096 -validity 10000
+   ```
+
+2. 在仓库 Settings → Secrets and variables → Actions 里加：
+
+   | 名称 | 内容 |
+   |---|---|
+   | `ANDROID_KEYSTORE_BASE64` | `base64 -w0 omy-release.jks` 的输出 |
+   | `ANDROID_KEYSTORE_PASSWORD` | 密钥库密码 |
+   | `ANDROID_KEY_ALIAS` | 上面的 `omy` |
+   | `ANDROID_KEY_PASSWORD` | 密钥密码；新版 keytool 生成的与密钥库密码相同 |
+
+3. **把 `omy-release.jks` 和密码另外备份好。** secret 存进去就读不出来，而换了密钥
+   以后，已安装的用户无法升级，只能卸载重装。
+
+macOS 的签名与公证需要付费的 Apple Developer 账号，还没有做。

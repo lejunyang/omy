@@ -58,6 +58,9 @@ pub enum SkipReason {
     Unreadable,
     /// 超过递归深度上限。
     TooDeep,
+    /// 名字放不进容器，如含冒号：Windows 会把它当成别的意思，还原时可能写到
+    /// 意料之外的地方。只有 Linux、macOS 与 Android 上会遇到。
+    BadName,
 }
 
 impl SkipReason {
@@ -69,6 +72,7 @@ impl SkipReason {
             Self::NotRegular => "not_regular",
             Self::Unreadable => "unreadable",
             Self::TooDeep => "too_deep",
+            Self::BadName => "bad_name",
         }
     }
 }
@@ -252,6 +256,35 @@ pub fn walk_dir(
     Ok(())
 }
 
+/// 这个条目的名字能不能放进容器；不能的记进 `bad`。
+///
+/// 它是文件夹时里面的条目同样放不进去，但只记文件夹自己：逐个列出来会把真正的
+/// 原因淹掉。
+fn storable_name(comps: &[String], bad: &mut Vec<String>) -> bool {
+    let first_bad = comps.iter().position(|c| crate::container::validate_component(c).is_err());
+    if first_bad.is_some_and(|i| i.saturating_add(1) == comps.len()) {
+        bad.push(comps.join("/"));
+    }
+    first_bad.is_none()
+}
+
+/// 遍历闭包里攒下的跳过项。遍历期间 `skipped` 已借给 [`walk_dir`]，闭包碰不了它。
+#[derive(Default)]
+struct Rejected {
+    unreadable: Vec<String>,
+    bad_names: Vec<String>,
+}
+
+impl Rejected {
+    fn add_to(self, skipped: &mut Vec<SkippedEntry>) {
+        for (paths, reason) in
+            [(self.unreadable, SkipReason::Unreadable), (self.bad_names, SkipReason::BadName)]
+        {
+            skipped.extend(paths.into_iter().map(|path| SkippedEntry { path, reason }));
+        }
+    }
+}
+
 /// 把 `root` 目录打包成容器载荷。
 ///
 /// # 内存
@@ -291,11 +324,12 @@ pub fn pack_folder(root: &Path, mut progress: Option<ProgressFn<'_>>) -> Result<
     let mut file_count = 0usize;
     let mut dir_count = 0usize;
     let mut link_count = 0usize;
-    // 闭包里读不出来的文件单独收集：`skipped` 已被 walk_dir 可变借走，
-    // 闭包不能同时碰它。遍历结束后合并
-    let mut unreadable: Vec<String> = Vec::new();
+    let mut rejected = Rejected::default();
 
     walk_dir(root, &mut skipped, &mut |item| {
+        if !storable_name(&item.comps, &mut rejected.bad_names) {
+            return Ok(());
+        }
         // 链接必须在读文件之前判断。否则 `std::fs::read` 会跟随链接，
         // 把**目标的内容**当成链接自身的内容存进容器——还原出来就是一个
         // 普通文件而不是链接，内容看着还对，属于静默的错误结果。
@@ -309,10 +343,7 @@ pub fn pack_folder(root: &Path, mut progress: Option<ProgressFn<'_>>) -> Result<
             let Ok(data) = std::fs::read(&item.path) else {
                 // 读不出来就跳过并记录，不让整个目录加密失败。
                 // 常见原因：文件正被别的程序独占打开
-                //
-                // 注意这里不能 push 到 skipped——它已被 walk_dir 借走。
-                // 交给下面的 unreadable 收集
-                unreadable.push(item.comps.join("/"));
+                rejected.unreadable.push(item.comps.join("/"));
                 return Ok(());
             };
             let size = data.len() as u64;
@@ -329,11 +360,7 @@ pub fn pack_folder(root: &Path, mut progress: Option<ProgressFn<'_>>) -> Result<
 
     let index = builder.finish()?;
 
-    // 合并闭包里收集的读失败项
-    skipped.extend(unreadable.into_iter().map(|path| SkippedEntry {
-        path,
-        reason: SkipReason::Unreadable,
-    }));
+    rejected.add_to(&mut skipped);
 
     Ok(PackedFolder {
         payload,
@@ -392,10 +419,13 @@ pub fn plan_folder(root: &Path) -> Result<PackPlan> {
         .unwrap_or_else(|| String::from("folder"));
     let mut items = Vec::new();
     let mut skipped = Vec::new();
-    let mut unreadable: Vec<String> = Vec::new();
+    let mut rejected = Rejected::default();
     let (mut files, mut dirs, mut links) = (0usize, 0usize, 0usize);
     let mut total = 0u64;
     walk_dir(root, &mut skipped, &mut |item| {
+        if !storable_name(&item.comps, &mut rejected.bad_names) {
+            return Ok(());
+        }
         if let Some(target) = &item.link_target {
             items.push(PlanItem::Link {
                 comps: item.comps.clone(),
@@ -409,7 +439,7 @@ pub fn plan_folder(root: &Path) -> Result<PackPlan> {
         } else {
             let size = std::fs::File::open(&item.path).and_then(|f| f.metadata()).map(|m| m.len());
             let Ok(size) = size else {
-                unreadable.push(item.comps.join("/"));
+                rejected.unreadable.push(item.comps.join("/"));
                 return Ok(());
             };
             items.push(PlanItem::File {
@@ -423,10 +453,7 @@ pub fn plan_folder(root: &Path) -> Result<PackPlan> {
         }
         Ok(())
     })?;
-    skipped.extend(unreadable.into_iter().map(|path| SkippedEntry {
-        path,
-        reason: SkipReason::Unreadable,
-    }));
+    rejected.add_to(&mut skipped);
     Ok(PackPlan {
         root_name,
         items,
@@ -849,5 +876,47 @@ mod tests {
         assert_eq!(SkipReason::NotRegular.code(), "not_regular");
         assert_eq!(SkipReason::Unreadable.code(), "unreadable");
         assert_eq!(SkipReason::TooDeep.code(), "too_deep");
+        assert_eq!(SkipReason::BadName.code(), "bad_name");
+    }
+
+    /// 名字放不进容器的只跳过它自己，它是文件夹时里面的不再逐个列。
+    ///
+    /// 不这样会怎样：一个叫「10:30 会议.txt」的文件让整个文件夹加密失败，
+    /// 而且只说「路径组件含冒号」，不说是哪个文件。
+    #[test]
+    fn unstorable_names_are_skipped_once() {
+        let mut skipped = Vec::new();
+        let mut storable = |parts: &[&str]| {
+            let comps: Vec<String> = parts.iter().map(|s| (*s).to_owned()).collect();
+            storable_name(&comps, &mut skipped)
+        };
+        assert!(storable(&["资料", "a.txt"]));
+        assert!(!storable(&["10:30 会议.txt"]));
+        assert!(!storable(&["a:b"]));
+        assert!(!storable(&["a:b", "里面.txt"]), "上级放不进去，里面的也不能放");
+        assert_eq!(skipped, ["10:30 会议.txt", "a:b"]);
+    }
+
+    /// 真的走一遍两种打包，Windows 上造不出这样的文件。
+    #[cfg(unix)]
+    #[test]
+    fn a_colon_in_a_name_does_not_fail_the_whole_folder() {
+        let root = std::env::temp_dir().join(format!("omy-pack-colon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("x:y")).unwrap();
+        std::fs::write(root.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(root.join("10:30.txt"), b"no").unwrap();
+        std::fs::write(root.join("x:y/in.txt"), b"no").unwrap();
+
+        let packed = pack_folder(&root, None).unwrap();
+        let plan = plan_folder(&root).unwrap();
+        plan.placeholder_index().unwrap();
+        for (files, skipped) in [(packed.file_count, &packed.skipped), (plan.file_count, &plan.skipped)] {
+            assert_eq!(files, 1);
+            let mut names: Vec<_> = skipped.iter().map(|s| (s.path.as_str(), s.reason)).collect();
+            names.sort_by_key(|(n, _)| *n);
+            assert_eq!(names, [("10:30.txt", SkipReason::BadName), ("x:y", SkipReason::BadName)]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

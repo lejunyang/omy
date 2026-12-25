@@ -309,8 +309,7 @@ pub(super) fn scan_entries(
     let thumbs_arc: Arc<PlaceThumbs> = thumbs.inner().clone();
 
     for (idx, it) in items.iter().enumerate() {
-        let size = it.size.unwrap_or(0);
-        let too_small = size < omy_core::scan::MIN_FILE_SIZE as u64;
+        let too_small = it.size.is_some_and(|size| size < omy_core::scan::MIN_FILE_SIZE as u64);
         // 「仅 .omy」模式下，扩展名不是 .omy 的文件连头部都不请求——
         // 远程每个文件都要一次往返，这一项省的就是这个。
         let ext_omy = it.name.to_ascii_lowercase().ends_with(".omy");
@@ -579,6 +578,13 @@ pub(super) async fn probe_remote_entry(
     place_id: &str,
     stable_source: Option<&omy_remote::virtuals::SourceRef>,
 ) -> RemoteEntry {
+    if e.size.is_none() {
+        match store.stat(&e.id).await {
+            Ok(Some(metadata)) => e.size = metadata.size,
+            Ok(None) => {},
+            Err(_) => { e.probe_failed = true; e.probing = false; return e; }
+        }
+    }
     let size = e.size.unwrap_or(0);
     match fetch_full_header(store, &e.id, size, cache, place_id, stable_source).await {
         Ok(bytes) => {
@@ -811,26 +817,9 @@ pub(super) fn probe_omy(
     bytes: &[u8],
     state: &crate::commands::Shared,
 ) -> Option<(bool, Option<String>, Option<u64>, bool)> {
-    let header = omy_core::file::peek_header(bytes).ok()?;
-
-    // 能解析出头部就说明是 omy 文件，即便打不开
-    let keks = state.with_session(|s| {
-        s.all_for(&header.vault_salt)
-            .into_iter()
-            .map(|c| c.kek)
-            .collect::<Vec<_>>()
-    });
-
-    let Some(keks) = keks else {
-        return Some((false, None, None, false));
-    };
-    if keks.is_empty() {
-        return Some((false, None, None, false));
-    }
-
-    // open 只访问 data[..header_len]，所以传头部字节就够——
-    // 这正是远程不必下载整个文件也能显示真实文件名的原因
-    match omy_core::file::open(bytes, &keks) {
+    omy_core::file::peek_header(bytes).ok()?;
+    // 所有访问凭据共用同一认证入口，私钥扫描不能被空 KEK 列表挡住。
+    match state.open_file(bytes) {
         Ok(opened) => {
             let name = opened.filename().ok();
             let has_thumb = opened.thumbnail().is_ok();

@@ -265,17 +265,6 @@ fn pw_source(
     crate::password::PasswordSource { env, file, stdin }
 }
 
-/// 读设备库密码。
-///
-/// 提示语不带冒号——`read_password` 自己会补 `": "`，
-/// 再带一个就成了 `密码: : `。
-///
-/// 设备库密码支持与文件密码相同的非交互通道（`--password-stdin` 等），
-/// 否则 `share serve` 没法写进开机自启脚本。
-fn ask_store_password(src: &crate::password::PasswordSource, prompt: &str) -> Result<Vec<u8>> {
-    crate::password::read_password(src, prompt, false)
-}
-
 /// 建一个 tokio runtime。
 ///
 /// CLI 整体是同步的，只有网络命令需要异步。在命令内部建 runtime 比
@@ -288,6 +277,22 @@ fn rt() -> Result<tokio::runtime::Runtime> {
         .context("无法创建异步运行时")
 }
 
+/// 打开着的设备库，连同保存时要用的密码。
+///
+/// 密码留着是为了改动之后直接存回去。原来改完再问一遍：`--password-stdin` 的内容
+/// 第一次就读完了，第二次只能读到空的。
+struct OpenedStore {
+    store: Store,
+    path: PathBuf,
+    password: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl OpenedStore {
+    fn save(&self) -> Result<()> {
+        self.store.save(&self.path, &self.password).context("保存设备库失败")
+    }
+}
+
 /// 打开或创建设备库。
 ///
 /// 密码用途与文件密码**不同**，提示语要说清楚，否则用户会输错。
@@ -295,7 +300,7 @@ fn open_store(
     ctx: &Ctx<'_>,
     path: Option<&std::path::Path>,
     src: &crate::password::PasswordSource,
-) -> Result<(Store, PathBuf)> {
+) -> Result<OpenedStore> {
     let p = match path {
         Some(p) => p.to_path_buf(),
         None => {
@@ -307,10 +312,14 @@ fn open_store(
     };
 
     if p.exists() {
-        let pw = ask_store_password(src, "设备库密码（不是文件密码）")?;
-        let s = Store::load(&p, &pw)
+        let password = zeroize::Zeroizing::new(crate::password::read_password(
+            src,
+            "设备库密码（不是文件密码）",
+            false,
+        )?);
+        let store = Store::load(&p, &password)
             .with_context(|| format!("无法打开设备库 {}", p.display()))?;
-        Ok((s, p))
+        Ok(OpenedStore { store, path: p, password })
     } else {
         ctx.out
             .info("首次使用，正在创建设备库。这个密码只用于保护本机身份与已配对设备列表，与加密文件的密码无关。");
@@ -328,7 +337,7 @@ fn open_store(
             "已创建设备库：{}（设备名「{name}」，可用 --name 修改）",
             p.display()
         ));
-        Ok((s, p))
+        Ok(OpenedStore { store: s, path: p, password: zeroize::Zeroizing::new(pw) })
     }
 }
 
@@ -369,13 +378,15 @@ fn run_serve(ctx: &Ctx<'_>, a: &ServeArgs) -> Result<()> {
         a.password_file.clone(),
         a.password_stdin,
     );
-    let (mut store, store_path) = open_store(ctx, a.store.as_deref(), &src)?;
+    let mut opened = open_store(ctx, a.store.as_deref(), &src)?;
     if let Some(n) = a.name.as_deref() {
-        store.set_device_name(n).context("设备名不合法")?;
-        // 改了名字要存回去，否则下次启动又变回原来的
-        let pw = ask_store_password(&src, "确认设备库密码以保存新设备名")?;
-        store.save(&store_path, &pw).ok();
+        opened.store.set_device_name(n).context("设备名不合法")?;
+        // 改了名字要存回去，否则下次启动又变回原来的。存不上不影响这次共享
+        if let Err(e) = opened.save() {
+            ctx.out.warn(&format!("新设备名只在这次有效：{e:#}"));
+        }
     }
+    let store = &opened.store;
 
     if store.active_devices().is_empty() {
         ctx.out.warn(
@@ -423,13 +434,14 @@ fn run_serve(ctx: &Ctx<'_>, a: &ServeArgs) -> Result<()> {
     // 用通道把事件送回本函数打印：这样输出仍然走统一的 Out（尊重
     // --json / --quiet），也不必给 Out 加 Arc
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let access = std::sync::Arc::new(omy_net::store::AccessList::new(store.devices()));
     let rt = rt()?;
 
     rt.block_on(async move {
         let running = omy_net::server_loop::serve(
             cfg,
             std::sync::Arc::new(omy_net::serve::Server::new(share)),
-            std::sync::Arc::new(store),
+            std::sync::Arc::clone(&access),
             std::sync::Arc::new(keypair),
             move |ev| {
                 // 发送失败只意味着主循环已退出，忽略即可
@@ -448,8 +460,32 @@ fn run_serve(ctx: &Ctx<'_>, a: &ServeArgs) -> Result<()> {
         // 一边打印事件一边等 Ctrl-C。
         // 用户按下时要干净地注销 mDNS 广播，否则别的设备会在列表里
         // 看到一个连不上的幽灵条目
+        //
+        // 同时盯着设备库文件：吊销与新配对是另一条命令做的，不重新读的话要等
+        // 重启共享才生效，而丢了设备去吊销它恰恰是最急的时候
+        let mut seen = store_stamp(&opened.path);
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
+                _ = tick.tick() => {
+                    let now = store_stamp(&opened.path);
+                    if now == seen {
+                        continue;
+                    }
+                    seen = now;
+                    match reload_devices(&opened).await {
+                        Ok(d) => {
+                            access.replace(&d);
+                            ctx.out.info(&format!("设备库有改动，现在有 {} 台设备可以访问", d.iter().filter(|d| !d.is_expired()).count()));
+                        }
+                        // 读不了就谁都不放行：刚吊销的设备还能继续读，比暂时
+                        // 连不上严重得多
+                        Err(e) => {
+                            access.replace(&[]);
+                            ctx.out.warn(&format!("设备库改动后读不出来，已暂停所有设备的访问：{e:#}"));
+                        }
+                    }
+                }
                 ev = ev_rx.recv() => {
                     match ev {
                         Some(e) => log_conn_event(ctx.out, &e),
@@ -465,6 +501,19 @@ fn run_serve(ctx: &Ctx<'_>, a: &ServeArgs) -> Result<()> {
         ctx.out.info("已停止");
         Ok::<(), anyhow::Error>(())
     })
+}
+
+/// 设备库文件的修改时间与大小，用来发现别的命令改过它。
+fn store_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// 重新读出设备名单。派生密钥要几十到几百毫秒，放到阻塞线程，不卡住事件循环。
+async fn reload_devices(o: &OpenedStore) -> Result<Vec<DeviceRecord>> {
+    let (path, pw) = (o.path.clone(), o.password.clone());
+    let store = tokio::task::spawn_blocking(move || Store::load(&path, &pw)).await??;
+    Ok(store.devices().to_vec())
 }
 
 /// 把连接事件写成人能看懂的一行。
@@ -501,13 +550,14 @@ fn run_discover(ctx: &Ctx<'_>, a: &DiscoverArgs) -> Result<()> {
     // 就强制输密码，会让这个命令变得难用
     let known = match a.store.as_deref() {
         Some(p) => {
-            let pw = ask_store_password(
+            let pw = crate::password::read_password(
                 &pw_source(
                     a.password_env.clone(),
                     a.password_file.clone(),
                     a.password_stdin,
                 ),
                 "设备库密码",
+                false,
             )?;
             Some(
                 Store::load(p, &pw)
@@ -582,20 +632,12 @@ fn run_pair(ctx: &Ctx<'_>, a: &PairArgs) -> Result<()> {
         a.password_file.clone(),
         a.password_stdin,
     );
-    let (mut store, store_path) = open_store(ctx, a.store.as_deref(), &src)?;
+    let mut opened = open_store(ctx, a.store.as_deref(), &src)?;
+    let store = &opened.store;
     let rt = rt()?;
 
     let learned = if a.listen {
-        let pin = omy_net::pairing::generate_pin();
-        ctx.out.result(
-            &format!(
-                "配对码：{pin}\n\
-                 请在另一台设备上运行：omy share pair <本机IP>:<端口>\n\
-                 然后输入上面的配对码。"
-            ),
-            &json!({ "pin": pin }),
-        );
-        rt.block_on(pair_listen(ctx, &store, &pin, a.port))?
+        rt.block_on(pair_listen(ctx, store, a.port))?
     } else {
         let Some(addr) = a.addr.as_deref() else {
             bail!("需要指定对方地址（如 192.168.1.5:5000），或用 --listen 等待对方连入");
@@ -614,7 +656,7 @@ fn run_pair(ctx: &Ctx<'_>, a: &PairArgs) -> Result<()> {
         let pin = String::from_utf8(pin).context("配对码必须是文本")?;
         let pin = pin.trim().to_owned();
         omy_net::pairing::validate_pin(&pin).context("配对码格式不对（应为 6 位数字）")?;
-        rt.block_on(pair_connect(&store, &pin, addr))?
+        rt.block_on(pair_connect(store, &pin, &omy_net::pairing::peer_addr(addr)))?
     };
 
     let expires = if a.expires_in == 0 {
@@ -622,12 +664,8 @@ fn run_pair(ctx: &Ctx<'_>, a: &PairArgs) -> Result<()> {
     } else {
         Some(Duration::from_secs(u64::from(a.expires_in) * 86400))
     };
-    store.upsert(DeviceRecord::from_pairing(&learned, expires));
-
-    let pw = ask_store_password(&src, "再次输入设备库密码以保存")?;
-    store
-        .save(&store_path, &pw)
-        .context("保存设备库失败")?;
+    opened.store.upsert(DeviceRecord::from_pairing(&learned, expires));
+    opened.save()?;
 
     let fp = hex8(&learned.fingerprint());
     ctx.out.result(
@@ -636,40 +674,50 @@ fn run_pair(ctx: &Ctx<'_>, a: &PairArgs) -> Result<()> {
     );
     ctx.out.info(&format!(
         "本机指纹 {}。请核对两台设备显示的指纹是否一致——不一致说明有人在中间。",
-        hex8(&store.fingerprint())
+        hex8(&opened.store.fingerprint())
     ));
     Ok(())
 }
 
-/// 等待对方连入完成配对。
-async fn pair_listen(
-    ctx: &Ctx<'_>,
-    store: &Store,
-    pin: &str,
-    port: u16,
-) -> Result<omy_net::handshake::PairedDevice> {
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .context("无法监听配对端口")?;
-    let addr = listener.local_addr().context("无法取得监听地址")?;
-    ctx.out.info(&format!("正在 {addr} 等待配对…"));
+/// 等待对方连入完成配对。限时、限猜错次数都在
+/// [`omy_net::handshake::host_pairing`]，与图形界面共用。
+async fn pair_listen(ctx: &Ctx<'_>, store: &Store, port: u16) -> Result<omy_net::handshake::PairedDevice> {
+    let listener = omy_net::pairing::bind_listener(port).await.context("无法监听配对端口")?;
+    let port = listener.local_addr().context("无法取得监听地址")?.port();
+    // 先占住端口再显示：端口由系统分配时，不占住就说不出对方该输什么
+    let addr = match omy_net::pairing::local_ip() {
+        Some(ip) if port == omy_net::pairing::PAIR_PORT => ip.to_string(),
+        Some(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        None => format!("<本机IP>:{port}"),
+    };
+    let pin = omy_net::pairing::generate_pin();
+    ctx.out.result(
+        &format!(
+            "配对码：{pin}\n\
+             请在另一台设备上运行：omy share pair {addr}\n\
+             然后输入上面的配对码。2 分钟内有效，输错 {} 次作废。",
+            omy_net::handshake::MAX_PIN_GUESSES
+        ),
+        &json!({ "pin": pin, "addr": addr, "port": port }),
+    );
 
-    // 配对必须限时：一直挂着等于把 PIN 的有效期无限延长，
-    // 而 PIN 只有 6 位数字，时间越久被在线猜中的机会越大
-    let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept())
-        .await
-        .map_err(|_| anyhow::anyhow!("配对超时（2 分钟）。配对码已作废，请重新开始"))?;
-    let (mut sock, _) = accepted.context("接受连接失败")?;
-
-    omy_net::handshake::pair_over(
-        &mut sock,
-        pin,
-        omy_net::pairing::Role::Responder,
-        store.keypair(),
+    let keypair = omy_net::channel::StaticKeypair::from_parts(
+        store.public_key().to_vec(),
+        store.keypair().private_bytes().to_vec(),
+    );
+    omy_net::handshake::host_pairing(
+        &listener,
+        &pin,
+        std::sync::Arc::new(keypair),
         store.device_name(),
+        Duration::from_secs(120),
     )
     .await
-    .context("配对失败。最可能的原因是配对码输错了")
+    .map_err(|e| match e {
+        omy_net::NetError::Timeout => anyhow::anyhow!("2 分钟内没有设备连进来，配对码已作废，请重新开始"),
+        omy_net::NetError::PinExhausted => anyhow::anyhow!("配对码输错次数过多，已作废，请重新开始"),
+        e => e.into(),
+    })
 }
 
 /// 主动连接对方完成配对。
@@ -704,7 +752,7 @@ fn run_connect(ctx: &Ctx<'_>, a: &ConnectArgs) -> Result<()> {
         a.password_file.clone(),
         a.password_stdin,
     );
-    let (store, _) = open_store(ctx, a.store.as_deref(), &src)?;
+    let OpenedStore { store, .. } = open_store(ctx, a.store.as_deref(), &src)?;
 
     // 按指纹在**本地设备库**里反查公钥，而不是相信网络上广播的东西。
     //
@@ -768,13 +816,12 @@ fn run_connect(ctx: &Ctx<'_>, a: &ConnectArgs) -> Result<()> {
             .await
             .context("加密握手失败。对方可能已吊销本机的授权")?;
 
-        let entries = match ch.request(&omy_net::wire::Request::List).await? {
-            omy_net::wire::Response::ListOk { entries } => entries,
-            omy_net::wire::Response::Err { code, msg } => {
-                bail!("对方返回错误 {}: {msg}", code.as_str())
+        let entries = omy_net::client::list(&mut ch).await.map_err(|e| match e {
+            omy_net::NetError::Remote { code: "REVOKED", .. } => {
+                anyhow::anyhow!("「{peer_name}」不再允许本机访问，需要重新配对")
             }
-            other => bail!("对方返回了意外的响应: {other:?}"),
-        };
+            e => e.into(),
+        })?;
 
         if entries.is_empty() {
             ctx.out.info(&format!("「{peer_name}」没有共享任何文件"));
@@ -801,13 +848,13 @@ fn run_connect(ctx: &Ctx<'_>, a: &ConnectArgs) -> Result<()> {
             std::fs::create_dir_all(dest)
                 .with_context(|| format!("无法创建 {}", dest.display()))?;
             for e in &entries {
-                let bytes = fetch_one(&mut ch, e).await?;
                 // 文件名由**本地**生成，不用远端给的任何字符串——
                 // 远端根本没给名字，就算给了也不该直接拿来落盘
                 let name = format!("{}.omy", short_handle(&e.handle));
                 let path = dest.join(&name);
-                std::fs::write(&path, &bytes)
-                    .with_context(|| format!("无法写入 {}", path.display()))?;
+                fetch_one(&mut ch, e, &path)
+                    .await
+                    .with_context(|| format!("取回 {} 失败", path.display()))?;
                 ctx.out.info(&format!(
                     "已取回 {} → {}",
                     crate::output::human_bytes(e.size),
@@ -854,40 +901,35 @@ fn short_handle(h: &omy_net::wire::Handle) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// 取回一个远端文件的完整密文。
+/// 把一个远端文件的完整密文存到 `path`。
+///
+/// 边收边写，大小由对方说了算，整份装进内存的话它报多大就占多大。先写临时文件，
+/// 收全了才换过去，中途断线不会留下一个打不开的残缺文件。
 async fn fetch_one(
     ch: &mut omy_net::channel::Channel<tokio::net::TcpStream>,
     e: &omy_net::wire::Entry,
-) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(usize::try_from(e.size).unwrap_or(0));
-    while (buf.len() as u64) < e.size {
-        let remain = e.size - buf.len() as u64;
-        let want = u32::try_from(remain)
-            .unwrap_or(omy_net::wire::MAX_READ_LEN)
-            .min(omy_net::wire::MAX_READ_LEN);
-        match ch
-            .request(&omy_net::wire::Request::Read {
-                handle: e.handle,
-                offset: buf.len() as u64,
-                len: want,
-            })
-            .await?
-        {
-            omy_net::wire::Response::ReadOk { data } if !data.is_empty() => {
-                buf.extend_from_slice(&data);
-            }
-            omy_net::wire::Response::ReadOk { .. } => break,
-            other => bail!("读取中断: {other:?}"),
-        }
+    path: &std::path::Path,
+) -> Result<()> {
+    let mut out = omy_core::fsatomic::AtomicWriter::create(path)?;
+    let mut failed = None;
+    let got = omy_net::client::read_range(ch, e.handle, 0, e.size, &mut |b| {
+        out.write_all(b).map_err(|e| {
+            let io = std::io::Error::other(e.to_string());
+            failed = Some(e);
+            omy_net::NetError::Io(io)
+        })
+    })
+    .await;
+    // 写盘失败要按写盘失败报，不能混成网络错误
+    if let Some(e) = failed {
+        return Err(e.into());
     }
-    if (buf.len() as u64) != e.size {
-        bail!(
-            "取回不完整：期望 {} 字节，实际 {}",
-            e.size,
-            buf.len()
-        );
+    let got = got?;
+    if got != e.size {
+        bail!("取回不完整：期望 {} 字节，实际 {got}", e.size);
     }
-    Ok(buf)
+    out.commit()?;
+    Ok(())
 }
 
 /// 执行 `share devices`。
@@ -899,7 +941,7 @@ fn run_devices(ctx: &Ctx<'_>, c: &DevicesCmd) -> Result<()> {
                 a.password_file.clone(),
                 a.password_stdin,
             );
-            let (store, _) = open_store(ctx, a.store.as_deref(), &src)?;
+            let OpenedStore { store, .. } = open_store(ctx, a.store.as_deref(), &src)?;
             let mut rows = Vec::new();
             for d in store.devices() {
                 let fp = hex8(&d.fingerprint());
@@ -937,7 +979,8 @@ fn run_devices(ctx: &Ctx<'_>, c: &DevicesCmd) -> Result<()> {
                 a.password_file.clone(),
                 a.password_stdin,
             );
-            let (mut store, path) = open_store(ctx, a.store.as_deref(), &src)?;
+            let mut opened = open_store(ctx, a.store.as_deref(), &src)?;
+            let store = &mut opened.store;
             let want = a.fingerprint.trim().to_ascii_lowercase();
             let Some(d) = store
                 .devices()
@@ -951,10 +994,9 @@ fn run_devices(ctx: &Ctx<'_>, c: &DevicesCmd) -> Result<()> {
             if !store.revoke(&d.public_key) {
                 bail!("吊销失败");
             }
-            let pw = ask_store_password(&src, "再次输入设备库密码以保存")?;
-            store.save(&path, &pw).context("保存设备库失败")?;
+            opened.save()?;
             ctx.out.result(
-                &format!("已吊销「{name}」。该设备下次连接会被拒绝。"),
+                &format!("已吊销「{name}」。正在运行的 `omy share serve` 会在几秒内断开它。"),
                 &json!({ "revoked": want, "name": name }),
             );
             Ok(())
@@ -965,14 +1007,13 @@ fn run_devices(ctx: &Ctx<'_>, c: &DevicesCmd) -> Result<()> {
                 a.password_file.clone(),
                 a.password_stdin,
             );
-            let (mut store, path) = open_store(ctx, a.store.as_deref(), &src)?;
-            let n = store.purge_expired();
+            let mut opened = open_store(ctx, a.store.as_deref(), &src)?;
+            let n = opened.store.purge_expired();
             if n == 0 {
                 ctx.out.info("没有已过期的授权");
                 return Ok(());
             }
-            let pw = ask_store_password(&src, "再次输入设备库密码以保存")?;
-            store.save(&path, &pw).context("保存设备库失败")?;
+            opened.save()?;
             ctx.out.result(
                 &format!("已清理 {n} 条过期授权"),
                 &json!({ "purged": n }),

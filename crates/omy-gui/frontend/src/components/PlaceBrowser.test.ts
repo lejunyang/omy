@@ -509,6 +509,6 @@ describe('PlaceBrowser 位置列表的移动端交互', () => {
     await nextTick();
     const davKeys = w.findAll('.ctxmenu [data-mi]').map((n) => n.attributes('data-mi'));
     // 不这样会怎样：WebDAV 也出现「删除账号」，用户以为会删掉网盘上的东西。
-    expect(davKeys).toEqual(['open', 'detach']);
+    expect(davKeys).toEqual(['open', 'edit', 'detach']);
   });
 });

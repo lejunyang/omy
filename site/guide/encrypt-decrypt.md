@@ -4,6 +4,10 @@ title: 加密与解密
 
 # 加密与解密
 
+## 公钥加密
+
+加密对话框的「还可以用私钥打开」或 CLI 的 `--public-key`／`--public-key-file` 支持公钥与密码并用；`--no-password` 支持仅用公钥加密。单文件、`container`、`tree` 都支持，私钥无需出现在加密端。仅公钥模式强制保留原件，确认对应私钥能还原后再处理原件。详见[公钥／私钥](passwords.md#公钥／私钥与密钥访问)。
+
 ## 选择算法
 
 ```bash
@@ -121,6 +125,10 @@ omy decrypt --output-dir ./out *.omy    # 批量
 omy decrypt --stdout file.omy | vlc -   # 管道给播放器，不落盘
 omy decrypt --verify-only file.omy      # 只校验，不写出
 ```
+
+目标位置已经有同名文件或文件夹时会报错，确认要覆盖就加 `--force`。
+
+文件夹里有个别文件损坏时，其余的照常还原，坏的会逐个列出来。这时先别删密文。命令行与图形界面都是这样。
 
 只要一部分内容时用 `cat`，它支持按字节范围取：
 

@@ -13,28 +13,29 @@ title: 退出码
 | 2 | 参数错误 | 拼错选项、用了 `--password` |
 | 3 | 密码错误 / 无匹配 slot | `decrypt` / `cat` 密码不对 |
 | 4 | 文件损坏或被篡改 | AEAD 认证失败、内容哈希不匹配 |
-| 5 | 格式版本不支持 | 用旧版 omy 打开新版格式 |
+| 5 | 格式版本不支持 | 用旧版 omy 打开新版格式；打开 0.0.1 加密的文件夹 |
 | 6 | 缺少分片 | 分片不全且未加 `--ignore-missing-shards` |
 | 7 | 权限不足 | 无权读写目标路径 |
 | 8 | 用户取消 | 交互确认时选了否 |
 
 ## 实测行为
 
-以下是实际运行的结果，注意 `verify` 与 `decrypt` 在密码错误时返回**不同的码**：
+以下是实际运行的结果：
 
 | 命令 | 情况 | 退出码 |
 |---|---|---|
 | `omy decrypt --password-file wrong.txt f.omy` | 密码错 | **3** |
 | `omy cat --password-file wrong.txt f.omy` | 密码错 | **3** |
-| `omy verify --password-file wrong.txt f.omy` | 密码错 | **4** |
+| `omy verify --password-file wrong.txt f.omy` | 密码错 | **3** |
+| `omy verify --password-file right.txt damaged.omy` | 文件被改动过 | **4** |
 | `omy info nosuch.omy` | 文件不存在 | 1 |
 | `omy encrypt --password x f.txt` | 用了明文密码参数 | 2 |
 | `omy verify --password-file right.txt f.omy` | 正常 | 0 |
 
-::: warning verify 密码错返回 4 而不是 3
-`verify` 的语义是「这个文件完好吗」。它试图解密并比对内容哈希，密码不对时解不出正确内容，报告的是「校验失败」（4），并在警告里说明真实原因是没有匹配的密钥槽。
+::: tip verify 一次查多个文件时
+退出码按最严重的那个给：只要有一个文件损坏就是 4；没有损坏、只是密码不对是 3；只是读不到文件是 1。逐个文件的结果看 `--json` 输出的 `results`。
 
-所以**用 `verify` 的退出码判断密码对不对是不可靠的**。要区分这两种情况，用 `decrypt --verify-only`，它在密码错时返回 3。
+0.0.1 版里，`verify` 密码错也返回 4。
 :::
 
 ## 远程与虚拟命令的退出码

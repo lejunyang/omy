@@ -4,7 +4,7 @@
  * 调用方与测试的 import / vi.mock 路径不变。
  */
 
-import { reactive, computed } from 'vue';
+import { reactive, computed, watch } from 'vue';
 import * as api from '../api';
 import * as i18n from '../i18n';
 import { theme } from '../theme';
@@ -337,7 +337,7 @@ export const restorable = computed(() =>
     ? []
     : state.selected
         .map((p) => state.entries.find((e) => e.path === p))
-        .filter((e) => e && e.is_encrypted && e.unlocked),
+        .filter((e) => e && (e.is_encrypted || e.is_encrypted_dir) && e.unlocked),
 );
 
 /** 选中项里可以管理密码的那**一个**。
@@ -555,18 +555,18 @@ export const ctxItems = computed(() => {
 
   items.push({ key: 'sep' });
 
-  // 重命名：密文目录不行——名字本身就是密文，改掉就再也解不开了
-  const isEncDir = !!e.is_encrypted_dir;
   items.push({
     key: 'rename',
     icon: '✏️',
     label: t('ctx.rename'),
-    disabled: many || isEncDir,
-    hint: isEncDir
+    disabled: many || !canRename(e),
+    hint: e.is_encrypted_dir
       ? t('ctx.rename_encrypted_dir')
-      : many
-        ? t('ctx.single_only')
-        : '',
+      : e.is_encrypted
+        ? t('ctx.rename_encrypted_file')
+        : many
+          ? t('ctx.single_only')
+          : '',
   });
 
   items.push({
@@ -605,6 +605,15 @@ export const ctxItems = computed(() => {
 });
 
 /* ---------------- 常规文件操作 ---------------- */
+
+/** 能不能重命名。右键菜单与 F2 共用。
+ *
+ * 加密目录的名字本身就是密文，改掉就再也解不开。加密文件则是真名在文件里面：
+ * 界面显示的是真名，照着它改会把真名写到磁盘上、还丢了 `.omy` 后缀，而列表里
+ * 的名字一点没变。后端 `rename_path` 也会拒绝，这里是为了提前说明原因。 */
+export function canRename(e: any): boolean {
+  return !e.is_encrypted && !e.is_encrypted_dir && !e.in_container;
+}
 
 /** 删除选中项。`toTrash` 为 false 是永久删除。
  *
@@ -888,6 +897,12 @@ export async function restoreStartupDir() {
 /** 本地浏览的代号：每次 navigate +1。与远程浏览的 browseSeq 同一个道理。 */
 let navSeq = 0;
 
+/** 记下此刻的目录，返回一个函数，回答「列表是不是已经换过了」。 */
+export function listingGuard(): () => boolean {
+  const seq = navSeq;
+  return () => seq !== navSeq;
+}
+
 export async function navigate(dir) {
   // 快速连点（双击进目录后立刻点面包屑）时两次读目录并发进行，先发的可能后回。
   // 不比对代号的话，晚到的旧结果会把新目录覆盖掉：界面停在用户已经离开的目录，
@@ -906,13 +921,34 @@ export async function navigate(dir) {
     // 进磁盘目录就意味着不在容器里了。不清的话面包屑会同时显示
     // 磁盘路径和容器层级，点哪个都对不上
     state.container = null;
-    await refreshKnown();
     schedulePersistLastDir(dir);
+    // 列表已经可用，先收起加载态。下面两步都要逐个打开文件读头部：大目录第一次
+    // 进入时（系统缓存还是冷的、杀毒软件逐个扫描刚被打开的压缩包和安装包）
+    // 会花上好几秒，以前整个过程都挂着转圈，用户以为目录读不出来。
+    state.busy = false;
+    void markDisguised(dir, stale);
+    await refreshKnown();
   } catch (e) {
     if (stale()) return;
     state.error = i18n.te(api.errCode(e), i18n.t('errors.load_failed'));
   } finally {
     if (!stale()) state.busy = false;
+  }
+}
+
+/** 第二阶段：找出改了后缀伪装的加密文件。
+ *
+ * 后端列目录只按 `.omy` 后缀读头部，其余文件在这里于后台补查，查到的改标为
+ * 加密并去掉按后缀猜的预览类别（伪装成 .jpg 的密文当图片预览只会显示损坏）。 */
+async function markDisguised(dir: string, stale: () => boolean) {
+  const paths: string[] = await api.probeDisguised(dir).catch(() => []);
+  if (stale() || !paths.length) return;
+  const hit = new Set(paths);
+  for (const e of state.entries) {
+    if (!hit.has(e.path)) continue;
+    e.is_encrypted = true;
+    e.preview = null;
+    e.mime = null;
   }
 }
 
@@ -1159,6 +1195,21 @@ export function moveSelection(delta: number, extend: boolean) {
 export function selectAll() {
   state.selected = visibleEntries.value.map((e) => e.path);
 }
+
+/** 搜索词一变，就把被过滤掉的条目移出选择。
+ *
+ * 不移的话，用户只看得到搜出来的两个高亮，点删除却把之前选中、现在看不见的
+ * 也一起删了。同步执行：输完马上点删除时也必须已经移掉。
+ */
+watch(
+  () => state.query,
+  () => {
+    if (!state.selected.length) return;
+    const shown = new Set(visibleEntries.value.map((e) => e.path));
+    state.selected = state.selected.filter((p) => shown.has(p));
+  },
+  { flush: 'sync' },
+);
 
 /** 清空选择。 */
 export function clearSelection() {

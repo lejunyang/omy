@@ -372,6 +372,13 @@ fn relative_dir_for(source: &SourceRef, item_id: &str) -> Option<PathBuf> {
                     .join(item_hash),
             )
         }
+        "feishu" => {
+            let identity = source.feishu.as_ref()?;
+            if identity.app_id.is_empty() || identity.account_id.is_empty() || !item_id.starts_with("fs:file:") { return None; }
+            let source_hash = digest_hex(&[identity.app_id.as_bytes(), b"\0", identity.account_id.as_bytes(), b"\0", identity.root_folder.as_bytes()]);
+            let item_hash = digest_hex(&[item_id.as_bytes()]);
+            Some(PathBuf::from("feishu").join(source_hash).join(item_hash))
+        }
         _ => None,
     }
 }

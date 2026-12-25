@@ -20,6 +20,7 @@
 
 pub mod cache;
 pub mod files;
+pub mod feishu;
 pub mod qrterm;
 mod stores;
 pub mod telegram;
@@ -48,6 +49,8 @@ pub enum Cmd {
     Show(ShowArgs),
     /// 添加一个 WebDAV 位置并保存到配置
     AddWebdav(AddWebdavArgs),
+    /// 修改 WebDAV 位置的地址、用户名、密码或读写权限
+    EditWebdav(EditWebdavArgs),
     /// 移除一个位置（只删注册，不删云端文件）
     Remove(NameArgs),
     /// 重命名一个位置（只改本地显示名，不碰服务端）
@@ -71,6 +74,9 @@ pub enum Cmd {
     /// Telegram 账号扫码登录与位置管理
     #[command(subcommand)]
     Telegram(telegram::Cmd),
+    /// 飞书自建应用设备授权，无回调，仅普通文件与文件夹
+    #[command(subcommand)]
+    Feishu(feishu::Cmd),
     /// 虚拟远程位置（本地收藏夹）：位置/文件夹/引用的脚本化管理，不发网络请求
     #[command(subcommand)]
     Virtual(virt::Cmd),
@@ -134,12 +140,54 @@ pub struct AddWebdavArgs {
     pub password_stdin: bool,
 }
 
+/// `omy remote edit-webdav <位置> ...`。没给的项保持原样。
+#[derive(Debug, Args)]
+pub struct EditWebdavArgs {
+    /// 位置 id（如 p1）或显示名
+    pub place: String,
+    /// 新的显示名
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// 新的 WebDAV 根地址。换到另一台服务器时必须重新给密码
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// 新的用户名
+    #[arg(long, value_name = "USER")]
+    pub user: Option<String>,
+    /// 改成只读
+    #[arg(long, conflicts_with = "writable")]
+    pub read_only: bool,
+    /// 改成可写
+    #[arg(long)]
+    pub writable: bool,
+    /// 服务端厂商：generic 或 nextcloud
+    #[arg(long, value_name = "NAME")]
+    pub vendor: Option<String>,
+    /// 重新输入密码（交互式）
+    #[arg(long)]
+    pub ask_password: bool,
+    /// 改成匿名访问，删除已存的密码
+    #[arg(long, conflicts_with = "ask_password")]
+    pub anonymous: bool,
+
+    /// 从环境变量读取新密码（传变量名，不是值）
+    #[arg(long, value_name = "VAR")]
+    pub password_env: Option<String>,
+    /// 从文件读取新密码首行
+    #[arg(long, value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
+    /// 从标准输入读取新密码
+    #[arg(long)]
+    pub password_stdin: bool,
+}
+
 /// 分发。
 pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List => list(ctx),
         Cmd::Show(a) => show(ctx, a),
         Cmd::AddWebdav(a) => add_webdav(ctx, a),
+        Cmd::EditWebdav(a) => edit_webdav(ctx, a),
         Cmd::Remove(a) => remove(ctx, a),
         Cmd::Rename(a) => rename(ctx, a),
         Cmd::Ls(a) => files::ls(ctx, a),
@@ -151,6 +199,7 @@ pub fn run(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
         Cmd::Move(a) => files::r#move(ctx, a),
         Cmd::Decrypt(a) => files::decrypt(ctx, a),
         Cmd::Telegram(c) => telegram::run(ctx, c),
+        Cmd::Feishu(c) => feishu::run(ctx, c),
         Cmd::Virtual(c) => virt::run(ctx, c),
         Cmd::Cache(c) => cache::run(ctx, c),
     }
@@ -350,10 +399,18 @@ fn mutate_places<F>(ctx: &Ctx, f: F) -> Result<()>
 where
     F: FnOnce(&mut Vec<SavedPlace>) -> Result<()>,
 {
+    mutate_remote(ctx, |remote| f(&mut remote.places))
+}
+
+/// 同 [`mutate_places`]，但也能改移除过的账号。
+fn mutate_remote<F>(ctx: &Ctx, f: F) -> Result<()>
+where
+    F: FnOnce(&mut omy_config::Remote) -> Result<()>,
+{
     match ctx.config_path {
-        Some(p) => Config::update_at(p, |fresh| f(&mut fresh.remote.places))
+        Some(p) => Config::update_at(p, |fresh| f(&mut fresh.remote))
             .with_context(|| format!("写回配置 {} 失败", p.display()))?,
-        None => Config::update(|fresh| f(&mut fresh.remote.places)).context("写回配置失败")?,
+        None => Config::update(|fresh| f(&mut fresh.remote)).context("写回配置失败")?,
     }
     Ok(())
 }
@@ -380,13 +437,29 @@ pub(crate) fn abs(path: &str) -> String {
     }
 }
 
-/// 拆成 (父目录, 文件名)。根目录下的文件父目录为 ""。
-pub(crate) fn parent_name(path: &str) -> (String, String) {
-    let p = abs(path);
-    match p.rfind('/') {
-        Some(0) => (String::new(), p[1..].to_string()),
-        Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
-        None => (String::new(), p),
+/// 把用户给的远程地址换成驱动认识的写法。
+///
+/// Telegram 的条目用 id 指代（`tg:<对话>`、`tg:<对话>:<消息>`），不是路径。按路径
+/// 补一个斜杠的话，后面怎么解析都是错的。飞书的 `fs:` id 由驱动自己去掉斜杠。
+pub(crate) fn remote_id(kind: &str, path: &str) -> String {
+    match path.trim() {
+        t if kind != "telegram" => abs(t),
+        "/" => String::new(),
+        t => t.to_owned(),
+    }
+}
+
+/// 拆成 (父目录, 文件名)，`id` 先经 [`remote_id`] 规整。根目录下的文件父目录为 ""。
+///
+/// Telegram 的文件 id 不含文件名，此时文件名为空，要用的话向位置去问。
+pub(crate) fn parent_name(id: &str) -> (String, String) {
+    if let Ok(tg) = omy_remote::telegram::TelegramId::decode(id) {
+        return (format!("tg:{}", tg.chat), String::new());
+    }
+    match id.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+        // 只给了一个对话，没有说文件叫什么
+        None => (id.to_owned(), String::new()),
     }
 }
 
@@ -460,6 +533,9 @@ fn show(ctx: &Ctx, a: &ShowArgs) -> Result<()> {
     Ok(())
 }
 
+const CLEAR_TEXT_WARNING: &str = "这个地址用的是 http://，用户名、密码和未加密的文件会以明文在网络上传输。\
+     除非只在可信的局域网里用，否则请改用 https://";
+
 /// `omy remote add-webdav`。
 fn add_webdav(ctx: &Ctx, a: &AddWebdavArgs) -> Result<()> {
     // 密码绝不走 argv（旁路 L12）。匿名是显式、安全的空凭据路径：
@@ -490,6 +566,11 @@ fn add_webdav(ctx: &Ctx, a: &AddWebdavArgs) -> Result<()> {
         vendor,
         ..Default::default()
     };
+
+    // 这时连接还没建立，用户来得及中断
+    if wcfg.sends_in_clear() {
+        ctx.out.warn(CLEAR_TEXT_WARNING);
+    }
 
     // 先构造客户端：URL 非法在这里就报错，而不是写进配置后第一次浏览才炸。
     let store = WebDavStore::new(wcfg).map_err(|e| anyhow!("WebDAV 地址无效: {e}"))?;
@@ -522,6 +603,65 @@ fn add_webdav(ctx: &Ctx, a: &AddWebdavArgs) -> Result<()> {
     Ok(())
 }
 
+/// `omy remote edit-webdav`。规则在 [`placebook::edit_webdav`]，与图形界面同一份。
+fn edit_webdav(ctx: &Ctx, a: &EditWebdavArgs) -> Result<()> {
+    let sp = find_place(ctx.cfg, &a.place)?;
+    let src = PasswordSource {
+        env: a.password_env.clone(),
+        file: a.password_file.clone(),
+        stdin: a.password_stdin,
+    };
+    if a.anonymous && !src.is_interactive() {
+        bail!("--anonymous 与 --password-* 互斥：匿名访问不需要密码");
+    }
+    let password = if a.anonymous {
+        Some(String::new())
+    } else if a.ask_password || !src.is_interactive() {
+        Some(String::from_utf8(read_password(&src, "新的 WebDAV 密码", false)?)?)
+    } else {
+        None
+    };
+    let edit = |password| placebook::WebdavEdit {
+        name: a.name.clone(),
+        url: a.url.clone(),
+        username: a.user.clone(),
+        password,
+        vendor: a.vendor.clone(),
+        writable: if a.read_only { Some(false) } else { a.writable.then_some(true) },
+    };
+    let key = placebook::protect_key();
+    let apply = |sp: &mut SavedPlace| {
+        placebook::edit_webdav(sp, edit(password.clone()), key.as_ref()).map_err(|e| match e {
+            placebook::EditError::PasswordNeeded => {
+                anyhow!("{e}：加上 --ask-password，或用 --password-stdin 等方式提供")
+            }
+            placebook::EditError::NotWebdav => anyhow!("{e}"),
+        })
+    };
+
+    // 先在副本上改，连得上才写回去
+    let mut next = sp.clone();
+    let cfg = apply(&mut next)?;
+    if cfg.sends_in_clear() {
+        ctx.out.warn(CLEAR_TEXT_WARNING);
+    }
+    let store = WebDavStore::new(cfg).map_err(|e| anyhow!("WebDAV 地址无效: {e}"))?;
+    if placebook::connection_changed(&sp, &next) {
+        rt()?
+            .block_on(store.list(""))
+            .map_err(|e| anyhow!("用新的设置连接失败（没有修改）: {e}"))?;
+    }
+    mutate_places(ctx, |places| {
+        let fresh = places
+            .iter_mut()
+            .find(|p| p.id == sp.id)
+            .ok_or_else(|| anyhow!("位置 {} 刚刚被移除了", sp.id))?;
+        apply(fresh).map(|_| ())
+    })?;
+    ctx.out.result(&format!("已修改位置 {}", sp.id), &json!({ "id": sp.id }));
+    Ok(())
+}
+
 /// `omy remote remove <位置>`。
 fn remove(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     let sp = find_place(ctx.cfg, &a.place)?;
@@ -531,8 +671,13 @@ fn remove(ctx: &Ctx, a: &NameArgs) -> Result<()> {
     ) {
         bail!("已取消");
     }
-    mutate_places(ctx, |places| {
-        places.retain(|p| p.id != sp.id);
+    mutate_remote(ctx, |remote| {
+        // Telegram 的登录态不在配置里，直接删掉记录的话它会没人认领地留在磁盘上
+        if sp.kind == "telegram" {
+            omy_remote::telegram::register::detach(remote, &sp.id);
+        } else {
+            remote.places.retain(|p| p.id != sp.id);
+        }
         Ok(())
     })?;
     let human = format!("已移除位置 {}（{}）", sp.id, sp.name);
@@ -578,6 +723,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+            feishu: None,
             },
             SavedPlace {
                 id: String::from("p2"),
@@ -589,6 +735,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+            feishu: None,
             },
         ];
         // id 精确命中
@@ -616,6 +763,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let rt = rt().expect("可建 runtime");
         let res = rt.block_on(connect_store(&sp, None, None));
@@ -634,6 +782,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         }
     }
 

@@ -22,6 +22,7 @@
 
 import { ref } from 'vue';
 import * as api from './api';
+import { hideInRecents } from './mobile-platform';
 
 /** 上次活跃时间戳。 */
 let lastActive = Date.now();
@@ -40,9 +41,13 @@ let lockOnBackground = false;
  */
 export const playing = ref(false);
 
-/** 记一次用户活跃。 */
+/** 记一次用户活跃。
+ *
+ * 先看是不是早就该锁了。电脑睡眠时计时器不走，醒来后第一下点击比计时器先到，
+ * 直接记成「刚刚活跃」的话，睡了一夜的电脑谁来点一下都不会锁。
+ */
 export function markActive() {
-  lastActive = Date.now();
+  if (!settle()) lastActive = Date.now();
 }
 
 /** 锁定入口，由 App 在 initAutoLock 时注入。
@@ -71,17 +76,22 @@ async function doLock() {
  * 会每秒重建几十个定时器。轮询一秒一次，开销可忽略。
  */
 function tick() {
-  if (!idleMs) return;
+  settle();
+}
+
+/** 闲置超时就锁定，返回有没有锁。 */
+function settle(): boolean {
+  if (!idleMs) return false;
   // 播放中一律算活跃——这条必须在超时判断之前，否则看片看到一半会被锁
   if (playing.value) {
     lastActive = Date.now();
-    return;
+    return false;
   }
-  if (Date.now() - lastActive >= idleMs) {
-    doLock();
-    // 锁定后重置计时，避免锁定状态下每秒都触发一次
-    lastActive = Date.now();
-  }
+  if (Date.now() - lastActive < idleMs) return false;
+  doLock();
+  // 锁定后重置计时，避免锁定状态下每秒都触发一次
+  lastActive = Date.now();
+  return true;
 }
 
 /**
@@ -107,6 +117,7 @@ export function configureAutoLock(security) {
   idleMs = Math.max(0, Number(security?.auto_lock_secs || 0)) * 1000;
   // 只有显式 true 才立即锁；缺省/旧配置缺字段时按默认（切后台只算闲置）
   lockOnBackground = security?.lock_on_background === true;
+  hideInRecents(lockOnBackground);
 
   if (timer) {
     clearInterval(timer);

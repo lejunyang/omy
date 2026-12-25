@@ -70,6 +70,9 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--force` | 覆盖已存在的输出文件，默认报错 |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | 追加密码 slot，可重复，最多 8 个。仅交互式 |
+| `--public-key <TEXT_OR_ID>` | 公钥文本或已保存指纹，可重复，每对象最多 8 个 |
+| `--public-key-file <PATH>` | 公钥文本文件，可重复 |
+| `--no-password` | 仅用公钥加密，不提示密码，必须保留原件 |
 | `--kdf-profile <PROFILE>` | `mobile` / `interactive` / `moderate` / `sensitive` |
 | `--vault <PATH>` | 加入已有库，复用其 vault salt 与 KDF 参数 |
 | `--cipher <CIPHER>` | `xchacha20` / `aes256gcm` |
@@ -104,9 +107,16 @@ omy decrypt [OPTIONS] <FILES>...
 |---|---|
 | `-o, --output <PATH>` | 输出路径（单个输入时有效） |
 | `--output-dir <DIR>` | 批量输出目录 |
+| `--force` | 覆盖已存在的文件或文件夹，默认报错 |
 | `--stdout` | 输出到标准输出。与 `-o` / `--output-dir` 冲突 |
-| `--verify-only` | 只校验不写出 |
-| `--ignore-missing-shards` | 缺片时输出可用部分 |
+| `--verify-only` | 只校验不写出，明文不落盘 |
+| `--ignore-missing-shards` | 缺片时输出可用部分，读不出来的地方填零 |
+
+指定的文件在，就只解那个文件；不在，或者给的是 `xxx.omy.000` 这样的分片，才去合并同名分片。
+
+加了 `--force` 也不会让同一次命令里的两个输入写到同一个位置。解到已有文件夹上时，同名文件被替换，其余的留着。
+
+文件夹里有个别文件损坏时，其余的照常还原，坏的逐个列出（`--json` 里是 `failed` 或 `skipped`），退出码为 4。
 
 ## info
 
@@ -117,7 +127,7 @@ omy info [OPTIONS] <FILE>
 | 选项 | 说明 |
 |---|---|
 | `--with-password` | 提供密码以查看加密的元信息（原文件名等） |
-| `--extract-thumbnail <PATH>` | 把缩略图导出到指定路径（需密码，格式为 WebP） |
+| `--extract-thumbnail <PATH>` | 把缩略图导出到指定路径（需密码，格式为 WebP；FFmpeg 不带 WebP 编码器时是 JPEG） |
 
 不带密码可见的是公开字段：格式版本、UUID、算法、KDF 参数、分块大小、块数、密文与明文大小。`Slot 占用` 恒为「未知」——设计上不可探测。
 
@@ -272,7 +282,9 @@ omy decrypt secret.omy --device      # 用它解锁
 :::
 
 一把设备密钥覆盖整个库（同一个 `vault_salt` 下的所有文件），不同库之间自动
-隔离。文件夹也可以：`omy key device <加密后的文件夹> add`。
+隔离。文件夹也可以：`omy key device <文件夹> add`。给的是加密文件夹就处理整棵；给的是
+普通文件夹就处理里面直接放着的加密文件与加密文件夹，用着别的密码的会跳过并列出来。
+没有任何文件挂上时不会留下密钥，`status` 仍显示未挂载。
 
 平台可用性现状（务必先读）：
 
@@ -292,6 +304,14 @@ omy decrypt secret.omy --device      # 用它解锁
 位置等）已在 Apple Silicon 上真机验证过；只是**Touch ID 免密这一项**尚未可用。
 
 用的是「任意已录入指纹均可」这一档：之后增删指纹不会让已有设备密钥失效。
+
+## key pair / key access
+
+`key pair` 管理本机保存的公钥／私钥：`list`、`generate <NAME>`、`import-public <NAME> --file <PATH>`、`import-private <NAME> <PATH>`、`export-private <ID> <PATH>`、`remove <ID>`。私钥导入／导出必须提供备份密码，使用现有 `--password-env`／`--password-file`／`--password-stdin` 通道。
+
+`key access <PATH>` 管理单文件、目录包或整棵加密树的公钥访问：`--list` 只读；`--public-key <TEXT_OR_ID>`／`--public-key-file <PATH>` 指定修改后完整集合；`--clear` 明确清除全部公钥，但必须保留可用密码入口。用 `--private-key <ID>` 或现有密码通道解锁。
+
+`decrypt`、`cat`、`verify`、`scan` 也接受可重复的 `--private-key <ID>`。ID 是保存条目的公钥指纹，不是私钥内容；未显式指定密码通道时只用私钥，不出现密码提示。私钥不会输出到终端或写进用户加密文件。详细流程和旧副本边界见[公钥／私钥](../guide/passwords.md#公钥／私钥与密钥访问)。
 
 ## shard
 
@@ -356,7 +376,8 @@ omy remote <COMMAND>
 | `list` | 列出已注册位置（id、读写、类型、名称；不显示密码） |
 | `show <位置>` | 显示一个位置的连接信息（不含密码） |
 | `add-webdav <名字> --url <URL>` | 添加一个 WebDAV 位置 |
-| `remove <位置>` | 移除位置（只删本地注册，**不删云端文件**，有确认） |
+| `edit-webdav <位置>` | 修改 WebDAV 位置的地址、用户名、密码或读写权限 |
+| `remove <位置>` | 移除位置（只删本地注册，**不删云端文件**，有确认）。Telegram 位置的登录态会留在本机，用 `telegram attach` 加回来 |
 | `rename <位置> <新名字>` | 只改本地显示名，不碰服务端 |
 
 `add-webdav` 选项：
@@ -372,6 +393,18 @@ omy remote <COMMAND>
 
 除加 `--anonymous` 外**密码必填**（交互隐藏输入 / stdin / 文件 / 环境变量），不再接受「留空当匿名」。添加前会先构造客户端并列一次根目录探活：URL 非法或连不上时**不会保存位置**。和其它命令一样，**没有 `--password <明文>`**。
 
+`edit-webdav` 只改你给出的那几项，其余保持原样：
+
+| 选项 | 说明 |
+|---|---|
+| `--name` / `--url` / `--user` / `--vendor` | 新的显示名、地址、用户名、厂商 |
+| `--read-only` / `--writable` | 改成只读或可写 |
+| `--ask-password` | 交互输入新密码 |
+| `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | 新密码的来源 |
+| `--anonymous` | 改成匿名访问，并删除已存的密码 |
+
+没给密码就沿用原来的。`--url` 换到另一台服务器时必须同时给密码，否则报错：原来的密码不会发给新的服务器。改了地址、用户名、密码或厂商时，会先用新设置列一次根目录，连不上就不修改；只改名字或读写权限时不需要联网。
+
 ### 浏览与文件操作
 
 | 子命令 | 作用 |
@@ -382,10 +415,10 @@ omy remote <COMMAND>
 | `copy <源位置>:<文件> <目标位置>:<路径>` | 在两个位置之间原样复制远程文件（密文字节流） |
 | `mkdir <位置> <远程目录>` | 建远程目录，缺失的中间层级一并创建 |
 | `delete <位置> <远程路径>` | 删除远程文件或目录（目录递归删除，不可恢复；默认确认，`--force` 跳过） |
-| `move <位置> <源路径> <目标路径>` | 同目录内改名/移动；跨目录暂不支持，会明确报错 |
+| `move <位置> <源路径> <目标路径>` | 同目录内改名/移动；目标已存在时报错，加 `--force` 才覆盖；跨目录暂不支持，会明确报错 |
 | `decrypt <位置> <远程.omy> <本地目录>` | 远程单个 `.omy` 流式边下边解到本地目录 |
 
-这些写操作都有 `--force`：**默认拒绝覆盖同名目标**，确认要覆盖才加它——`upload` 覆盖远程同名文件、`download` / `decrypt` 覆盖本地已存在文件、`copy` 覆盖目标远程文件。`delete` 的 `--force` 是跳过「永久删除」确认。
+这些写操作都有 `--force`：**默认拒绝覆盖同名目标**，确认要覆盖且驱动支持覆盖才加它。飞书同名始终冲突；`download` / `decrypt` 的覆盖针对本地文件。`delete` 的 `--force` 是跳过「永久删除」确认。
 
 **`ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin` / `cache unpin` 都带同一组 `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>`。** 它是**位置 session 密码**，与 `.omy` 文件密码是两码事，且**只在「per-place 加密的 Telegram 位置、本机机器密钥又自动解不开」时才真的需要**：WebDAV 位置永远不需要（它的密码由本机凭据库信封解开）；未加密的 Telegram 位置不需要；已加密但本机机器密钥能自动开的位置也不需要。判定为不需要时**既不提示、也不消费 stdin**，对未加密位置误喂 `--password-stdin` 不会吃掉后面真正要用 stdin 的输入。需要而又没给通道、且不在 TTY 上时，报 `TG_PLACE_PASSWORD_REQUIRED`（退出 1）。
 
@@ -410,6 +443,26 @@ omy remote <COMMAND>
 
 缓存目录与上限与 GUI 同口径（`remote.cache_dir` / `remote.cache_limit`）。临时层仍是内部哈希分块；永久层按稳定远程身份存完整原文件：Telegram 使用 `userId/chatId/messageId/服务端文件名`，WebDAV 使用规范化 URL + username 隔离源、远端路径哈希隔离条目。复制或合并整个 `pinned` 目录后，重新添加同一远程即可复用；普通未加密远端文件在该目录中保持原格式和内容可见。
 
+### 飞书云盘
+
+授权失败时，`--json` 返回 `FEISHU_OAUTH_FAILED`、退出码 1 和 `oauth_diagnostic`（`stage`、固定 `reason`、`http_status`、飞书数值 `code`），本机日志保留相同信息；服务端自由错误正文不回显。
+
+`omy remote feishu permission-link --app-id <AppID> [--writable]` 只凭 App ID 输出一键开通链接与终端二维码，组合与 GUI「一键开通权限」相同：读取应用信息的 `application:application:self_manage` 加所选读写范围；`--json` 给出 `scopes` 与 `permission_url`。不需要 App Secret，也不发起授权。
+
+`omy remote feishu app-check --app-id <AppID> --app-secret-env <变量名>` 验证凭据并查询自身用户scope，逐项列出所需权限：✓ 已开通、✕ 未开通、? 查不到清单。返回0后检查 `state=ready/missing/unavailable`；缺scope仍可通过 `login` / `reauthorize` 生成设备链接，在飞书页开通并授权，停用应用阻止开始。新登录使用列目录/下载/上传/建目录/删除的细分范围，不请求旧drive umbrella；GUI/CLI共享策略。旧 `--app-permissions-checked` 保留兼容且隐藏。应用令牌遇 `invalid_scope / HTTP400 / 21001` 仅兼容一次公开旧凭据接口，令牌不落盘、不用于Drive；`offline_access` 经查询确认后才附加。
+
+`omy remote feishu check <位置>` 检查实际 API 授权并读取一页根目录（不创建测试文件）。完成诊断返回 0，脚本检查 `checks` / `directory_access` / `issue`，连接或登录失败返回非零。`--json` 保留结构；人类输出提供开通链接及终端二维码，不额外要求应用管理权限。
+
+`omy remote feishu reauthorize <位置>` 使用本机保护的应用凭据重新设备授权，保留原账号、根目录与只读/可写配置；不同账号拒绝保存。普通操作遇缺权限，JSON 错误为 `FEISHU_PERMISSION_REQUIRED`，包含 `permission_issue`；开通生效后应重新授权再检查。资源拒绝不冒充应用缺 scope，检查不会确认上传资源权限。
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
+```
+
+默认只读；`--writable` 请求写入，`--root-folder` 指定普通文件夹 token 或链接，`--name` 指定本机显示名。App Secret 也可通过 `--app-secret-file`、`--app-secret-stdin` 或终端隐藏输入提供，不能写入命令参数。设备授权不需要回调地址，关闭或 Ctrl+C 取消等待。应用需开通并发布对应用户身份云盘 scope；`offline_access` 仅用于可选刷新，未开通也可短期使用；配置与加密登录态由 GUI/CLI 共用，换机重新授权。
+
+飞书文件与目录 ID 分别是 `fs:file:<token>`、`fs:folder:<token>`；也支持 `/名称/路径` 和 `fs:folder:<token>/子路径`，重名拒绝猜测。`ls` / `upload` / `download` / `copy` / `mkdir` / `delete` 可用，空文件可上传、下载和复制。飞书不支持原地改名和同名覆盖，即使 `--force` 也会报冲突，不先删除旧对象。`remove` 只移除注册，不删除远端文件，保留机器加密登录态。详情及当前验证边界见 [飞书云盘](../guide/remote-locations#飞书普通云盘)。
+
 ### Telegram
 
 ```
@@ -424,6 +477,7 @@ omy remote telegram <COMMAND>
 | `phone` | 手机号 + 验证码 + 两步密码登录 |
 | `logout <位置>` | 移除位置并**销毁**本机登录态（之后要用须重新登录） |
 | `detach <位置>` | 从列表移除位置，但**保留**本机登录态（之后可重新加回而不必重登） |
+| `attach [位置]` | 把移除过的账号加回列表，不用重新登录；不带参数时列出能加回来的 |
 | `tdata probe` | 探测本机常见的 tdata 位置（只读目录） |
 | `tdata check <目录>` | 检查一个目录是否像 tdata（只看结构，不解密） |
 | `tdata import <目录>` | 从桌面端 tdata 导入登录态：先问服务端认不认，成功才收编 |

@@ -68,6 +68,8 @@ import {
   reloadVirtualDir,
   activateVirtualEntry,
   openRemotePlace,
+  enterRemoteDir,
+  remoteGoUp,
   remoteFileCacheKeyFor,
   toggleRemoteSelected,
   remoteSelectionActive,
@@ -85,6 +87,7 @@ import {
   openUploadToLocal,
   openUploadToRemote,
   confirmUploadTo,
+  failedNames,
   openTelegramForward,
   openTelegramForwardFiles,
   confirmTelegramForward,
@@ -126,6 +129,23 @@ function resetMessagesView() {
 }
 
 beforeEach(resetMessagesView);
+
+it('飞书不透明目录 ID 通过历史返回父级，不能直接切斜杠回根', async () => {
+  state.remotePlaces = [{ id:'fs-place',kind:'feishu',name:'飞书' }];
+  vi.mocked(api.remoteBrowse).mockResolvedValue([]);
+  vi.mocked(api.remoteCacheFileStats).mockResolvedValue([]);
+  vi.mocked(api.remoteMetaGet).mockResolvedValue(null);
+  vi.mocked(api.remoteEffectiveCaps).mockResolvedValue({write:false});
+  vi.mocked(api.remoteDirProtected).mockResolvedValue(false);
+  await openRemotePlace('fs-place');
+  await enterRemoteDir('fs:folder:one','一级');
+  await enterRemoteDir('fs:folder:two','二级');
+  await remoteGoUp();
+  expect(state.remoteDir).toBe('fs:folder:one'); // 不保存父级历史会直接回根。
+  expect(state.remoteDirName).toBe('一级');
+  await remoteGoUp();
+  expect(state.remoteDir).toBe('');
+});
 
 describe('本地条目在文件管理器中显示', () => {
   afterEach(() => closeContextMenu());
@@ -1012,6 +1032,14 @@ describe('上传至远程位置', () => {
     );
     expect(vi.mocked(api.remoteCopy)).not.toHaveBeenCalled();
     expect(state.uploadTo).toBeNull();
+  });
+
+  it('没传成的文件要说清原因', () => {
+    // 只给文件名的话，用户不知道是撞名还是断网，只会整批重传
+    expect(failedNames([
+      { path: 'a', name: 'a.bin', ok: false, error: 'target_exists' },
+      { path: 'b', name: 'b.bin', ok: false },
+    ])).toBe('a.bin（target_exists）、b.bin');
   });
 });
 

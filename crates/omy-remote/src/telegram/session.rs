@@ -44,12 +44,15 @@
 //! [`migrate_legacy_to`] 把它迁成第一个账号的文件，**不迁的话登录态直接丢**，
 //! 而现象是「升级完就要重新扫码」，用户会以为是被登出了。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use grammers_session::storages::MemorySession;
 use grammers_session::types::DcOption;
 use grammers_session::Session as _;
 use omy_core::crypto::{CipherId, Kek};
+use zeroize::Zeroizing;
 
 use crate::telegram::appid::{AppId, SessionIdentity, SessionMismatch};
 use crate::telegram::place_secret::{PlaceKeyError, PlaceSlots, SlotKey};
@@ -97,6 +100,36 @@ pub struct SavedSession {
     pub dc_options: Vec<DcOption>,
 }
 
+impl SavedSession {
+    /// 用哪个应用身份接着连，见 [`SessionIdentity::app_for`]。
+    ///
+    /// # Errors
+    ///
+    /// 建它用的那对自定义身份已经不在配置里。
+    pub fn app(&self, configured: &AppId) -> Result<AppId, SessionError> {
+        Ok(SessionIdentity { api_id: self.api_id }.app_for(configured)?)
+    }
+}
+
+/// 没有系统凭据库、存不了盘的登录态。只在内存里，退出应用就没了。
+///
+/// 值是序列化后的 [`SavedSession`]。没有它的话，这种机器上扫码明明成功了，下一步
+/// 建位置要把登录态读回来，读不到，于是永远加不上账号。
+static UNSAVED: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+
+fn unsaved() -> std::sync::MutexGuard<'static, BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    // 里面只有整块写入的字节，别的线程崩了也不会留下半份
+    UNSAVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 取只在内存里的那份。
+fn load_unsaved(app: &AppId, account: &str) -> Result<Option<SavedSession>, SessionError> {
+    let Some(plain) = unsaved().get(account).cloned() else { return Ok(None) };
+    let saved: SavedSession = serde_json::from_slice(&plain).map_err(|_| SessionError::Malformed)?;
+    saved.app(app)?;
+    Ok(Some(saved))
+}
+
 /// 登录态持久化可能出的问题。
 ///
 /// 分得细是因为**界面要给的话完全不同**：没有凭据库要告诉用户「这台机器上
@@ -126,6 +159,9 @@ pub enum SessionError {
     /// 读不出内存里的 session 状态（锁中毒）。
     #[error("读取内存中的登录态失败：{0}")]
     Extract(String),
+    /// 这个位置设了密码，而手里没有能打开它的钥匙，新的登录态封不进去。
+    #[error("这个位置设了密码，要先解锁才能更新登录态")]
+    PlaceLocked,
     /// 账号标识不合法（空，或含会跑出数据目录的字符）。
     #[error("账号标识不合法")]
     BadAccount,
@@ -281,9 +317,7 @@ pub fn save(
     app: &AppId,
     account: &str,
 ) -> Result<PathBuf, SessionError> {
-    let saved = extract(session, app)?;
-    let path = session_path_of(account)?;
-    save_to(&saved, &path)
+    save_current(&extract(session, app)?, account)
 }
 
 /// 把一份现成的登录态落到某个账号的**产品路径**。
@@ -296,9 +330,75 @@ pub fn save(
 /// # Errors
 ///
 /// 同 [`save`]。
+///
+/// 没有凭据库时返回 [`SessionError::NoProtector`]，但会留在内存里，本次运行照常能用。
 pub fn save_current(saved: &SavedSession, account: &str) -> Result<PathBuf, SessionError> {
+    save_or_keep(saved, account, protect_key())
+}
+
+/// [`save_current`] 的可测版本，保护密钥由调用方给。
+fn save_or_keep(
+    saved: &SavedSession,
+    account: &str,
+    key: Option<omy_secret::ProtectKey>,
+) -> Result<PathBuf, SessionError> {
     let path = session_path_of(account)?;
-    save_to(saved, &path)
+    let result = seal_and_write(saved, &path, key);
+    match &result {
+        Ok(_) => {
+            unsaved().remove(account);
+        }
+        Err(SessionError::NoProtector) => {
+            let plain = serde_json::to_vec(saved).map_err(|e| SessionError::Io(e.to_string()))?;
+            unsaved().insert(account.to_owned(), Zeroizing::new(plain));
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+/// 把新的登录态放进一个已有的位置；它设过密码的话，密码照旧。
+///
+/// 直接用 [`save_current`] 会把整个文件换成本机密钥加密的那种，位置的密码就悄悄
+/// 没了，界面上没有任何提示。
+///
+/// # Errors
+///
+/// 位置设了密码而 `keks` 都开不了时返回 [`SessionError::PlaceLocked`]，原来的
+/// 登录态不动；其余同 [`save_current`]。
+pub fn replace(saved: &SavedSession, account: &str, keks: &[Kek]) -> Result<PathBuf, SessionError> {
+    let path = session_path_of(account)?;
+    if reseal_at(&path, saved, keks)? {
+        return Ok(path);
+    }
+    save_current(saved, account)
+}
+
+/// 位置是设了密码的格式时，只换里面的登录态，所有密码槽原样保留；返回 `false`
+/// 表示它没设密码。
+fn reseal_at(path: &Path, saved: &SavedSession, keks: &[Kek]) -> Result<bool, SessionError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(SessionError::Io(e.to_string())),
+    };
+    let Some(mut stored) =
+        serde_json::from_str::<StoredSession>(&text).ok().filter(|s| s.fmt == STORED_FMT)
+    else {
+        return Ok(false);
+    };
+    let pdk = stored.slots.unlock(keks).map_err(|e| match e {
+        PlaceKeyError::Locked => SessionError::PlaceLocked,
+        e => map_place_err(e),
+    })?;
+    let io = |e: String| SessionError::Io(e);
+    let plain = Zeroizing::new(serde_json::to_vec(saved).map_err(|e| io(e.to_string()))?);
+    stored.session =
+        omy_secret::seal(&crate::telegram::place_secret::pdk_as_protect_key(&pdk), &plain)
+            .map_err(|e| io(e.to_string()))?;
+    let text = serde_json::to_string(&stored).map_err(|e| io(e.to_string()))?;
+    omy_core::write_atomic(path, text.as_bytes()).map_err(|e| io(e.to_string()))?;
+    Ok(true)
 }
 
 /// 落盘到指定路径（测试用；产品路径走 [`save`]）。
@@ -351,6 +451,9 @@ fn seal_and_write(
 ///
 /// 标识不合法、存档存在但解不开、格式不对、或 api_id 与当前不匹配时返回。
 pub fn load(app: &AppId, account: &str) -> Result<Option<SavedSession>, SessionError> {
+    if let Some(saved) = load_unsaved(app, account)? {
+        return Ok(Some(saved));
+    }
     let path = session_path_of(account)?;
     load_from(&path, app)
 }
@@ -425,6 +528,7 @@ pub async fn import_into(
 /// 那时仍然会走删除，能删掉总好过因为覆写不了就把凭据留在盘上。
 pub fn forget(account: &str) -> Result<(), SessionError> {
     let path = session_path_of(account)?;
+    unsaved().remove(account);
     shred_file(&path)
 }
 
@@ -542,12 +646,32 @@ pub const PENDING_ACCOUNT: &str = "pending";
 /// 复制会在磁盘上留下第二份 auth key 密文，而且那一份不属于任何位置、
 /// 谁也不会去清理它。改名是原子的，也不留残份。
 ///
+/// # 位置设过密码时
+///
+/// 只换登录态，密码照旧，见 [`replace`]。`keks` 都开不了它时返回
+/// [`SessionError::PlaceLocked`]，并抹掉待收编的那份：留着等于给一个设了密码的账号
+/// 在磁盘上另放一份不用密码的。
+///
 /// # Errors
 ///
-/// 标识不合法、算不出目录或改名失败时返回。
-pub fn adopt_pending(account: &str) -> Result<bool, SessionError> {
+/// 标识不合法、算不出目录、位置锁着或改名失败时返回。
+pub fn adopt_pending(app: &AppId, account: &str, keks: &[Kek]) -> Result<bool, SessionError> {
     let target = session_path_of(account)?;
     let pending = session_path_of(PENDING_ACCOUNT)?;
+    if is_encrypted(account)? {
+        let saved = match load_with_keks(app, PENDING_ACCOUNT, keks)? {
+            LoadOutcome::Unlocked(s) | LoadOutcome::LegacyUnencrypted(s) => s,
+            LoadOutcome::Locked => return Err(SessionError::Undecryptable),
+            LoadOutcome::Absent => return Ok(false),
+        };
+        let resealed = reseal_at(&target, &saved, keks);
+        forget(PENDING_ACCOUNT)?;
+        return resealed;
+    }
+    if let Some(plain) = unsaved().remove(PENDING_ACCOUNT) {
+        unsaved().insert(account.to_owned(), plain);
+        return Ok(true);
+    }
     if !pending.is_file() {
         return Ok(false);
     }
@@ -561,6 +685,7 @@ pub fn adopt_pending(account: &str) -> Result<bool, SessionError> {
         std::fs::create_dir_all(dir).map_err(|e| SessionError::Io(e.to_string()))?;
     }
     std::fs::rename(&pending, &target).map_err(|e| SessionError::Io(e.to_string()))?;
+    unsaved().remove(account);
     Ok(true)
 }
 
@@ -696,6 +821,10 @@ pub fn load_with_keks(
     keks: &[Kek],
 ) -> Result<LoadOutcome, SessionError> {
     let path = session_path_of(account)?;
+    // 内存里有的话一定是最近一次登录的，磁盘上那份已经过时
+    if let Some(saved) = load_unsaved(app, account)? {
+        return Ok(LoadOutcome::LegacyUnencrypted(saved));
+    }
     load_with_keks_from(&path, app, keks)
 }
 
@@ -915,8 +1044,9 @@ pub fn encrypt_place_with_password(
 ) -> Result<bool, SessionError> {
     let path = session_path_of(account)?;
     // 先拿到明文 session：legacy 用机器密钥解（load_with_keks 回退那条），
-    // 已加密态用 session_keks 解。
-    let saved = match load_with_keks_from(&path, app, session_keks)? {
+    // 已加密态用 session_keks 解。只在内存里的也行：有了密码就不靠系统凭据库，
+    // 没有凭据库的机器由此也能把登录态留到下次
+    let saved = match load_with_keks(app, account, session_keks)? {
         LoadOutcome::LegacyUnencrypted(s) | LoadOutcome::Unlocked(s) => s,
         LoadOutcome::Locked => return Err(SessionError::Undecryptable),
         LoadOutcome::Absent => return Ok(false),
@@ -931,6 +1061,7 @@ pub fn encrypt_place_with_password(
         let _ = std::fs::remove_file(&tmp);
         SessionError::Io(e.to_string())
     })?;
+    unsaved().remove(account);
     Ok(true)
 }
 
@@ -1199,6 +1330,53 @@ mod tests {
         }
     }
 
+    /// 重新登录设了密码的位置：换的只是登录态，原来的密码照样能开、也仍然要密码。
+    ///
+    /// 不这样会怎样：重新扫一次码，这个位置的密码就悄悄没了，谁拿到这台电脑都能
+    /// 直接进去，而界面上没有任何提示。
+    #[test]
+    fn replacing_the_session_keeps_the_place_password() {
+        let dir = std::env::temp_dir().join(format!("omy-tg-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let path = dir.join(TEST_FILE);
+        let app = AppId::builtin();
+        let mine = tkek(1);
+        let slot = SlotKey { kek: &mine, kind: "password", label: "密码" };
+        save_with_slots(&saved(app.id()), &path, &[slot]).expect("加密落盘");
+        let fresh = SavedSession { home_dc: 4, ..saved(app.id()) };
+
+        let before = std::fs::read(&path).expect("读");
+        assert!(matches!(reseal_at(&path, &fresh, &[tkek(2)]), Err(SessionError::PlaceLocked)));
+        assert_eq!(std::fs::read(&path).expect("读"), before, "没解锁时原来的不能动");
+
+        assert!(reseal_at(&path, &fresh, &[mine.duplicate()]).expect("解锁后可以换"));
+        assert!(matches!(load_with_keks_from(&path, &app, &[]), Ok(LoadOutcome::Locked)));
+        assert!(matches!(
+            load_with_keks_from(&path, &app, &[mine]),
+            Ok(LoadOutcome::Unlocked(s)) if s.home_dc == 4
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 没有系统凭据库时，登录态留在内存里，本次运行能用，磁盘上什么都没有。
+    ///
+    /// 不这样会怎样：没有钥匙串的 Linux 上扫码成功后，建位置时读不到登录态，
+    /// 账号永远加不上。
+    #[test]
+    fn without_a_keychain_the_session_stays_usable_in_memory() {
+        let account = format!("test-unsaved-{}", std::process::id());
+        let app = AppId::builtin();
+        let r = save_or_keep(&saved(app.id()), &account, None);
+        assert!(matches!(r, Err(SessionError::NoProtector)), "要如实说没存下来");
+        assert!(!session_path_of(&account).expect("路径").exists(), "绝不能写明文");
+        assert!(matches!(
+            load_with_keks(&app, &account, &[]),
+            Ok(LoadOutcome::LegacyUnencrypted(s)) if has_auth_key(&s)
+        ));
+        forget(&account).expect("删除");
+        assert!(matches!(load_with_keks(&app, &account, &[]), Ok(LoadOutcome::Absent)));
+    }
+
     /// 测试里用的文件名。产品路径由 `session_path_of` 算，这里只要一个
     /// 落在临时目录里的名字。
     const TEST_FILE: &str = "telegram-session-test.json";
@@ -1313,7 +1491,7 @@ mod tests {
         let dir = std::env::temp_dir().join("omy-tg-session-test-3");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(TEST_FILE);
-        save_to(&saved(2040), &path).expect("写盘");
+        save_to(&saved(777), &path).expect("写盘");
 
         let mine = AppId::custom(4242, "0123456789abcdef0123456789abcdef").expect("合法");
         // 不用 expect_err：那要求 Ok 侧实现 Debug，而 SavedSession **刻意没有**
@@ -1323,7 +1501,7 @@ mod tests {
             panic!("api_id 不同必须被拒");
         };
         let text = err.to_string();
-        assert!(text.contains("2040") && text.contains("4242"), "{text}");
+        assert!(text.contains("777") && text.contains("4242"), "{text}");
         assert!(
             matches!(err, SessionError::Mismatch(_)),
             "必须归为「api_id 变了」，而不是笼统的读取失败"

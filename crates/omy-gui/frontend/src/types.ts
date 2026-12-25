@@ -8,6 +8,80 @@
  * 消息时间线（这次 TS 化的重点）与文件条目是最值得先钉住的两条链。
  */
 
+/** 飞书设备授权的公开提示，不含设备秘密或令牌。 */
+export interface FeishuLoginStarted {
+  handle: string;
+  prompt: { verification_uri: string; user_code: string; expires_in: number; interval: number };
+}
+export interface FeishuLoginRequest {
+  appId: string;
+  appSecret: string;
+  name: string;
+  rootFolder: string;
+  writable: boolean;
+  appPermissionsChecked?: boolean;
+  checkHandle?: string;
+  placeId?: string;
+}
+export interface FeishuOAuthDiagnostic {
+  stage: 'app_check' | 'device_request' | 'token_poll' | 'account' | 'save' | 'refresh';
+  reason: 'no_authorizable_scopes' | 'scope_adaptation_required' | 'app_owner_required' | 'app_review_pending' | 'access_denied' | 'expired_token' | 'cancelled' | 'invalid_grant' | 'invalid_client' | 'invalid_scope' | 'app_unavailable' | 'server_error' | 'unsupported_grant_type' | 'network_error' | 'response_invalid' | 'authentication_failed' | 'request_denied' | 'storage_error' | 'unsupported_token_type' | 'platform_policy' | 'other';
+  /** 0 表示没有收到 HTTP 响应或没有服务端数值码，不代表授权成功。 */
+  code: number;
+  http_status: number;
+}
+export interface QrMatrix { size: number; modules: boolean[] }
+export interface FeishuPermissionIssue {
+  kind: 'application_scope' | 'authorization_scope' | 'resource';
+  app_id: string;
+  required_any: string[];
+  permission_url: string | null;
+  qr: QrMatrix | null;
+  oauth_diagnostic?: FeishuOAuthDiagnostic;
+}
+export interface FeishuAppPreflight {
+  state: 'ready' | 'missing' | 'unavailable';
+  reason: string;
+  app_id: string;
+  requested_scopes: string[];
+  enabled_user_scopes: string[];
+  refresh_enabled: boolean | null;
+  app_status: number | null;
+  http_status: number;
+  code: number;
+  permission_url: string;
+  issue: FeishuPermissionIssue | null;
+}
+export interface FeishuPermissionReport {
+  app_id: string;
+  root_folder: string;
+  configured_writable: boolean;
+  granted_scopes: string[];
+  checks: { operation: string; granted: boolean; required_any: string[] }[];
+  refresh_granted: boolean;
+  directory_access: 'not_checked' | 'readable' | 'denied';
+  issue: FeishuPermissionIssue | null;
+}
+
+/** 文件公钥清单；私钥和私钥信封不跨 IPC 返回。 */
+export interface FileKeyInfo {
+  id: string;
+  name: string;
+  public_key: string;
+  has_private_key: boolean;
+  unlocked: boolean;
+}
+
+/** 只承载公开公钥、条目标识、备份路径及短暂输入的备份密码。 */
+export interface FileKeyRequest {
+  action: 'generate' | 'import_public' | 'import_private' | 'export_private' | 'unlock' | 'lock' | 'remove';
+  name?: string;
+  id?: string;
+  public_key?: string;
+  path?: string;
+  password?: string;
+}
+
 /** 一条 Telegram 消息行（后端 telegram::store::MessageRow 的投影）。
  *  字段大多可空：纯文本消息没有 file_*；没有缩略图/时长/回复时对应字段为 null。 */
 export interface MessageRow {
@@ -178,6 +252,8 @@ export interface TgSearchPage {
   cursor: string | null;
   /** 截至这一页累计扫描过的消息条数，用来给用户显示进度。 */
   scanned: number;
+  /** 文字条件是交给 Telegram 搜的。它按词匹配，结果可能不全。 */
+  text_by_server: boolean;
 }
 
 /** 批量动作的选择范围。
@@ -203,4 +279,71 @@ export interface TgPendingBatch {
   query: TgAdvancedQuery;
   selection: TgSelection;
   action: TgBatchAction;
+}
+
+/** 启用免密解锁的结果。没覆盖到的文件要逐项告诉用户。 */
+export interface DeviceKeyEnrollResult {
+  files_changed: number;
+  /** 没改成的文件，形如「文件名: 原因」。 */
+  failed: string[];
+  /** 用着别的密码、没有处理的文件数。 */
+  skipped: number;
+  /** 可能顶掉了某个文件上的恢复码。 */
+  recovery_at_risk: boolean;
+}
+
+/** 单个文件的上传结果。 */
+export interface UploadOutcome {
+  path: string;
+  name: string;
+  ok: boolean;
+  id?: string | null;
+  /** 失败原因的错误码，用 `i18n.te` 翻译。 */
+  error?: string | null;
+  permission_issue?: FeishuPermissionIssue;
+}
+
+/** 外部编辑里等用户决定保留哪一份的文件。 */
+export interface ExternalConflict {
+  id: string;
+  name: string;
+  place: string;
+}
+export type ExternalKeep = 'mine' | 'remote' | 'both';
+/** 一轮外部编辑同步的结果计数。 */
+export interface ExternalSyncSummary {
+  checked: number;
+  synced: number;
+  pending: number;
+  conflicts: number;
+  failed: number;
+}
+
+/** WebDAV 位置的设置，用来预填编辑框。不含密码，只说有没有。 */
+export interface WebdavForm {
+  name: string;
+  url: string;
+  username: string;
+  vendor: string;
+  writable: boolean;
+  has_password: boolean;
+  /** 存着密码，但系统钥匙串这会儿打不开它。 */
+  password_unopened: boolean;
+}
+
+export interface WebdavEdit {
+  id: string;
+  name: string;
+  url: string;
+  username: string;
+  /** null 表示沿用原来的密码。 */
+  password: string | null;
+  vendor: string;
+  writable: boolean;
+}
+
+/** 从列表移除过、可以加回来的 Telegram 账号。 */
+export interface DetachedAccount {
+  id: string;
+  name: string;
 }

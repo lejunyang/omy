@@ -51,7 +51,10 @@ pub struct ConfigPaths {
 /// 配置文件存在但损坏时返回 `config_read_failed`。
 #[tauri::command]
 pub fn config_get() -> CmdResult<omy_config::Config> {
-    omy_config::Config::load().map_err(|e| to_cmd_err("config_read_failed", &e))
+    let mut config = omy_config::Config::load().map_err(|e| to_cmd_err("config_read_failed", &e))?;
+    // 设置页只可读公钥；私钥信封也不需要进入 WebView。
+    for key in &mut config.file_keys { key.private_secret = None; }
+    Ok(config)
 }
 
 pub(crate) fn clear_telegram_place_urls(config: &mut omy_config::Config) -> bool {
@@ -75,8 +78,8 @@ pub(crate) fn clear_telegram_place_urls(config: &mut omy_config::Config) -> bool
 /// 设置页拿到的是「打开设置那一刻」的整份配置。直接整份写回的话，这期间
 /// CLI（`remote add-webdav`）刚加的位置会被前端快照里那份旧 `remote.places`
 /// 静默冲掉——这正是 `remote.places` 数组的丢失更新。所以这里进共享跨进程锁
-/// 后**重读磁盘最新配置**，只覆盖设置页管得了的标量组；位置数组、Telegram
-/// 自定义 `api_id`、密码管理器关联这三项由各自的入口维护，一律保留磁盘上的
+/// 后**重读磁盘最新配置**，只覆盖设置页管得了的标量组；位置数组（含移除过的
+/// 账号）、Telegram 自定义 `api_id`、密码管理器关联这三项由各自的入口维护，一律保留磁盘上的
 /// 最新值，不被前端快照回退。
 ///
 /// # Errors
@@ -88,6 +91,7 @@ pub fn config_set(
     places: tauri::State<'_, std::sync::Arc<crate::places::PlaceRegistry>>,
     place_files: tauri::State<'_, std::sync::Arc<crate::place_files::PlaceFiles>>,
     place_containers: tauri::State<'_, std::sync::Arc<crate::place_files::PlaceContainers>>,
+    devices: tauri::State<'_, crate::device_cmds::SharedDevices>,
 ) -> CmdResult<()> {
     // 代理校验在进锁前做：错误码独立，且不占着锁。
     match config.remote.telegram_proxy_mode.as_str() {
@@ -111,16 +115,29 @@ pub fn config_set(
     // 锁内重读磁盘最新配置，再覆盖设置页管得了的组；保留三项别的入口拥有的子树。
     omy_config::Config::update(|fresh| {
         let disk_places = fresh.remote.places.clone();
+        let disk_detached = fresh.remote.detached.clone();
         let disk_api_id = fresh.remote.telegram_api_id;
         let disk_api_hash = fresh.remote.telegram_api_hash.clone();
         let disk_associations = fresh.password_managers.keepassxc.associations.clone();
+        let disk_file_keys = fresh.file_keys.clone();
+        let disk_share_dir = fresh.serve.last_dir.clone();
         *fresh = config.clone();
+        fresh.file_keys = disk_file_keys;
+        fresh.serve.last_dir = disk_share_dir;
         fresh.remote.places = disk_places;
+        fresh.remote.detached = disk_detached;
         fresh.remote.telegram_api_id = disk_api_id;
         fresh.remote.telegram_api_hash = disk_api_hash;
         fresh.password_managers.keepassxc.associations = disk_associations;
         Ok::<(), omy_config::Error>(())
     })?;
+
+    // 本机名称存在设备库里，库没打开就等下次打开时再写
+    if let Some(name) = config.serve.device_name.as_deref().filter(|n| !n.trim().is_empty())
+        && devices.is_open()
+    {
+        crate::device_cmds::apply_device_name(&devices, name)?;
+    }
 
     if changed {
         places.disconnect_all_telegram();
@@ -301,6 +318,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: Some(1),
+                feishu: None,
             },
             omy_config::SavedPlace {
                 id: String::from("dav"),
@@ -312,6 +330,7 @@ mod tests {
                 writable: true,
                 secret: None,
                 user_id: None,
+                feishu: None,
             },
         ];
 

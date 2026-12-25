@@ -23,13 +23,11 @@
 //! 我们用到的子集小得多（列目录 + Range 读 + 整文件写），但仍保留
 //! [`Vendor`]，把差异集中在一处而不是散落到调用点。
 
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -39,7 +37,7 @@ use reqwest::header::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio_util::io::ReaderStream;
 
-use crate::store::{Entry, RemoteStore};
+use crate::store::{Entry, OnExisting, RemoteStore};
 use crate::{Capabilities, Error, Result};
 
 /// 路径**段**的百分号编码集合（段间的 `/` 在调用前已 split，不参与编码）。
@@ -99,7 +97,10 @@ pub struct WebDavConfig {
     /// 由用户在添加位置时选择：同一个账号既可以挂成可写，也可以刻意
     /// 挂成只读以防误操作。声明为只读时驱动**不会**发出任何写请求。
     pub writable: bool,
-    /// 请求超时。
+    /// 网络多久没有任何进展就放弃。
+    ///
+    /// 不是整个请求的总时限：按总时限算的话，10 Mbps 上行只传得完三十几兆，
+    /// 再大的文件怎么重试都会失败。
     pub timeout: Duration,
 }
 
@@ -116,11 +117,37 @@ impl Default for WebDavConfig {
     }
 }
 
+impl WebDavConfig {
+    /// 密码与未加密的文件会不会以明文经过网络。
+    ///
+    /// 本机地址不算：数据不出这台电脑，挂载网盘的本地工具多半就是这种地址。
+    #[must_use]
+    pub fn sends_in_clear(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else { return false };
+        let host = url.host_str().unwrap_or_default();
+        let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        let local = host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback());
+        url.scheme() == "http" && !local
+    }
+}
+
+/// 内容发完之后等服务端答复的最长时间。
+///
+/// 聚合盘要先把收到的文件转存到后面的网盘才答复，几个 GB 要好几分钟，
+/// 这段时间连接上没有任何数据，不能按「没有进展」判失败。
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// WebDAV 存储。
 pub struct WebDavStore {
     cfg: WebDavConfig,
     http: reqwest::Client,
+    /// 上传与改名专用，不带读超时：reqwest 的读超时从发请求那一刻就开始算，
+    /// 上传还没发完就会触发。由 [`WebDavStore::put`] 自己盯着进度。
+    slow: reqwest::Client,
     dav: reqwest_dav::Client,
+    /// 最近一次列目录时各文件的版本（ETag 或修改时间），见
+    /// [`RemoteStore::content_version`]。键是 [`normalize`] 过的路径。
+    versions: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for WebDavStore {
@@ -170,18 +197,22 @@ impl WebDavStore {
             return Err(Error::Protocol(String::from("地址里没有主机名")));
         }
 
-        let mut builder = reqwest::Client::builder()
-            .timeout(cfg.timeout)
+        let builder = || {
+            let b = reqwest::Client::builder()
+            .connect_timeout(cfg.timeout)
             // 跟随重定向时 reqwest 会丢掉 Authorization 头（这是正确的
             // 安全行为：不该把凭据发给未知主机）。部分服务端读取时会 302
             // 到另一个域，届时表现为 401——rclone 专门为此有个
             // auth_redirect 选项。这里先保持默认的安全行为。
             ;
-        if is_loopback_host(&parsed) {
             // 本机地址不走代理，理由见 `is_loopback_host`
-            builder = builder.no_proxy();
-        }
-        let http = builder.build().map_err(|e| Error::Network(e.to_string()))?;
+            if is_loopback_host(&parsed) { b.no_proxy() } else { b }
+        };
+        let build = |b: reqwest::ClientBuilder| {
+            b.build().map_err(|e| Error::Network(e.to_string()))
+        };
+        let http = build(builder().read_timeout(cfg.timeout))?;
+        let slow = build(builder())?;
 
         let mut b = reqwest_dav::ClientBuilder::new().set_host(cfg.base_url.clone());
         if !cfg.username.is_empty() {
@@ -196,7 +227,7 @@ impl WebDavStore {
         b = b.set_agent(http.clone());
         let dav = b.build().map_err(|e| Error::Network(e.to_string()))?;
 
-        Ok(Self { cfg, http, dav })
+        Ok(Self { cfg, http, slow, dav, versions: Mutex::default() })
     }
 
     /// 把条目 id（相对路径）拼成绝对 URL。
@@ -249,32 +280,6 @@ impl WebDavStore {
         HeaderValue::from_str(&format!("Basic {encoded}")).ok()
     }
 
-    /// 取单个文件当前的冲突检测标识。
-    ///
-    /// 优先返回 ETag；服务端没给 ETag 时退回 Last-Modified。两者都没有时返回
-    /// `None`，上层只能明确告知无法做并发保护，不能假装安全覆盖。
-    pub async fn revision(&self, id: &str) -> Result<Option<String>> {
-        let mut req = self.http.head(self.url_for(id));
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), id));
-        }
-        if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            return Ok(Some(format!("etag:{v}")));
-        }
-        Ok(resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| format!("mtime:{v}")))
-    }
-
     /// 下载完整文件，并从同一个 GET 响应取得冲突检测标识。
     ///
     /// 外部编辑不能先下载再另发 HEAD：两次请求之间远端可能变化，导致旧内容配上
@@ -291,88 +296,239 @@ impl WebDavStore {
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), id));
         }
-        let revision = if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            Some(format!("etag:{v}"))
-        } else {
-            resp.headers()
-                .get(LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| format!("mtime:{v}"))
-        };
+        let revision = revision_of(resp.headers());
         let body = resp
             .bytes()
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok((body.to_vec(), revision))
     }
-    /// 比较远端完整内容是否与给定字节一致。
+    /// 远端仍是上次同步的那一份时才覆盖，返回新的版本标识。
     ///
-    /// 只在恢复「PUT 已成功但本地状态尚未来得及落盘」的窄窗口使用。正常同步不走
-    /// 这条整文件下载；版本号未变化时直接条件写。
-    pub async fn content_matches(&self, id: &str, expected: &[u8]) -> Result<bool> {
-        let mut req = self.http.get(self.url_for(id));
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), id));
-        }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        Ok(body.as_ref() == expected)
-    }
-    /// 按原路径覆盖文件，并要求服务端版本仍等于打开时的基线。
+    /// 这条接口只给外部编辑同步使用。
     ///
-    /// 这条接口只给外部编辑同步使用。普通上传允许同名覆盖，而编辑同步若不加条件
-    /// 请求，会在另一台设备已经改过文件时静默抹掉对方版本。
-    pub async fn replace_if_revision(
+    /// 不能只靠 `If-Match`：不少服务端（Go 官方 WebDAV 库就是）根本不看这个头，
+    /// 照样覆盖并返回成功，另一台设备刚改的内容就没了。所以写之前自己先核对一遍，
+    /// `If-Match` 只用来挡住核对与写入之间那一小段时间。
+    ///
+    /// 版本号对不上也未必真有人改过：上次传完还没来得及记下新版本就被系统结束，
+    /// 或者服务端换了版本号的写法。这时下载内容来定夺，`known` 回答「这份内容是不是
+    /// 我们已经知道、可以覆盖的」，参数为 `None` 表示远端文件不见了。
+    ///
+    /// `expected` 为 `None`（没有可用的版本号）时直接比较内容，绝不无条件覆盖。
+    ///
+    /// # Errors
+    ///
+    /// 远端有我们不知道的内容时返回 [`Error::Conflict`]。
+    pub async fn replace_if_unchanged(
         &self,
         id: &str,
         data: &[u8],
         expected: Option<&str>,
+        known: impl Fn(Option<&[u8]>) -> bool,
     ) -> Result<Option<String>> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("write"));
         }
-        let mut req = self.http.put(self.url_for(id)).body(data.to_vec());
+        if let Some(rev) = expected
+            && self.still_at(id, rev).await?
+        {
+            match self.put_if(id, data, Some(rev)).await {
+                Err(Error::Conflict) => {}
+                done => return done,
+            }
+        }
+        let (remote, revision) = match self.read_with_revision(id).await {
+            Ok((bytes, revision)) => (Some(bytes), revision),
+            Err(Error::NotFound(_)) => (None, None),
+            Err(e) => return Err(e),
+        };
+        if remote.as_deref() == Some(data) {
+            return Ok(revision);
+        }
+        if !known(remote.as_deref()) {
+            return Err(Error::Conflict);
+        }
+        self.put_if(id, data, revision.as_deref()).await
+    }
+
+    /// 远端当前版本是不是 `expected`。文件不见了也算不是。
+    async fn still_at(&self, id: &str, expected: &str) -> Result<bool> {
+        let mut req = self.http.head(self.url_for(id));
         if let Some(a) = self.auth_header() {
             req = req.header(AUTHORIZATION, a);
         }
-        if let Some(value) = expected {
-            if let Some(etag) = value.strip_prefix("etag:") {
-                req = req.header(IF_MATCH, etag);
-            } else if let Some(mtime) = value.strip_prefix("mtime:") {
-                req = req.header(IF_UNMODIFIED_SINCE, mtime);
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            return Err(Self::map_status(resp.status(), id));
+        }
+        // 按 expected 的种类取对应的头：服务端可能同时给两种，拿 ETag 去比
+        // Last-Modified 会把没变的文件判成冲突
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        Ok(match expected.split_once(':') {
+            // 同一份内容在 GET 与 HEAD 上可能一个是强校验、一个是弱校验
+            Some(("etag", tag)) => header(ETAG)
+                .is_some_and(|now| now.trim_start_matches("W/") == tag.trim_start_matches("W/")),
+            Some(("mtime", at)) => header(LAST_MODIFIED) == Some(at),
+            _ => false,
+        })
+    }
+
+    /// 流式 PUT，返回成功的响应。所有上传都走这里。
+    ///
+    /// Content-Length 只是传输上限：HTTP 栈会截断过长的流，且服务端可能提前
+    /// 回成功。必须自己验证源 EOF，再允许最后一个字节进入请求体。
+    ///
+    /// # Errors
+    ///
+    /// 前提条件不成立时返回 [`Error::Conflict`]；源的长度与声明不符、网络长时间
+    /// 没有进展时返回。
+    async fn put(
+        &self,
+        id: &str,
+        size: u64,
+        mut reader: Box<dyn AsyncRead + Unpin + Send>,
+        precondition: Option<(reqwest::header::HeaderName, &str)>,
+    ) -> Result<reqwest::Response> {
+        self.forget_version(id);
+        if size == 0 {
+            let mut byte = [0u8; 1];
+            if reader.read(&mut byte).await? != 0 {
+                return Err(Error::Protocol("上传源超过声明长度".into()));
             }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let progress = Arc::new(UploadProgress::new(size == 0));
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(ExactUploadReader {
+            inner: reader,
+            remaining: size,
+            last: None,
+            progress: Arc::clone(&progress),
+        }));
+        let mut req =
+            self.slow.put(self.url_for(id)).header(CONTENT_LENGTH, size).body(body);
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        if let Some((name, value)) = precondition {
+            req = req.header(name, value);
+        }
+
+        let send = req.send();
+        tokio::pin!(send);
+        let mut tick = tokio::time::interval(self.cfg.timeout.div_f32(4.0).max(Duration::from_millis(10)));
+        let resp = loop {
+            tokio::select! {
+                r = &mut send => break r.map_err(|e| Error::Network(e.to_string()))?,
+                _ = tick.tick() => {
+                    if progress.stalled(self.cfg.timeout) {
+                        return Err(Error::Network("服务端长时间没有响应".into()));
+                    }
+                }
+            }
+        };
         if resp.status() == StatusCode::PRECONDITION_FAILED {
             return Err(Error::Conflict);
         }
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), id));
         }
-        if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            return Ok(Some(format!("etag:{v}")));
+        if !progress.finished() {
+            return Err(Error::Protocol("服务端在上传源完整发送前返回成功".into()));
         }
-        if let Some(v) = resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-        {
-            return Ok(Some(format!("mtime:{v}")));
-        }
-        self.revision(id).await
+        Ok(resp)
     }
+
+    /// 带前提条件的 PUT。前提不成立时返回 [`Error::Conflict`]。
+    async fn put_if(&self, id: &str, data: &[u8], rev: Option<&str>) -> Result<Option<String>> {
+        let precondition = match rev.and_then(|r| r.split_once(':')) {
+            // 弱校验的 ETag 按协议不能用于 If-Match，发了必定 412
+            Some(("etag", tag)) if !tag.starts_with("W/") => Some((IF_MATCH, tag)),
+            Some(("mtime", at)) => Some((IF_UNMODIFIED_SINCE, at)),
+            _ => None,
+        };
+        let body = Box::new(std::io::Cursor::new(data.to_vec()));
+        let resp = self.put(id, data.len() as u64, body, precondition).await?;
+        // 只认这次响应自己带的版本号。再发一次 HEAD 去问的话，中间若有别的设备
+        // 写入，会把对方的版本当成我们的，下次同步就把它盖掉。没带就留空，
+        // 下次同步按内容核对
+        Ok(revision_of(resp.headers()))
+    }
+
+    /// 发一次 PROPFIND，原样返回服务端给的条目。`depth` 为 1 时含目录自身。
+    async fn propfind(&self, id: &str, depth: u32) -> Result<Vec<Entry>> {
+        let path = if id.is_empty() { "/" } else { id };
+        let items = self
+            .dav
+            .list(&encode_path(path), reqwest_dav::Depth::Number(i64::from(depth)))
+            .await
+            .map_err(map_dav_err)?;
+        let entries: Vec<Entry> = items
+            .into_iter()
+            .map(|it| {
+                let (href, is_dir, size, mtime, etag) = match it {
+                    reqwest_dav::list_cmd::ListEntity::File(f) => (
+                        f.href,
+                        false,
+                        u64::try_from(f.content_length).ok(),
+                        f.last_modified.timestamp(),
+                        f.tag.filter(|s| !s.is_empty()),
+                    ),
+                    reqwest_dav::list_cmd::ListEntity::Folder(d) => {
+                        (d.href, true, None, d.last_modified.timestamp(), None)
+                    }
+                };
+                let id = self.id_from_href(&href)?;
+                Ok(Entry {
+                    name: basename(&id),
+                    id,
+                    is_dir,
+                    size,
+                    mtime: Some(mtime),
+                    etag,
+                    // WebDAV 没有「随目录列举一起送来的缩略图」这个概念
+                    thumb: None,
+                    media_tab: None,
+                })
+            })
+            .collect::<Result<_>>()?;
+        if let Ok(mut versions) = self.versions.lock() {
+            for e in entries.iter().filter(|e| !e.is_dir) {
+                let version = match (&e.etag, e.mtime) {
+                    (Some(tag), _) => format!("@{tag}"),
+                    (None, Some(at)) => format!("@{at}"),
+                    (None, None) => continue,
+                };
+                versions.insert(normalize(&e.id), version);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// 我们自己改了这个文件，之前记下的版本不再算数。
+    fn forget_version(&self, id: &str) {
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.remove(&normalize(id));
+        }
+    }
+
+    /// 目录里一个不存在的名字支持哪些方法。服务端没有说清时返回 `None`。
+    async fn creatable_in(
+        &self,
+        dir_id: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        // 用上传的临时名格式：即使服务端把它记进日志或缓存，也看得出是 omy 的
+        let probe = join(dir_id, &format!(".omy-upload-probe-{:x}", std::process::id()));
+        let mut req = self.http.request(reqwest::Method::OPTIONS, self.url_for(&probe));
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        Ok(if resp.status().is_success() { allowed_methods(&resp) } else { None })
+    }
+
     /// 把 HTTP 状态映射为分类错误。
     ///
     /// 界面对不同原因的处理完全不同：401 要弹登录，429 要退避重试，
@@ -425,18 +581,25 @@ impl RemoteStore for WebDavStore {
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), dir_id));
         }
-        let Some(allow) = resp.headers().get(ALLOW).and_then(|v| v.to_str().ok()) else {
+        let Some(allowed) = allowed_methods(&resp) else {
             return Ok(upper);
         };
-        let methods: std::collections::HashSet<_> = allow
-            .split(',')
-            .map(|m| m.trim().to_ascii_uppercase())
-            .collect();
+        // 目录自己列不出 PUT 与 MKCOL 很正常：对一个已经存在的目录，这两个方法
+        // 本来就不适用，Go 官方 WebDAV 库（AList、rclone 等都基于它）就不列。
+        // 真正要问的是「能不能在里面新建」，所以再问一个不存在的子路径
+        let creatable = if allowed.contains("PUT") && allowed.contains("MKCOL") {
+            None
+        } else {
+            self.creatable_in(dir_id).await?
+        };
+        let can = |method: &str| {
+            allowed.contains(method) || creatable.as_ref().is_some_and(|m| m.contains(method))
+        };
         Ok(Capabilities {
-            write: upper.write && methods.contains("PUT"),
-            delete: upper.delete && methods.contains("DELETE"),
-            rename: upper.rename && methods.contains("MOVE"),
-            create_dir: upper.create_dir && methods.contains("MKCOL"),
+            write: upper.write && can("PUT"),
+            delete: upper.delete && can("DELETE"),
+            rename: upper.rename && can("MOVE"),
+            create_dir: upper.create_dir && can("MKCOL"),
             ..upper
         })
     }
@@ -445,55 +608,16 @@ impl RemoteStore for WebDavStore {
         format!("webdav:{}", self.cfg.base_url)
     }
 
-    async fn list(&self, dir_id: &str) -> Result<Vec<Entry>> {
-        let path = if dir_id.is_empty() { "/" } else { dir_id };
-        let items = self
-            .dav
-            .list(&encode_path(path), reqwest_dav::Depth::Number(1))
-            .await
-            .map_err(map_dav_err)?;
+    fn content_version(&self, id: &str) -> Option<String> {
+        self.versions.lock().ok()?.get(&normalize(id)).cloned()
+    }
 
-        let base_norm = normalize(dir_id);
-        let mut out = Vec::new();
-        for it in items {
-            match it {
-                reqwest_dav::list_cmd::ListEntity::File(f) => {
-                    let href = self.id_from_href(&f.href)?;
-                    // PROPFIND Depth:1 会把目录自身也列出来，跳过它，
-                    // 否则每进一层目录都会多出一个指向自己的条目
-                    if normalize(&href) == base_norm {
-                        continue;
-                    }
-                    out.push(Entry {
-                        name: basename(&href),
-                        id: href,
-                        is_dir: false,
-                        size: u64::try_from(f.content_length).ok(),
-                        mtime: Some(f.last_modified.timestamp()),
-                        etag: Some(f.tag.unwrap_or_default()).filter(|s| !s.is_empty()),
-                        // WebDAV 没有「随目录列举一起送来的缩略图」这个概念
-                        thumb: None,
-                        media_tab: None,
-                    });
-                }
-                reqwest_dav::list_cmd::ListEntity::Folder(d) => {
-                    let href = self.id_from_href(&d.href)?;
-                    if normalize(&href) == base_norm {
-                        continue;
-                    }
-                    out.push(Entry {
-                        name: basename(&href),
-                        id: href,
-                        is_dir: true,
-                        size: None,
-                        mtime: Some(d.last_modified.timestamp()),
-                        etag: None,
-                        thumb: None,
-                        media_tab: None,
-                    });
-                }
-            }
-        }
+    async fn list(&self, dir_id: &str) -> Result<Vec<Entry>> {
+        let base = normalize(dir_id);
+        let mut out = self.propfind(dir_id, 1).await?;
+        // PROPFIND Depth:1 会把目录自身也列出来，跳过它，
+        // 否则每进一层目录都会多出一个指向自己的条目
+        out.retain(|e| normalize(&e.id) != base);
         // 顺序要稳定：目录在前，同类按名字。服务端返回顺序不保证，
         // 每次刷新都变的话网格视图会跳
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -602,24 +726,8 @@ impl RemoteStore for WebDavStore {
     }
 
     async fn write(&self, dir_id: &str, name: &str, data: &[u8]) -> Result<Entry> {
-        if !self.cfg.writable {
-            return Err(Error::Unsupported("write"));
-        }
-        let path = join(dir_id, name);
-        self.dav
-            .put(&encode_path(&path), data.to_vec())
-            .await
-            .map_err(map_dav_err)?;
-        Ok(Entry {
-            id: path,
-            name: name.to_owned(),
-            is_dir: false,
-            size: Some(data.len() as u64),
-            mtime: None,
-            etag: None,
-            thumb: None,
-            media_tab: None,
-        })
+        let body = Box::new(std::io::Cursor::new(data.to_vec()));
+        self.write_stream(dir_id, name, data.len() as u64, body).await
     }
 
     async fn write_stream(
@@ -627,46 +735,13 @@ impl RemoteStore for WebDavStore {
         dir_id: &str,
         name: &str,
         size: u64,
-        mut reader: Box<dyn AsyncRead + Unpin + Send>,
+        reader: Box<dyn AsyncRead + Unpin + Send>,
     ) -> Result<Entry> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("write"));
         }
         let path = join(dir_id, name);
-        // Content-Length 只是传输上限：HTTP 栈会截断过长的流，且服务端可能提前
-        // 回成功。必须自己验证源 EOF，再允许最后一个字节进入请求体。
-        if size == 0 {
-            let mut byte = [0u8; 1];
-            if reader.read(&mut byte).await? != 0 {
-                return Err(Error::Protocol("上传源超过声明长度".into()));
-            }
-        }
-        let verified = Arc::new(AtomicBool::new(size == 0));
-        let stream = ReaderStream::new(ExactUploadReader {
-            inner: reader,
-            remaining: size,
-            last: None,
-            verified: Arc::clone(&verified),
-        });
-        let body = reqwest::Body::wrap_stream(stream);
-        let mut req = self
-            .http
-            .put(self.url_for(&path))
-            .header(CONTENT_LENGTH, size)
-            .body(body);
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), &path));
-        }
-        if !verified.load(Ordering::Acquire) {
-            return Err(Error::Protocol("服务端在上传源完整发送前返回成功".into()));
-        }
+        self.put(&path, size, reader, None).await?;
         Ok(Entry {
             id: path,
             name: name.to_owned(),
@@ -686,16 +761,47 @@ impl RemoteStore for WebDavStore {
         self.dav.delete(&encode_path(id)).await.map_err(map_dav_err)
     }
 
-    async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
+    async fn lookup(&self, dir_id: &str, name: &str) -> Result<Option<Entry>> {
+        let id = join(dir_id, name);
+        match self.propfind(&id, 0).await {
+            // Depth 0 只返回它自己
+            Ok(found) => Ok(found.into_iter().next().map(|e| Entry { name: name.to_owned(), id, ..e })),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn rename(&self, id: &str, new_name: &str, existing: OnExisting) -> Result<()> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("rename"));
         }
-        let parent = dirname(id);
-        let target = join(&parent, new_name);
-        self.dav
-            .mv(&encode_path(id), &encode_path(&target))
-            .await
-            .map_err(map_dav_err)
+        let target = join(&dirname(id), new_name);
+        self.forget_version(id);
+        self.forget_version(&target);
+        // reqwest_dav 的 mv 不带 Overwrite，而协议规定没有这个头就是「覆盖」。
+        // 上传前虽然问过，中间那段时间别的设备仍可能放上一个同名文件
+        // 有些服务端的改名是整份复制，大文件要很久才答复
+        let mut req = self
+            .slow
+            .request(
+                reqwest::Method::from_bytes(b"MOVE")
+                    .map_err(|e| Error::Protocol(e.to_string()))?,
+                self.url_for(id),
+            )
+            .timeout(COMMIT_TIMEOUT)
+            .header("Destination", self.url_for(&target))
+            .header("Overwrite", if existing == OnExisting::Replace { "T" } else { "F" });
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(Error::AlreadyExists(new_name.to_owned()));
+        }
+        if !resp.status().is_success() {
+            return Err(Self::map_status(resp.status(), id));
+        }
+        Ok(())
     }
 
     async fn create_dir(&self, parent_id: &str, name: &str) -> Result<Entry> {
@@ -720,12 +826,65 @@ impl RemoteStore for WebDavStore {
     }
 }
 
+/// `Allow` 头列出的方法，统一成大写。
+fn allowed_methods(resp: &reqwest::Response) -> Option<std::collections::HashSet<String>> {
+    let allow = resp.headers().get(ALLOW)?.to_str().ok()?;
+    Some(allow.split(',').map(|m| m.trim().to_ascii_uppercase()).collect())
+}
+
+/// 响应里的版本标识：优先 ETag，没有就用 Last-Modified，都没有则为 `None`。
+fn revision_of(headers: &HeaderMap) -> Option<String> {
+    let text = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    text(ETAG)
+        .map(|v| format!("etag:{v}"))
+        .or_else(|| text(LAST_MODIFIED).map(|v| format!("mtime:{v}")))
+}
+
 /// 保留最后一个字节直到 EOF 已确认，既不全量缓冲，也不让过长流被 HTTP 截成成功。
 struct ExactUploadReader {
     inner: Box<dyn AsyncRead + Unpin + Send>,
     remaining: u64,
     last: Option<u8>,
-    verified: Arc<AtomicBool>,
+    progress: Arc<UploadProgress>,
+}
+
+/// 上传进行到哪一步，用来分辨「网络卡住」与「该等」。
+struct UploadProgress(Mutex<(UploadStage, Instant)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadStage {
+    /// 刚交出一块数据，等网络把它发走。
+    Sending,
+    /// 网络在等我们：源还没有新数据，比如用户暂停了任务，或另一端下载得慢。
+    WaitingForSource,
+    /// 全部交出去了，等服务端答复。
+    Finished,
+}
+
+impl UploadProgress {
+    fn new(empty: bool) -> Self {
+        let stage = if empty { UploadStage::Finished } else { UploadStage::Sending };
+        Self(Mutex::new((stage, Instant::now())))
+    }
+
+    fn enter(&self, stage: UploadStage) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = (stage, Instant::now());
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.0.lock().is_ok_and(|g| g.0 == UploadStage::Finished)
+    }
+
+    fn stalled(&self, idle: Duration) -> bool {
+        let Ok(g) = self.0.lock() else { return true };
+        match g.0 {
+            UploadStage::Sending => g.1.elapsed() > idle,
+            UploadStage::WaitingForSource => false,
+            UploadStage::Finished => g.1.elapsed() > COMMIT_TIMEOUT.max(idle),
+        }
+    }
 }
 
 impl AsyncRead for ExactUploadReader {
@@ -735,7 +894,26 @@ impl AsyncRead for ExactUploadReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 || this.verified.load(Ordering::Acquire) {
+        let polled = this.poll_exact(cx, buf);
+        if !this.progress.finished() {
+            this.progress.enter(if polled.is_pending() {
+                UploadStage::WaitingForSource
+            } else {
+                UploadStage::Sending
+            });
+        }
+        polled
+    }
+}
+
+impl ExactUploadReader {
+    fn poll_exact(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self;
+        if buf.remaining() == 0 || this.progress.finished() {
             return Poll::Ready(Ok(()));
         }
         if this.remaining > 1 {
@@ -790,7 +968,7 @@ impl AsyncRead for ExactUploadReader {
         if let Some(last) = this.last.take() {
             buf.put_slice(&[last]);
         }
-        this.verified.store(true, Ordering::Release);
+        this.progress.enter(UploadStage::Finished);
         Poll::Ready(Ok(()))
     }
 }
@@ -961,6 +1139,19 @@ mod tests {
     use super::*;
 
     /// 不这样会怎样：错误文本里的 expected_code=401 会覆盖真实的 503。
+    /// 不这样会怎样：密码在公共 Wi-Fi 上被人看到，而用户从没被提醒过。
+    #[test]
+    fn only_plain_http_to_other_machines_counts_as_clear() {
+        let clear = |url: &str| {
+            WebDavConfig { base_url: url.to_owned(), ..WebDavConfig::default() }.sends_in_clear()
+        };
+        assert!(clear("http://192.168.1.5:5244/dav/"));
+        assert!(clear("HTTP://nas.example.com/dav"));
+        for ok in ["https://nas.example.com/dav", "http://127.0.0.1:5244/dav", "http://localhost/", "http://[::1]:80/"] {
+            assert!(!clear(ok), "{ok}");
+        }
+    }
+
     #[test]
     fn dav_status_uses_response_code_instead_of_matching_text() {
         let error = reqwest_dav::Error::Decode(reqwest_dav::DecodeError::StatusMismatched(
@@ -1069,7 +1260,7 @@ mod tests {
             Err(Error::Unsupported("write"))
         ));
         assert!(matches!(
-            rt.block_on(s.rename("/a", "b")),
+            rt.block_on(s.rename("/a", "b", OnExisting::Refuse)),
             Err(Error::Unsupported("rename"))
         ));
         assert!(matches!(

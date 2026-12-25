@@ -76,7 +76,10 @@ pub async fn remote_place_vaults(
         if e.is_dir {
             continue;
         }
-        let size = e.size.unwrap_or(0);
+        let size = match e.size {
+            Some(size) => size,
+            None => match store.stat(&e.id).await { Ok(Some(meta)) => meta.size.unwrap_or(0), _ => continue },
+        };
         // 只读头部，载荷一个字节都不碰。
         //
         // 这条路径与浏览用的是同一批头部：解锁时走到这里，多半刚刚才浏览过
@@ -119,7 +122,7 @@ pub async fn remote_place_vaults(
             })
         })
         .collect();
-    vault_reg.register_all(&materials);
+    vault_reg.register_seen(&materials);
     Ok(out)
 }
 
@@ -178,6 +181,8 @@ pub async fn remote_place_open(
         .get(&place_id)
         .ok_or_else(|| CmdError::code("remote_no_such_place"))?;
     let store = Arc::clone(&place.store);
+    let size = if has_complete_pinned_candidate(&reg, &cache, &place_id, &path, size) { size }
+        else if let Some(meta) = store.stat(&path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(size) } else { size };
     let stable_source = PlaceRegistry::place_source(&place);
 
     // 读完整头部（识别窗口 + 按需补读到 header_len），载荷一个字节都不碰。
@@ -193,7 +198,7 @@ pub async fn remote_place_open(
     .await
     .map_err(|e| to_cmd_err(&e))?;
 
-    let parsed = match omy_core::file::peek_header(&header) {
+    let _parsed = match omy_core::file::peek_header(&header) {
         Ok(h) => h,
         Err(_) => {
             // 不是 omy 文件 —— 在远程位置里这是**正常情况而不是错误**。
@@ -208,7 +213,7 @@ pub async fn remote_place_open(
             // `tg:<对话>:<消息>`，里面根本没有扩展名，光靠它每个文件都会被判成
             // application/octet-stream，于是图片视频统统不预览。
             let label = name.clone().unwrap_or_else(|| path.clone());
-            let (kind, mime) = crate::mime::by_extension(&label);
+            let (kind, mime) = crate::mime::by_name(&label, Some(size));
             let rt = tokio::runtime::Handle::current();
             let source = RemoteSource::new_plain(
                 Arc::clone(&store),
@@ -253,20 +258,7 @@ pub async fn remote_place_open(
         }
     };
 
-    let keks: Vec<Kek> = state
-        .with_session(|s| {
-            s.all_for(&parsed.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let opened = if keks.is_empty() {
-        None
-    } else {
-        omy_core::file::open(&header, &keks).ok()
-    };
+    let opened = state.open_file(&header).ok();
 
     let Some(opened) = opened else {
         // 是 omy 但当前密码集打不开——明确告诉前端是「未解锁」，
@@ -294,7 +286,7 @@ pub async fn remote_place_open(
     let plaintext_size = opened.header.plaintext_size;
     let (kind, mime) = match &real_name {
         Some(n) => {
-            let (k, m) = crate::mime::by_extension(n);
+            let (k, m) = crate::mime::by_name(n, Some(plaintext_size));
             (k.to_owned(), m)
         }
         None => (
@@ -438,6 +430,8 @@ pub async fn remote_decrypt_to_local(
         .get(&place_id)
         .ok_or_else(|| CmdError::code("remote_no_such_place"))?;
     let store = Arc::clone(&place.store);
+    let size = if has_complete_pinned_candidate(&reg, &cache, &place_id, &path, size) { size }
+        else if let Some(meta) = store.stat(&path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(size) } else { size };
     let stable_source = PlaceRegistry::place_source(&place);
 
     let header = fetch_full_header(
@@ -450,24 +444,9 @@ pub async fn remote_decrypt_to_local(
     )
     .await
     .map_err(|e| to_cmd_err(&e))?;
-    let parsed =
-        omy_core::file::peek_header(&header).map_err(|_| CmdError::code("not_an_omy_file"))?;
-
-    let keks: Vec<Kek> = state
-        .with_session(|s| {
-            s.all_for(&parsed.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keks.is_empty() {
-        return Err(CmdError::code("locked"));
-    }
-
-    // 先 open 一次做能力判定与取名/大小；真正解密在阻塞线程里再 open 一次
-    // （OpenedFile 不长期持有，与 omystream 每请求重开一致）。
-    let probe = omy_core::file::open(&header, &keks).map_err(|_| CmdError::code("locked"))?;
+    let shared: Shared = Arc::clone(&state);
+    // 先按会话打开做能力判定，阻塞写出前再次认证，锁定后不会继续授予新访问。
+    let probe = shared.open_file(&header).map_err(|_| CmdError::code("locked"))?;
     // 容器（加密文件夹）需要整份索引后解压，无法走单文件流式，本期明确拒绝，
     // 不静默产出一个打不开的东西
     if probe.is_container() {
@@ -506,7 +485,7 @@ pub async fn remote_decrypt_to_local(
                     stable_source.ok_or_else(|| "remote_source_unidentified".to_string())?,
                     server_name.unwrap_or_else(|| path.clone()),
                 );
-        let opened = omy_core::file::open(&header, &keks).map_err(|_| "locked".to_string())?;
+        let opened = shared.open_file(&header).map_err(|_| "locked".to_string())?;
 
         use std::io::Write;
         let _ = std::fs::remove_file(&part_path);
@@ -595,10 +574,13 @@ pub(crate) async fn build_remote_source_with_cache(
     let store = Arc::clone(&place.store);
     let source_ref = PlaceRegistry::place_source(&place)
         .ok_or_else(|| CmdError::code("remote_source_unidentified"))?;
+    // 已有完整永久副本时不先 stat 联网，否则“离线保留”会被新驱动破坏。
+    let pinned = cache.as_ref().is_some_and(|c| c.has_pinned_candidate(&source_ref, &req.path, req.size));
+    let size = if pinned { req.size } else if let Some(meta) = store.stat(&req.path).await.map_err(|e| to_cmd_err(&e))? { meta.size.unwrap_or(req.size) } else { req.size };
     let header = fetch_full_header(
         store.as_ref(),
         &req.path,
-        req.size,
+        size,
         cache.as_ref(),
         &req.place_id,
         Some(&source_ref),
@@ -619,7 +601,7 @@ pub(crate) async fn build_remote_source_with_cache(
         req.place_id.clone(),
         req.path.clone(),
         &header,
-        req.size,
+        size,
         cache.clone(),
         rt.clone(),
     ) {
@@ -628,7 +610,7 @@ pub(crate) async fn build_remote_source_with_cache(
             store,
             req.place_id.clone(),
             req.path.clone(),
-            req.size,
+            size,
             cache,
             rt,
         ),
@@ -679,14 +661,7 @@ pub async fn remote_list_container(
     let header = f.header.clone();
     let shared: Shared = Arc::clone(&state);
     let idx = tauri::async_runtime::spawn_blocking(move || {
-        let h = omy_core::file::peek_header(&header).ok()?;
-        let keks: Vec<omy_core::crypto::Kek> = shared.with_session(|s| {
-            s.all_for(&h.vault_salt)
-                .into_iter()
-                .map(|c| c.kek)
-                .collect()
-        })?;
-        let opened = omy_core::file::open(&header, &keks).ok()?;
+        let opened = shared.open_file(&header).ok()?;
         opened.folder_index().ok()
     })
     .await

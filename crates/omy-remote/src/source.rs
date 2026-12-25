@@ -24,6 +24,28 @@ use crate::cache::{BLOCK_SIZE, BlockCache, FileCacheStat, blocks_for};
 use crate::pinned::PinnedTarget;
 use crate::store::RemoteStore;
 
+/// 长任务怎样报进度、怎样停、被限流时怎样等。
+///
+/// 只要进度的地方可以直接传 `&mut |done: u64| -> bool { … }`，那样被限流就算失败。
+pub trait Progress {
+    /// 累计完成了 `done` 字节。返回 `false` 表示请求中止。
+    fn advance(&mut self, done: u64) -> bool;
+
+    /// 服务端要求暂停请求，还要等 `left`。
+    ///
+    /// 实现方在这里等一小会儿再返回 `true`，之后会反复来问，直到时间到；不想等
+    /// 就返回 `false`。分小段等，才能及时响应取消、更新倒计时。
+    fn limited(&mut self, _left: std::time::Duration) -> bool {
+        false
+    }
+}
+
+impl<F: FnMut(u64) -> bool> Progress for F {
+    fn advance(&mut self, done: u64) -> bool {
+        self(done)
+    }
+}
+
 /// 远程 `.omy` 文件的密文来源。
 pub struct RemoteSource<S: RemoteStore> {
     store: Arc<S>,
@@ -49,6 +71,8 @@ pub struct RemoteSource<S: RemoteStore> {
     /// 新的随机 nonce / 盐，头部字节必然改变，把头部哈希混进键里即可让旧块失效。
     /// 头部本身是密文，参与哈希不会泄露明文信息（文件名也不会进路径）。
     cache_version: String,
+    /// 仅临时块使用的会话世代，不能进入永久文件版本，否则换机无法复用。
+    cache_epoch: String,
     cache: Option<BlockCache>,
     /// 可跨机器重建的完整永久文件目标。测试与不需要永久能力的调用方可不设。
     pinned_target: Option<PinnedTarget>,
@@ -91,6 +115,7 @@ impl<S: RemoteStore> RemoteSource<S> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let cache_epoch = store.cache_namespace();
 
         Ok(Self {
             store,
@@ -101,6 +126,7 @@ impl<S: RemoteStore> RemoteSource<S> {
             header: Some(header),
             header_bytes: header_bytes.to_vec(),
             cache_version,
+            cache_epoch,
             cache,
             pinned_target: None,
             rt,
@@ -150,7 +176,7 @@ impl<S: RemoteStore> RemoteSource<S> {
     /// 使同名文件覆盖更新后不会复用旧密文块（见 `cache_version` 文档）。
     fn cache_key(&self) -> String {
         // 用控制字符分隔，正常 URL/路径里不会出现，避免 id 与版本号粘连
-        format!("{}\u{1}{}", self.id, self.cache_version)
+        format!("{}\u{1}{}{}", self.id, self.cache_version, self.cache_epoch)
     }
 
     /// 为一个**未加密的普通文件**构造来源。
@@ -172,10 +198,8 @@ impl<S: RemoteStore> RemoteSource<S> {
     ///
     /// # 缓存键
     ///
-    /// 普通文件没有头部可以哈希，改用 `id ‖ 总长度`。云端同名文件被覆盖后
-    /// 长度多半会变，旧块随之失效；长度恰好相同的覆盖会命中旧缓存，
-    /// 这是**已知取舍**——为此每次都重下整个文件代价过高，而 omy 文件
-    /// （真正在意完整性的那些）本来就有头部哈希兜底。
+    /// 普通文件没有头部可以哈希，用总长度加存储给的版本。存储也说不清版本时只剩
+    /// 长度，长度恰好相同的覆盖会命中旧缓存——为此每次都重下整个文件代价过高。
     #[must_use]
     pub fn new_plain(
         store: Arc<S>,
@@ -186,10 +210,14 @@ impl<S: RemoteStore> RemoteSource<S> {
         rt: tokio::runtime::Handle,
     ) -> Self {
         let id = id.into();
+        let version = store.content_version(&id).unwrap_or_default();
+        let cache_version = format!("plain{total_size}{version}");
+        let cache_epoch = store.cache_namespace();
         Self {
             store,
             place: place.into(),
-            cache_version: format!("plain{total_size}"),
+            cache_version,
+            cache_epoch,
             id,
             payload_start: 0,
             payload_len: total_size,
@@ -364,6 +392,12 @@ impl<S: RemoteStore> RemoteSource<S> {
         }
     }
 
+    /// 整个文件都缓存下来还要多少字节。
+    #[must_use]
+    pub fn missing_bytes(&self) -> u64 {
+        self.payload_len.saturating_sub(self.cache_stat().cached_bytes)
+    }
+
     /// 把整个文件的密文块都取到本地缓存。
     ///
     /// 「转为永久」之前必须先做这一步：[`RemoteSource::pin`] 只搬运**已经在
@@ -382,13 +416,12 @@ impl<S: RemoteStore> RemoteSource<S> {
     /// 任何一块取失败都立刻返回：半个文件的永久缓存没有意义，
     /// 继续取下去只会让用户等更久才看到同一个失败。
     pub fn prefetch_all(&self) -> CoreResult<u64> {
-        self.prefetch_all_with_progress(&mut |_| true)
+        self.prefetch_all_with_progress(&mut |_: u64| true)
     }
 
     /// 同 [`Self::prefetch_all`]，但能报进度、也能被中止。
     ///
-    /// `on_progress` 每取完一块调用一次，参数是**累计已取字节**；返回
-    /// `false` 表示请求中止，函数随即返回已取到的量。
+    /// 每取完一块报一次**累计已取字节**；对方要求中止时返回已取到的量。
     ///
     /// # 为什么在分片边界判断中止
     ///
@@ -401,18 +434,51 @@ impl<S: RemoteStore> RemoteSource<S> {
     /// 取块失败（网络、限流、分片过期）时返回。
     pub fn prefetch_all_with_progress(
         &self,
-        on_progress: &mut dyn FnMut(u64) -> bool,
+        progress: &mut dyn Progress,
     ) -> CoreResult<u64> {
         let total = self.total_ct_blocks();
         let mut got = 0u64;
         for b in 0..total {
-            let data = self.fetch_block(b)?;
+            let data = self.through_limits(progress, || self.fetch_block(b))?;
             got = got.saturating_add(data.len() as u64);
-            if !on_progress(got) {
+            if !progress.advance(got) {
                 break;
             }
         }
         Ok(got)
+    }
+
+    /// 同 [`Self::read_raw_range`]，但遇到限流时等到能继续为止。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::read_raw_range`]；`progress` 不愿意等时返回限流错误。
+    pub fn read_raw_range_with(
+        &self,
+        offset: u64,
+        len: u64,
+        progress: &mut dyn Progress,
+    ) -> CoreResult<Vec<u8>> {
+        self.through_limits(progress, || self.read_raw_range(offset, len))
+    }
+
+    /// 反复做同一步，直到成功、遇到限流以外的错误，或 `progress` 不愿再等。
+    ///
+    /// 停在原地等，而不是整个任务重来：大文件传到一半重来，等于白传一遍。
+    fn through_limits<T>(
+        &self,
+        progress: &mut dyn Progress,
+        mut step: impl FnMut() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        loop {
+            match step() {
+                Err(e) => match self.store.cooldown() {
+                    Some(left) if progress.limited(left) => {}
+                    _ => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
     }
 
     /// 把完整远端原文件写入用户可见的永久目录。
@@ -421,7 +487,7 @@ impl<S: RemoteStore> RemoteSource<S> {
     /// 完整的半文件。已完整命中时直接返回文件大小，不再访问网络。
     pub fn pin_with_progress(
         &self,
-        on_progress: &mut dyn FnMut(u64) -> bool,
+        progress: &mut dyn Progress,
     ) -> crate::Result<u64> {
         let cache = self
             .cache
@@ -434,7 +500,7 @@ impl<S: RemoteStore> RemoteSource<S> {
                 "这个远程位置没有稳定永久缓存身份",
             ))?;
         if cache.is_pinned_target(target) {
-            let _ = on_progress(target.total_size);
+            let _ = progress.advance(target.total_size);
             return Ok(target.total_size);
         }
 
@@ -446,7 +512,7 @@ impl<S: RemoteStore> RemoteSource<S> {
             while done < target.total_size {
                 let want = (target.total_size - done).min(BLOCK_SIZE);
                 let chunk = self
-                    .read_raw_range(done, want)
+                    .read_raw_range_with(done, want, progress)
                     .map_err(|e| crate::Error::Io(std::io::Error::other(e.to_string())))?;
                 if chunk.len() as u64 != want {
                     return Err(crate::Error::Io(std::io::Error::other(
@@ -455,7 +521,7 @@ impl<S: RemoteStore> RemoteSource<S> {
                 }
                 out.write_all(&chunk)?;
                 done = done.saturating_add(chunk.len() as u64);
-                if !on_progress(done) {
+                if !progress.advance(done) {
                     return Err(crate::Error::Unsupported("永久缓存任务已取消"));
                 }
             }
@@ -474,7 +540,7 @@ impl<S: RemoteStore> RemoteSource<S> {
 
     /// 把完整远端原文件写入永久目录。
     pub fn pin(&self) -> crate::Result<u64> {
-        self.pin_with_progress(&mut |_| true)
+        self.pin_with_progress(&mut |_: u64| true)
     }
 
     /// 取消永久保留并删除完整原文件。临时分块缓存保持不动。
@@ -660,6 +726,8 @@ mod tests {
     struct FakeStore {
         data: Vec<u8>,
         calls: Mutex<Vec<(u64, u64)>>,
+        /// 第几次请求起被限流，以及还要被问几次才恢复。
+        limit: Mutex<Option<(usize, u32)>>,
     }
 
     impl FakeStore {
@@ -667,6 +735,7 @@ mod tests {
             Self {
                 data,
                 calls: Mutex::new(Vec::new()),
+                limit: Mutex::new(None),
             }
         }
         fn call_count(&self) -> usize {
@@ -684,9 +753,21 @@ mod tests {
         async fn list(&self, _dir_id: &str) -> RemoteResult<Vec<Entry>> {
             Ok(Vec::new())
         }
+        fn cooldown(&self) -> Option<std::time::Duration> {
+            let mut limit = self.limit.lock().expect("限流");
+            let (at, left) = (*limit)?;
+            if self.call_count() < at {
+                return None;
+            }
+            *limit = left.checked_sub(1).map(|n| (at, n));
+            Some(std::time::Duration::from_secs(u64::from(left)))
+        }
         async fn read_range(&self, _id: &str, offset: u64, len: u64) -> RemoteResult<Vec<u8>> {
             if let Ok(mut c) = self.calls.lock() {
                 c.push((offset, len));
+            }
+            if self.limit.lock().expect("限流").is_some_and(|(at, _)| self.call_count() >= at) {
+                return Err(crate::Error::RateLimited);
             }
             let s = usize::try_from(offset).unwrap_or(usize::MAX);
             let e = usize::try_from(offset.saturating_add(len)).unwrap_or(usize::MAX);
@@ -763,6 +844,51 @@ mod tests {
             assert_eq!(got, want, "区间 ({off},{len}) 不符");
         }
         assert!(src.is_remote(), "远程来源必须自报为远程");
+    }
+
+    /// 被限流时停在原地等，时间到了接着取；只关心进度的调用方照旧立刻失败。
+    ///
+    /// 不这样会怎样：一次限流让整批任务一个接一个失败，用户要等限制过去再逐个
+    /// 重试；而从头重来的话，已经下好的部分又要再下一遍。
+    #[test]
+    fn a_rate_limited_transfer_waits_and_resumes_in_place() {
+        struct Patient(Vec<u64>, Vec<u64>);
+        impl Progress for Patient {
+            fn advance(&mut self, done: u64) -> bool {
+                self.0.push(done);
+                true
+            }
+            fn limited(&mut self, left: std::time::Duration) -> bool {
+                self.1.push(left.as_secs());
+                true
+            }
+        }
+        let data: Vec<u8> = (0..BLOCK_SIZE * 3).map(|i| (i % 251) as u8).collect();
+        let runtime = rt();
+        let make = || {
+            let store = Arc::new(FakeStore::new(data.clone()));
+            *store.limit.lock().expect("限流") = Some((2, 2));
+            let source = RemoteSource::new_plain(
+                Arc::clone(&store),
+                "test",
+                "/a.bin",
+                data.len() as u64,
+                None,
+                runtime.handle().clone(),
+            );
+            (store, source)
+        };
+        let (store, source) = make();
+        let mut patient = Patient(Vec::new(), Vec::new());
+        let got = source.prefetch_all_with_progress(&mut patient).expect("等过去就该成功");
+        assert_eq!(got, data.len() as u64);
+        assert_eq!(patient.0, [BLOCK_SIZE, BLOCK_SIZE * 2, BLOCK_SIZE * 3], "不能从头再来");
+        assert_eq!(patient.1, [2, 1, 0], "倒计时要一路报出去");
+        let offsets: Vec<u64> = store.calls.lock().expect("记录").iter().map(|c| c.0).collect();
+        assert_eq!(offsets.iter().filter(|o| **o == 0).count(), 1, "第一块只取一次");
+
+        let (_store, source) = make();
+        assert!(source.prefetch_all_with_progress(&mut |_: u64| true).is_err());
     }
 
     /// 远程复制读取的是完整原始对象，必须包含扩展头部，且跨头部边界不重不漏。

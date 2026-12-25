@@ -108,6 +108,10 @@ pub struct SearchHit {
     // 一条视频说明也可能含链接，不能因主媒体是视频就漏掉 link 条件。
     #[serde(skip)]
     pub has_link: bool,
+    /// 「某某加入了群组」这类系统消息。它们没有内容可看，也不能转发，混进一批里
+    /// Telegram 会拒绝整批，所以任何条件都不算命中。
+    #[serde(skip)]
+    pub service: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +119,9 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     pub cursor: Option<String>,
     pub scanned: u64,
+    /// 文字条件交给了 Telegram 去搜。它按词匹配，只写了词的一部分时搜不到，
+    /// 界面不能说成「已经全部找过」。
+    pub text_by_server: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +219,7 @@ impl Query {
     }
 
     pub fn matches(&self, hit: &SearchHit) -> bool {
-        evaluate(self.r#match, &self.conditions, hit)
+        !hit.service && evaluate(self.r#match, &self.conditions, hit)
     }
 
     // 只能下推整棵树必需的根条件；OR 或子组条件被下推会漏掉其他分支的命中。
@@ -386,6 +393,7 @@ impl<'a> PageScan<'a> {
     }
     pub fn finish(self, exhausted: bool) -> Result<SearchPage> {
         Ok(SearchPage {
+            text_by_server: self.query.plan().text.is_some(),
             hits: self.hits,
             scanned: self.cursor.scanned,
             cursor: if exhausted || self.exhausted {
@@ -412,8 +420,34 @@ mod tests {
             thumb_token: None,
             thumb: None,
             has_link: false,
+            service: false,
         }
     }
+
+    /// 系统消息不算命中，取反条件和空条件也一样。
+    ///
+    /// 不这样会怎样：全选转发一个群时混进「某某加入了群组」，Telegram 拒绝整批
+    /// 100 条，后面的批次也跟着停掉。
+    #[test]
+    fn service_messages_never_match() {
+        let not_photo = query(vec![Condition::Media { types: vec![MediaKind::Photo], negate: true }]);
+        assert!(not_photo.matches(&hit()));
+        assert!(!not_photo.matches(&SearchHit { service: true, ..hit() }));
+    }
+
+    /// 文字条件由服务端搜时要如实说。
+    ///
+    /// 不这样会怎样：搜「报」找不到「周报」，界面却写着已经找到开头，用户以为没有。
+    #[test]
+    fn server_side_text_search_is_reported() {
+        let page = |q: &Query| {
+            let cursor = Cursor::start(1, q, None).unwrap();
+            PageScan::new(q, cursor, 10).finish(true).unwrap().text_by_server
+        };
+        assert!(page(&query(vec![Condition::Text { text: String::from("报"), negate: false }])));
+        assert!(!page(&query(vec![Condition::Media { types: vec![MediaKind::Photo], negate: false }])));
+    }
+
     fn query(nodes: Vec<Condition>) -> Query {
         Query {
             r#match: Match::All,

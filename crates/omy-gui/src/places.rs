@@ -89,6 +89,8 @@ pub struct PlaceInfo {
 #[derive(Default)]
 pub struct PlaceRegistry {
     places: Mutex<HashMap<String, Arc<Place>>>,
+    /// 飞书在共享注册函数里即时落盘；整体保存不能把其它进程新加的位置冲掉。
+    removed_feishu: Mutex<std::collections::HashSet<String>>,
     /// 注册顺序，用于让列表顺序稳定。
     ///
     /// HashMap 的遍历顺序每次都不同，直接用它会让侧栏的位置顺序乱跳。
@@ -105,6 +107,13 @@ pub struct PlaceRegistry {
     /// 依赖当下的内存与磁盘状态，而那两者都可能刚好为空；
     /// 单调递增则不依赖任何外部事实。
     next_seq: Mutex<usize>,
+    /// 配置里存着密码、但这次运行还没能打开的位置。
+    ///
+    /// 系统钥匙串暂时锁着时就是这样。保存时要把原来的信封原样留着，否则随便改个
+    /// 别的位置，这些密码就被写成空，再也找不回来。
+    unopened: Mutex<std::collections::HashSet<String>>,
+    /// 建连排队，见 [`crate::connect_gate`]。
+    pub connecting: crate::connect_gate::ConnectGate,
 }
 
 impl PlaceRegistry {
@@ -198,6 +207,15 @@ impl PlaceRegistry {
         Ok(id)
     }
 
+    /// 飞书已授权位置或冷启动占位共用同一接入点，保留共享注册分配的 id。
+    pub fn add_feishu_with_id(&self, saved: &omy_config::SavedPlace, store: omy_remote::feishu::FeishuStore) -> omy_remote::Result<()> {
+        let place = Arc::new(Place { id:saved.id.clone(), name:saved.name.clone(), kind:"feishu".into(), connected_proxy:None, user_id:None, store:Arc::new(store.into()) });
+        let (Ok(mut m),Ok(mut o))=(self.places.lock(),self.order.lock()) else { return Err(omy_remote::Error::Protocol("注册表锁失效".into())); };
+        if let Ok(mut removed) = self.removed_feishu.lock() { removed.remove(&saved.id); }
+        if m.insert(saved.id.clone(),place).is_none() { o.push(saved.id.clone()); }
+        Ok(())
+    }
+
     /// 添加一个 Telegram 位置，返回其 id。
     ///
     /// `store` 由调用方建好（它需要一个已连接的客户端，而建连要走网络、
@@ -233,34 +251,6 @@ impl PlaceRegistry {
         m.insert(id.clone(), place);
         o.push(id.clone());
         Ok(id)
-    }
-
-    /// 用**指定的 id** 添加一个 Telegram 位置。
-    ///
-    /// 给「把未连接的占位换成真连接」用：必须保住原来那个 id，
-    /// 否则前端手里的 id 会失效，表现是刚点进去就报「找不到该远程位置」——
-    /// 而位置明明就在那儿。
-    pub fn add_telegram_with_id(
-        &self,
-        id: String,
-        name: String,
-        store: TelegramStore,
-        connected_proxy: Option<String>,
-        user_id: Option<i64>,
-    ) {
-        let store = Arc::new(PlaceStore::from(store));
-        let place = Arc::new(Place {
-            id: id.clone(),
-            name,
-            kind: String::from(store.kind()),
-            connected_proxy,
-            user_id,
-            store,
-        });
-        if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock())
-            && m.insert(id.clone(), place).is_none() {
-                o.push(id);
-            }
     }
 
     /// 已注册的**全部** Telegram 位置 id，按注册顺序。
@@ -370,6 +360,7 @@ impl PlaceRegistry {
                 let c = w.config();
                 omy_remote::virtuals::SourceRef::webdav(c.base_url.clone(), c.username.clone())
             }),
+            "feishu" => p.store.as_feishu().map(|s| omy_remote::virtuals::SourceRef::feishu(s.config().identity.clone().into())),
             _ => None,
         }
     }
@@ -444,6 +435,8 @@ impl PlaceRegistry {
     /// 移除一个位置。
     pub fn remove(&self, id: &str) {
         if let Ok(mut m) = self.places.lock() {
+            if m.get(id).is_some_and(|p| p.kind == "feishu")
+                && let Ok(mut removed) = self.removed_feishu.lock() { removed.insert(id.to_owned()); }
             m.remove(id);
         }
         if let Ok(mut o) = self.order.lock() {
@@ -543,14 +536,136 @@ impl PlaceRegistry {
             Self::assemble_saved_places(&m, &o, key.as_ref())
         };
 
-        // 位置注册表是 GUI 进程内位置的权威视图；写它时进共享跨进程锁，
-        // 让这次「读-改-写」与 CLI `mutate_places`、`config_set` 串行，
-        // 不会出现两个进程各读一份再各自整体回写、互相冲掉数组。
-        omy_config::Config::update(|fresh| {
-            fresh.remote.places = saved.clone();
+        // 飞书注册已单独原子保存。这里保留磁盘最新飞书记录，仅删除本进程明确移除的 id；
+        // 否则 GUI 旧快照会覆盖 CLI 新授权的位置，跨进程锁本身不能解决旧数组回写。
+        let mut removed = self.removed_feishu.lock().map_err(|_| "注册表锁失效".to_owned())?;
+        let unopened = self.unopened.lock().map_err(|_| "注册表锁失效".to_owned())?.clone();
+        let result = omy_config::Config::update(|fresh| {
+            let mut saved = saved;
+            Self::keep_secrets(&fresh.remote.places, &mut saved, &unopened, key.is_some());
+            fresh.remote.places = Self::preserve_latest_feishu(&fresh.remote.places, &saved, &removed);
             Ok::<(), omy_config::Error>(())
+        }).map_err(|e| e.to_string());
+        if result.is_ok() { removed.clear(); }
+        result
+    }
+
+    /// 封不出新信封的密码，保留配置里原来那份。
+    ///
+    /// `can_seal` 为 `false` 时所有密码都封不了，连这次已经打开的也一样。
+    fn keep_secrets(
+        fresh: &[omy_config::SavedPlace],
+        saved: &mut [omy_config::SavedPlace],
+        unopened: &std::collections::HashSet<String>,
+        can_seal: bool,
+    ) {
+        for p in saved.iter_mut().filter(|p| p.kind == "webdav" && p.secret.is_none()) {
+            if (!can_seal || unopened.contains(&p.id))
+                && let Some(old) = fresh.iter().find(|o| o.id == p.id)
+            {
+                p.secret.clone_from(&old.secret);
+            }
+        }
+    }
+
+    /// 启动时没能打开的密码，用到这个位置时再试一次。
+    ///
+    /// 登录系统后自动启动时，钥匙串往往还锁着。只在启动时试一次的话，这个位置要到
+    /// 下次重启才连得上。
+    pub fn retry_password(&self, id: &str) {
+        if !self.unopened.lock().is_ok_and(|s| s.contains(id)) {
+            return;
+        }
+        if let Ok(cfg) = omy_config::Config::load()
+            && let Some(sp) = cfg.remote.places.iter().find(|p| p.id == id)
+        {
+            self.restore_webdav(sp, Self::protect_key().as_ref());
+        }
+    }
+
+    /// 这个位置存着密码但还没打开。
+    #[must_use]
+    pub fn password_unopened(&self, id: &str) -> bool {
+        self.unopened.lock().is_ok_and(|s| s.contains(id))
+    }
+
+    fn apply_webdav_edit(
+        sp: &mut omy_config::SavedPlace,
+        edit: omy_remote::placebook::WebdavEdit,
+        key: Option<&omy_secret::ProtectKey>,
+    ) -> crate::commands::CmdResult<WebDavStore> {
+        use crate::commands::CmdError;
+        use omy_remote::placebook::EditError;
+        let cfg = omy_remote::placebook::edit_webdav(sp, edit, key).map_err(|e| CmdError::code(match e {
+            EditError::NotWebdav => "remote_unsupported",
+            EditError::PasswordNeeded => "remote_password_needed",
+        }))?;
+        WebDavStore::new(cfg).map_err(|e| crate::place_cmds::to_cmd_err(&e))
+    }
+
+    /// 这次修改要不要先连一次。要的话返回按新设置建好的客户端，配置不动。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::edit_webdav`]。
+    pub fn webdav_edit_to_probe(id: &str, edit: omy_remote::placebook::WebdavEdit) -> crate::commands::CmdResult<Option<WebDavStore>> {
+        let saved = omy_config::Config::load().unwrap_or_default().remote.places;
+        let before = saved.into_iter().find(|p| p.id == id).ok_or_else(|| crate::commands::CmdError::code("remote_no_such_place"))?;
+        let mut after = before.clone();
+        let store = Self::apply_webdav_edit(&mut after, edit, Self::protect_key().as_ref())?;
+        Ok(omy_remote::placebook::connection_changed(&before, &after).then_some(store))
+    }
+
+    /// 修改一个 WebDAV 位置并落盘。规则在 [`omy_remote::placebook::edit_webdav`]，
+    /// 命令行用的是同一份。
+    ///
+    /// # Errors
+    ///
+    /// 位置不存在、地址不合法、换了服务器却没重新输入密码、写配置失败时返回，
+    /// 这时位置保持原样。
+    pub fn edit_webdav(&self, id: &str, edit: omy_remote::placebook::WebdavEdit) -> crate::commands::CmdResult<()> {
+        use crate::commands::CmdError;
+        let key = Self::protect_key();
+        let mut edit = Some(edit);
+        let mut outcome = Err(CmdError::code("remote_no_such_place"));
+        omy_config::Config::update(|fresh| {
+            let Some(sp) = fresh.remote.places.iter_mut().find(|p| p.id == id) else {
+                return Ok::<(), omy_config::Error>(());
+            };
+            let mut next = sp.clone();
+            let new_password = edit.as_ref().is_some_and(|e| e.password.is_some());
+            outcome = Self::apply_webdav_edit(&mut next, edit.take().unwrap_or_default(), key.as_ref());
+            if outcome.is_ok() {
+                *sp = next;
+                if new_password && let Ok(mut unopened) = self.unopened.lock() {
+                    unopened.remove(id);
+                }
+            }
+            Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| CmdError::with("config_write_failed", serde_json::json!({ "detail": e.to_string() })))?;
+        let store = outcome?;
+        let name = omy_config::Config::load()
+            .ok()
+            .and_then(|c| c.remote.places.into_iter().find(|p| p.id == id))
+            .map(|p| p.name);
+        let Ok(mut m) = self.places.lock() else { return Err(CmdError::code("remote_failed")) };
+        let old = m.get(id).cloned().ok_or_else(|| CmdError::code("remote_no_such_place"))?;
+        m.insert(id.to_owned(), Arc::new(Place {
+            id: old.id.clone(),
+            name: name.unwrap_or_else(|| old.name.clone()),
+            kind: old.kind.clone(),
+            connected_proxy: None,
+            user_id: None,
+            store: Arc::new(PlaceStore::from(store)),
+        }));
+        Ok(())
+    }
+
+    fn preserve_latest_feishu(fresh: &[omy_config::SavedPlace], snapshot: &[omy_config::SavedPlace], removed: &std::collections::HashSet<String>) -> Vec<omy_config::SavedPlace> {
+        let mut saved: Vec<_> = snapshot.iter().filter(|p| p.kind != "feishu").cloned().collect();
+        saved.extend(fresh.iter().filter(|p| p.kind == "feishu" && !removed.contains(&p.id)).cloned());
+        saved
     }
 
     /// 把注册表里的全部位置组装成可持久化的记录。**纯逻辑，不碰磁盘。**
@@ -596,6 +711,10 @@ impl PlaceRegistry {
             .map(|(p, c)| webdav_to_saved(p.id.as_str(), p.name.as_str(), c, key))
             .collect();
         saved.extend(webdav_saved);
+        saved.extend(o.iter().filter_map(|id| m.get(id)).filter_map(|p| p.store.as_feishu().map(|s| omy_config::SavedPlace {
+            id:p.id.clone(), name:p.name.clone(), kind:"feishu".into(), url:String::new(), username:String::new(), vendor:String::new(), writable:s.config().writable,
+            secret:None, user_id:None, feishu:Some(s.config().identity.clone().into()),
+        })));
         saved
     }
 
@@ -641,8 +760,62 @@ impl PlaceRegistry {
                 secret: None,
                 // 账号 user id：登录去重的判据，公开数字 id、可明文存
                 user_id: p.user_id,
+                feishu: None,
             })
             .collect()
+    }
+
+    /// 恢复成一个**未连接**的 Telegram 占位，返回是否成功。
+    pub fn restore_telegram(&self, sp: &omy_config::SavedPlace) -> bool {
+        let place = Arc::new(Place {
+            id: sp.id.clone(),
+            name: sp.name.clone(),
+            kind: sp.kind.clone(),
+            // 位置不再持有代理；旧配置里的 URL 仅作迁移遗留，直接忽略。
+            connected_proxy: None,
+            // 从配置带回 user id：老配置没有这个字段时为 None（见
+            // SavedPlace.user_id 的 serde default），重启后判重就少了
+            // 这一个账号，等它下次连接再补上
+            user_id: sp.user_id,
+            store: Arc::new(PlaceStore::from(TelegramStore::new())),
+        });
+        self.put(place)
+    }
+
+    /// 恢复一个 WebDAV 位置，返回存着的密码是不是没能打开；不是 WebDAV 或地址坏了
+    /// 时返回 `None`。
+    ///
+    /// 打不开密码的位置照样恢复，只是没有密码，并记进 `unopened`。
+    fn restore_webdav(&self, sp: &omy_config::SavedPlace, key: Option<&omy_secret::ProtectKey>) -> Option<bool> {
+        // 信封解析与密码解密在 placebook（与 CLI 同一份）
+        let (cfg, unopened) = saved_to_webdav(sp, key)?;
+        let store = WebDavStore::new(cfg).ok()?;
+        if let Ok(mut set) = self.unopened.lock() {
+            if unopened {
+                set.insert(sp.id.clone());
+            } else {
+                set.remove(&sp.id);
+            }
+        }
+        self.put(Arc::new(Place {
+            id: sp.id.clone(),
+            name: sp.name.clone(),
+            kind: sp.kind.clone(),
+            connected_proxy: None,
+            user_id: None, // WebDAV 无账号 user id
+            store: Arc::new(PlaceStore::from(store)),
+        }))
+        .then_some(unopened)
+    }
+
+    /// 按位置自己的 id 放进注册表。保留原 id：前端可能存了「上次打开的位置」。
+    fn put(&self, place: Arc<Place>) -> bool {
+        let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) else { return false };
+        let id = place.id.clone();
+        if m.insert(id.clone(), place).is_none() {
+            o.push(id);
+        }
+        true
     }
 
     /// 从配置恢复已保存的位置。
@@ -656,7 +829,7 @@ impl PlaceRegistry {
         //
         // 不推的话，这次运行发出的第一个 id 会从 1 开始，直接撞上恢复出来的
         // p1——而 p1 的 session 文件就在磁盘上，新账号会读到别人的登录态。
-        for sp in &cfg.places {
+        for sp in cfg.places.iter().chain(&cfg.detached) {
             if let Some(n) = Self::seq_of(&sp.id) {
                 self.bump_seq_to(n);
             }
@@ -669,63 +842,27 @@ impl PlaceRegistry {
         let mut need_login = 0usize;
 
         for sp in &cfg.places {
+            if sp.kind == "feishu" {
+                if let Some(path) = omy_config::config_path()
+                    && let Ok(store) = omy_remote::feishu::register::store(sp, &path)
+                    && self.add_feishu_with_id(sp, store).is_ok() { total += 1; }
+                continue;
+            }
             // Telegram 恢复成一个**未连接**的占位。
             //
             // 不在这里建连：建连要走网络，可能超时几十秒，而 restore 跑在
             // 应用启动路径上——放这儿会让整个界面卡在启动那一刻，
             // 而用户看不出是在等网络。真正的连接推迟到用户点开它时。
             if sp.kind == "telegram" {
-                let place = Arc::new(Place {
-                    id: sp.id.clone(),
-                    name: sp.name.clone(),
-                    kind: sp.kind.clone(),
-                    // 位置不再持有代理；旧配置里的 URL 仅作迁移遗留，直接忽略。
-                    connected_proxy: None,
-                    // 从配置带回 user id：老配置没有这个字段时为 None（见
-                    // SavedPlace.user_id 的 serde default），重启后判重就少了
-                    // 这一个账号，等它下次连接再补上
-                    user_id: sp.user_id,
-                    store: Arc::new(PlaceStore::from(TelegramStore::new())),
-                });
-                if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) {
-                    if m.insert(sp.id.clone(), place).is_none() {
-                        o.push(sp.id.clone());
-                    }
-                    total += 1;
-                }
+                total += usize::from(self.restore_telegram(sp));
                 continue;
             }
 
-            // 信封解析与密码解密在 placebook（与 CLI 同一份）。解不开的位置
-            // 照样恢复，只是没有密码；有密文却解不开要单独计数——那与
-            // 「本来就是匿名位置」完全不同，界面给的提示也不同。
-            let Some((wcfg, need_relogin)) = saved_to_webdav(sp, key.as_ref()) else {
-                continue;
-            };
-            if need_relogin {
-                need_login += 1;
-            }
-
-            let Ok(store) = WebDavStore::new(wcfg) else {
-                // URL 坏了就跳过这一条，不要让整个恢复流程失败——
-                // 其余位置还是好的
-                continue;
-            };
-            let place = Arc::new(Place {
-                id: sp.id.clone(),
-                name: sp.name.clone(),
-                kind: sp.kind.clone(),
-                connected_proxy: None,
-                user_id: None, // WebDAV 无账号 user id
-                store: Arc::new(PlaceStore::from(store)),
-            });
-            if let (Ok(mut m), Ok(mut o)) = (self.places.lock(), self.order.lock()) {
-                // 恢复时保留原 id：前端可能存了「上次打开的位置」
-                if m.insert(sp.id.clone(), place).is_none() {
-                    o.push(sp.id.clone());
-                }
-                total += 1;
-            }
+            // 有密文却解不开要单独计数——那与「本来就是匿名位置」完全不同，
+            // 界面给的提示也不同。
+            let Some(need_relogin) = self.restore_webdav(sp, key.as_ref()) else { continue };
+            total += 1;
+            need_login += usize::from(need_relogin);
         }
         (total, need_login)
     }
@@ -734,6 +871,18 @@ impl PlaceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不这样会怎样：GUI 旧快照抹掉 CLI 新授权的位置，或把 CLI 已移除的位置重新加回。
+    #[test]
+    fn saving_gui_keeps_latest_feishu_and_applies_explicit_removal() {
+        let p = |id: &str| omy_config::SavedPlace { id:id.into(),name:id.into(),kind:"feishu".into(),url:String::new(),username:String::new(),vendor:String::new(),writable:false,secret:None,user_id:None,feishu:Some(omy_config::FeishuPlace {app_id:"cli_test".into(),account_id:"account-test".into(),root_folder:id.into()}) };
+        let fresh = vec![p("kept"),p("new")];
+        let old = vec![p("kept"),p("deleted-elsewhere")];
+        let merged = PlaceRegistry::preserve_latest_feishu(&fresh,&old,&std::collections::HashSet::new());
+        assert_eq!(merged,fresh,"最新注册和其它进程移除必须保留");
+        let removed = std::collections::HashSet::from(["kept".to_owned()]);
+        assert_eq!(PlaceRegistry::preserve_latest_feishu(&fresh,&old,&removed),vec![p("new")],"明确移除不能在保存时复活");
+    }
 
     fn cfg(writable: bool) -> WebDavConfig {
         WebDavConfig {
@@ -855,6 +1004,30 @@ mod tests {
         }
     }
 
+    /// 打不开的密码，之后保存别的东西时要原样留着；用户清掉的才真的清掉。
+    ///
+    /// 不这样会怎样：开机自启时钥匙串还锁着，随后改一下别的位置，所有网盘密码就被
+    /// 写成空，以后钥匙串打开了也找不回来。
+    #[test]
+    fn unopened_passwords_survive_a_save() {
+        let sealed = Some(toml::Value::String(String::from("信封")));
+        let place = |id: &str, secret: Option<toml::Value>| omy_config::SavedPlace {
+            secret,
+            ..webdav_to_saved(id, "NAS", &cfg(true), None)
+        };
+        let fresh = [place("p1", sealed.clone()), place("p2", sealed.clone())];
+        let unopened = std::collections::HashSet::from([String::from("p1")]);
+
+        let mut saved = [place("p1", None), place("p2", None)];
+        PlaceRegistry::keep_secrets(&fresh, &mut saved, &unopened, true);
+        assert_eq!(saved[0].secret, sealed);
+        assert_eq!(saved[1].secret, None, "能封却是空的，说明本来就不要密码");
+
+        let mut saved = [place("p1", None), place("p2", None)];
+        PlaceRegistry::keep_secrets(&fresh, &mut saved, &unopened, false);
+        assert_eq!(saved[1].secret, sealed, "这会儿封不了，打开过的也得留着");
+    }
+
     /// 解不开密码时，位置照样要恢复出来，只是没有密码。
     ///
     /// 不这样会怎样：用户换了机器或清了钥匙串，打开应用发现远程位置
@@ -878,6 +1051,7 @@ mod tests {
                 })
                 .ok(),
                 user_id: None,
+            feishu: None,
             }],
             ..omy_config::Remote::default()
         };
@@ -907,6 +1081,7 @@ mod tests {
             writable: false,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![
@@ -943,6 +1118,7 @@ mod tests {
             writable: true,
             secret: toml::Value::try_from(env).ok(),
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![sp],
@@ -1127,6 +1303,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: Some(42),
+            feishu: None,
         });
         let r = PlaceRegistry::new();
         r.restore(&remote);
@@ -1159,6 +1336,7 @@ mod tests {
             writable: true,
             secret: None,
             user_id: None,
+            feishu: None,
         };
         let remote = omy_config::Remote {
             places: vec![mk("p1", "甲"), mk("p2", "乙"), mk("p3", "丙")],

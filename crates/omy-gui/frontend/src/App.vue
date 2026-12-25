@@ -76,6 +76,7 @@ import {
   openWithSystem,
   enterContainer,
   enterContainerDir,
+  canRename,
   clearRetry,
   manageKey,
   generateRecovery,
@@ -116,6 +117,9 @@ import PlaceBrowser from './components/PlaceBrowser.vue';
 import TransferScreen from './components/TransferScreen.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import NewRemoteDialog from './components/NewRemoteDialog.vue';
+import FeishuLoginDialog from './components/FeishuLoginDialog.vue';
+import FeishuPermissionDialog from './components/FeishuPermissionDialog.vue';
+import { permissionDialog } from './feishu-permissions';
 import RemotePlaceDialog from './components/RemotePlaceDialog.vue';
 import TgEncryptDialog from './components/TgEncryptDialog.vue';
 import TgUnlockDialog from './components/TgUnlockDialog.vue';
@@ -126,8 +130,9 @@ import TelegramCacheAllDialog from './components/TelegramCacheAllDialog.vue';
 import TelegramAdvancedSearchDialog from './components/TelegramAdvancedSearchDialog.vue';
 import TelegramLoginDialog from './components/TelegramLoginDialog.vue';
 import PasswordManagerDialog from './components/PasswordManagerDialog.vue';
-import type { PasswordManagerCredential, PasswordManagerStatus } from './types';
+import type { ExternalConflict, PasswordManagerCredential, PasswordManagerStatus } from './types';
 import AskDialog from './components/AskDialog.vue';
+import ExternalConflictDialog from './components/ExternalConflictDialog.vue';
 import { askConfirm, askText } from './ask';
 import { initAutoLock, configureAutoLock } from './autolock';
 import { registerMobileBack, dispatchBack, type BackSource } from './mobile-platform';
@@ -141,6 +146,14 @@ const showNewRemote = ref(false);
 const showAddPlace = ref(false);
 /** Telegram 登录对话框是否打开。 */
 const showTelegramLogin = ref(false);
+const showFeishuLogin = ref(false);
+const reauthorizeFeishu = ref<string | undefined>();
+function onFeishuReauthorize(placeId: string) { permissionDialog.value = null; reauthorizeFeishu.value = placeId; showFeishuLogin.value = true; }
+async function onFeishuDone(id: string) {
+  showFeishuLogin.value = false;
+  await afterPlaceAdded(id);
+  state.placeBrowserOpen = true;
+}
 
 /** 扫码登录结束。
  *
@@ -203,13 +216,30 @@ async function onPlaceAdded(id) {
   await afterPlaceAdded(id);
 }
 
+/** 改完 WebDAV 位置。正在浏览它时重新载入，用的是新地址和新密码。 */
+async function onPlaceEdited() {
+  const id = state.editPlaceFor;
+  state.editPlaceFor = null;
+  await reloadRemotePlaces();
+  setNotice(i18n.t('rplace.edited'));
+  if (id && state.remotePlace === id) await openPlaceBrowserAt(id);
+}
+
+/** 移除过的 Telegram 账号加回来了，直接进去。 */
+async function onTelegramReattached(id: string) {
+  showNewRemote.value = false;
+  state.placeBrowserOpen = true;
+  await afterPlaceAdded(id);
+}
+
 /** 统一新建入口选中一种位置类型后，进入对应的既有流程。 */
-async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'virtual') {
+async function onNewRemotePick(kind: 'webdav' | 'telegram' | 'feishu' | 'virtual') {
   showNewRemote.value = false;
   if (kind === 'webdav') {
     showAddPlace.value = true;
     return;
   }
+  if (kind === 'feishu') { reauthorizeFeishu.value = undefined; showFeishuLogin.value = true; return; }
   if (kind === 'telegram') {
     showTelegramLogin.value = true;
     return;
@@ -382,7 +412,7 @@ async function onOpenPlace(f) {
       ? i18n.t('rplace.open_failed')
       : i18n.t('rplace.err_locked');
   } catch (e) {
-    state.error = i18n.te(api.errCode(e), 'rplace.open_failed');
+    state.error = i18n.te(api.errCode(e), i18n.t('rplace.open_failed'));
   }
 }
 
@@ -964,13 +994,7 @@ async function onCtxPick(key) {
       };
       break;
     case 'rename':
-      // 用真名做初始值：加密文件在磁盘上叫一串十六进制，
-      // 拿那个当初始值等于让用户从头输
-      nameDlg.value = {
-        mode: 'rename',
-        initial: entry.real_name || entry.name,
-        path: entry.path,
-      };
+      nameDlg.value = { mode: 'rename', initial: entry.name, path: entry.path };
       break;
     case 'newfolder':
       nameDlg.value = { mode: 'newfolder', initial: '', path: '' };
@@ -1074,6 +1098,7 @@ async function onPick() {
 }
 
 async function doLock() {
+  permissionDialog.value = null;
   closeDecryptedViews();
   // 断开远端由**后端**的 lock 负责，这里不再重复调用。
   // 早先版本在这里调 disconnectRemote()，实测发现绕过这段前端代码
@@ -1089,6 +1114,7 @@ async function onSessionLocked() {
 
 /** 关掉所有显示解密内容的浮层。锁定的两条路径（主动 / 后端事件）都要走这里。 */
 function closeDecryptedViews() {
+  permissionDialog.value = null;
   previewEntry.value = null;
   remotePreview.value = null;
   // 明文预览也要关：后端 lock 会清空 token 表，
@@ -1105,6 +1131,14 @@ function closeDecryptedViews() {
   keyTarget.value = null;
   recoveryDlg.value = null;
   showUnlock.value = false;
+  showPasswordManager.value = false;
+  passwordManagerEntries.value = [];
+  encryptCredential.value = null;
+  // 加密框里是刚输的新密码，而且锁定会清空选择，它也没有可加密的对象了
+  showEncrypt.value = false;
+  showRestore.value = false;
+  nameDlg.value = null;
+  pendingOpen.value = null;
 }
 
 /** 从设备面板发起连接。 */
@@ -1214,7 +1248,9 @@ function onAndroidBack(source: BackSource = 'back') {
   if (plainPreview.value) { plainPreview.value = null; return true; }
   if (citemPreview.value) { citemPreview.value = null; return true; }
   if (showTelegramLogin.value) { showTelegramLogin.value = false; return true; }
+  if (showFeishuLogin.value) { showFeishuLogin.value = false; return true; }
   if (showAddPlace.value) { showAddPlace.value = false; return true; }
+  if (state.editPlaceFor) { state.editPlaceFor = null; return true; }
   if (showNewRemote.value) { showNewRemote.value = false; return true; }
   if (showDevices.value) { void onDevicePanelClose(); return true; }
   if (showPasswordManager.value) { void closePasswordManager(); return true; }
@@ -1311,9 +1347,9 @@ function onListKey(e: KeyboardEvent) {
   } else if (k === 'Delete') {
     e.preventDefault();
     void deleteSelection(e.shiftKey || !trashSupported);
-  } else if (k === 'F2' && state.selected.length === 1 && !current.is_encrypted_dir && !current.in_container) {
+  } else if (k === 'F2' && state.selected.length === 1 && canRename(current)) {
     e.preventDefault();
-    nameDlg.value = { mode: 'rename', initial: current.real_name || current.name, path: current.path };
+    nameDlg.value = { mode: 'rename', initial: current.name, path: current.path };
   }
 }
 
@@ -1356,10 +1392,34 @@ async function onVisible() {
     await loadStorageAccess();
     if (state.storage.granted !== before) await loadPlaces();
   }
-  // 外部编辑器返回时立即补一次；后端仍保留 30 秒定时器兜底。
+  await syncExternalEdits();
+}
+
+/** 等用户决定保留哪一份的外部编辑。点过「稍后」的这次运行里不再弹。 */
+const externalConflicts = ref<ExternalConflict[]>([]);
+const postponedConflicts = new Set<string>();
+
+async function showExternalConflicts() {
+  const all = await api.externalEditConflicts();
+  externalConflicts.value = all.filter((c) => !postponedConflicts.has(c.id));
+}
+
+function postponeExternalConflicts() {
+  for (const c of externalConflicts.value) postponedConflicts.add(c.id);
+  externalConflicts.value = [];
+  setNotice(i18n.t('rplace.external_conflict'));
+}
+
+async function onExternalResolved(id: string) {
+  externalConflicts.value = externalConflicts.value.filter((c) => c.id !== id);
+  if (state.remotePlace) await reloadRemoteDir();
+}
+
+/** 外部编辑器返回时立即补一次；后端仍保留 30 秒定时器兜底。 */
+async function syncExternalEdits() {
   try {
     const s = await api.externalEditSyncNow();
-    if (s.conflicts > 0) setNotice(i18n.t('rplace.external_conflict'));
+    if (s.conflicts > 0) await showExternalConflicts();
     else if (s.synced > 0) {
       setNotice(i18n.t('rplace.external_synced', { count: s.synced }));
       // 远端文件大小、mtime、缩略图与旧播放句柄都可能已变化。先关预览句柄，
@@ -1380,6 +1440,8 @@ onMounted(async () => {
   // 首屏侧栏停在「未授权」的那份列表上，直到下一次刷新才对
   await loadStorageAccess();
   await loadPlaces();
+  // 上次可能是在外部编辑途中被系统结束的，冲突与没传完的修改不能等到下次切前台才提
+  void syncExternalEdits();
   await reloadRemotePlaces();
   // 远程「边扫边出」事件监听注册一次即可，不必阻塞首屏
   void ensureRemoteListeners();
@@ -1396,6 +1458,8 @@ onMounted(async () => {
     }
   }).then((un) => { unlistenDrop = un; });
 
+  api.onFeishuPermission(payload => { if (payload.issue) permissionDialog.value = payload; })
+    .then(un => { unlistenFeishuPermission = un; }).catch(() => {});
   // 后端锁定（任何入口）都要清掉界面上的解密内容
   api.onSessionLocked(() => { void onSessionLocked(); })
     .then((un) => { unlistenLocked = un; })
@@ -1430,6 +1494,7 @@ async function applySettings() {
 }
 /** session://locked 的取消订阅函数。 */
 let unlistenLocked: (() => void) | null = null;
+let unlistenFeishuPermission: (() => void) | null = null;
 
 /* ---------------- 拖放加密（桌面） ----------------
  *
@@ -1455,6 +1520,7 @@ async function onDropPaths(paths: string[]) {
 }
 
 onBeforeUnmount(() => {
+  unlistenFeishuPermission?.();
   unlistenLocked?.();
   unlistenDrop?.();
   document.removeEventListener('keydown', onKey);
@@ -1699,6 +1765,7 @@ onBeforeUnmount(() => {
     v-if="showNewRemote"
     @cancel="showNewRemote = false"
     @pick="onNewRemotePick"
+    @reattached="onTelegramReattached"
   />
 
   <RemotePlaceDialog
@@ -1706,6 +1773,15 @@ onBeforeUnmount(() => {
     @cancel="showAddPlace = false"
     @added="onPlaceAdded"
   />
+  <RemotePlaceDialog
+    v-if="state.editPlaceFor"
+    :place-id="state.editPlaceFor"
+    @cancel="state.editPlaceFor = null"
+    @edited="onPlaceEdited"
+  />
+
+  <FeishuLoginDialog v-if="showFeishuLogin" :place-id="reauthorizeFeishu" @cancel="showFeishuLogin = false" @done="onFeishuDone" />
+  <FeishuPermissionDialog v-if="permissionDialog" v-bind="permissionDialog" @close="permissionDialog = null" @reauthorize="onFeishuReauthorize" />
 
   <TelegramLoginDialog
     v-if="showTelegramLogin"
@@ -1763,5 +1839,11 @@ onBeforeUnmount(() => {
   </Transition>
 
   <!-- 应用内确认 / 输入 / 密码框（替代 window.confirm / prompt），放最后保证在最上层 -->
+  <ExternalConflictDialog
+    v-if="externalConflicts.length"
+    :items="externalConflicts"
+    @close="postponeExternalConflicts"
+    @resolved="onExternalResolved"
+  />
   <AskDialog />
 </template>

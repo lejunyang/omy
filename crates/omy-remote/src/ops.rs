@@ -24,7 +24,7 @@ use omy_core::source::read_source_range;
 
 use crate::cache::BlockCache;
 use crate::source::RemoteSource;
-use crate::store::{Entry, RemoteStore, UploadMediaHint};
+use crate::store::{Entry, OnExisting, RemoteStore, UploadMediaHint};
 use crate::{Capabilities, Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -160,8 +160,42 @@ pub async fn cleanup_remote<S: RemoteStore + ?Sized>(
     let Some(id) = id else {
         return false;
     };
-    // 未创建成功或已被服务端清掉的对象同样没有残留，404 不应误报清理失败。
-    matches!(store.delete(id).await, Ok(()) | Err(Error::NotFound(_)))
+    for attempt in 0..3 {
+        // 中断的上传，服务端可能还没处理到「建文件」那一步。删得太快会得到 404，
+        // 随后那个半截文件才冒出来，再也没人清理它，所以 404 要过一会儿再确认
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        match store.delete(id).await {
+            Ok(()) => return true,
+            Err(Error::NotFound(_)) => {}
+            Err(_) => return false,
+        }
+    }
+    // 始终不存在的对象同样没有残留，不应误报清理失败
+    true
+}
+
+/// 确认目录里没有占用这个名字的条目。
+///
+/// `existing` 允许覆盖时只放过文件：服务端用一个文件替换掉同名文件夹时，
+/// 会把整个文件夹连同里面的东西一起删掉。
+///
+/// # Errors
+///
+/// 名字已被占用时返回 [`Error::AlreadyExists`]；查询失败时原样返回。
+pub async fn ensure_vacant<S: RemoteStore + ?Sized>(
+    store: &S,
+    dir_id: &str,
+    name: &str,
+    existing: OnExisting,
+) -> Result<()> {
+    match store.lookup(dir_id, name).await? {
+        Some(e) if existing == OnExisting::Refuse || e.is_dir => {
+            Err(Error::AlreadyExists(name.to_owned()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 提交一次上传：按能力选择「临时名 + rename」或「直接写」，任一步失败尽力清理。
@@ -176,6 +210,8 @@ pub async fn cleanup_remote<S: RemoteStore + ?Sized>(
 ///
 /// - `reader` 是待上传字节的读端（通常来自一条 duplex 管道：调用方在另一头喂数据）。
 /// - `hint` 是媒体提示；`None` 即普通上传（默认实现会落到 `write_stream`）。
+/// - `existing` 决定最终名已被占用时怎么办。只对路径型存储（[`RemoteStore::child_id`]
+///   有值）检查：Telegram 同名文件是两条独立的消息，谈不上覆盖。
 ///
 /// # 失败语义
 ///
@@ -183,6 +219,7 @@ pub async fn cleanup_remote<S: RemoteStore + ?Sized>(
 /// - 临时名改名失败：删除已上传的临时对象，再返回底层错误。
 /// - 直接写 provider（无 rename）：写入失败后若 `child_id` 可定位则尽力删，
 ///   否则错误里明确残留风险。
+#[allow(clippy::too_many_arguments)]
 pub async fn commit_upload<S>(
     store: &S,
     caps: Capabilities,
@@ -191,10 +228,17 @@ pub async fn commit_upload<S>(
     size: u64,
     reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     hint: Option<&UploadMediaHint>,
+    existing: OnExisting,
 ) -> std::result::Result<Entry, CommitError>
 where
     S: RemoteStore + ?Sized,
 {
+    // 传之前就问，而不是传完几个 GB 才发现名字被占了
+    if store.child_id(dir_id, final_name).is_some() {
+        ensure_vacant(store, dir_id, final_name, existing)
+            .await
+            .map_err(|inner| CommitError { inner, residue: false })?;
+    }
     let policy = commit_policy(caps);
     let upload_name = match policy {
         CommitPolicy::TemporaryThenRename => temp_name(final_name),
@@ -219,7 +263,7 @@ where
     // 临时名提交：确认完整后改名到最终名。改名失败必须删掉临时对象，
     // 否则会留下一个永远是临时名的残留。
     if policy == CommitPolicy::TemporaryThenRename {
-        if let Err(inner) = store.rename(&entry.id, final_name).await {
+        if let Err(inner) = store.rename(&entry.id, final_name, existing).await {
             let cleaned = cleanup_remote(store, caps, Some(&entry.id)).await;
             return Err(CommitError {
                 inner,
@@ -251,13 +295,13 @@ pub const HEADER_BLOCK: u64 = 0;
 
 /// 头部读取的缓存键。
 ///
-/// 键里含 size：远程同名文件被覆盖更新后长度多半会变，旧头部随之失效；
-/// 恰好等长的覆盖是已知取舍（见 `RemoteSource::new_plain` 的同类说明）。
+/// 键里含大小与存储给的版本（[`RemoteStore::content_version`]）：远程同名文件被
+/// 覆盖更新后，旧头部随之失效。
 #[must_use]
-pub fn header_cache_key(id: &str, size: u64) -> String {
+pub fn header_cache_key(id: &str, size: u64, version: &str) -> String {
     // 用控制字符分隔，正常 id（WebDAV 路径或 `tg:<对话>:<消息>`）里不会出现，
     // 与 RemoteSource::cache_key 的分隔符保持一致
-    format!("{id}\u{1}hdr{size}")
+    format!("{id}\u{1}hdr{size}{version}")
 }
 
 /// 读到足以 `open` 的完整文件头，优先走密文块缓存。
@@ -288,7 +332,7 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     place_id: &str,
     pinned_source: Option<&crate::virtuals::SourceRef>,
 ) -> Result<Vec<u8>> {
-    let key = header_cache_key(id, size);
+    let key = store.content_version(id).map(|v| header_cache_key(id, size, &v));
 
     let probe_len = size.min(omy_core::scan::MIN_PROBE_SIZE as u64);
     let pinned_probe = if probe_len > 0 {
@@ -303,8 +347,8 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     let mut buf = if let Some(hit) = pinned_probe {
         hit
     } else if size > 0
-        && let Some(c) = cache
-            && let Some(hit) = c.get(place_id, &key, HEADER_BLOCK)
+        && let (Some(c), Some(key)) = (cache, &key)
+        && let Some(hit) = c.get(place_id, key, HEADER_BLOCK)
     {
         return Ok(hit);
     } else if probe_len == 0 {
@@ -331,9 +375,9 @@ pub async fn fetch_header_with_pinned<S: RemoteStore + ?Sized>(
     }
 
     if size > 0
-        && let Some(c) = cache
+        && let (Some(c), Some(key)) = (cache, &key)
     {
-        c.put(place_id, &key, HEADER_BLOCK, &buf);
+        c.put(place_id, key, HEADER_BLOCK, &buf);
     }
     Ok(buf)
 }
@@ -361,6 +405,13 @@ pub async fn ensure_remote_dir<S: RemoteStore + ?Sized>(store: &S, path: &str) -
         } else {
             format!("{current}/{seg}")
         };
+        // 不透明目录 id 可能作为路径起点；不能把 token 当成待创建的文件夹名字。
+        match store.stat(&current).await {
+            Ok(Some(entry)) if entry.is_dir => continue,
+            Ok(Some(_)) => return Err(Error::Conflict),
+            Ok(None) | Err(Error::NotFound(_)) => {},
+            Err(e) => return Err(e),
+        }
         let listed = store.list(&parent).await?;
         if listed.iter().any(|e| e.is_dir && e.name == seg) {
             continue;
@@ -572,7 +623,7 @@ mod tests {
             }
             Ok(())
         }
-        async fn rename(&self, id: &str, new_name: &str) -> Result<()> {
+        async fn rename(&self, id: &str, new_name: &str, _existing: OnExisting) -> Result<()> {
             self.renamed
                 .lock()
                 .unwrap()
@@ -641,6 +692,7 @@ mod tests {
             3,
             Box::new(&b"abc"[..]),
             None,
+            OnExisting::Refuse,
         )
         .await
         .expect("提交成功");
@@ -673,6 +725,7 @@ mod tests {
             3,
             Box::new(&b"abc"[..]),
             None,
+            OnExisting::Refuse,
         )
         .await
         .expect_err("写入应失败");
@@ -693,7 +746,7 @@ mod tests {
         let s = RecStore::writable();
         s.fail_write.store(true, Ordering::Relaxed);
         s.missing_on_delete.store(true, Ordering::Relaxed);
-        let error = commit_upload(&s, s.capabilities(), "/d", "a", 3, Box::new(&b"abc"[..]), None)
+        let error = commit_upload(&s, s.capabilities(), "/d", "a", 3, Box::new(&b"abc"[..]), None, OnExisting::Refuse)
             .await.expect_err("上传失败");
         assert!(!error.residue, "不存在的对象不能被报成残留");
     }
@@ -708,7 +761,7 @@ mod tests {
             ..Capabilities::cloud_writable()
         };
         let caps = s.capabilities();
-        let e = commit_upload(&s, caps, "/d", "a.omy", 3, Box::new(&b"abc"[..]), None)
+        let e = commit_upload(&s, caps, "/d", "a.omy", 3, Box::new(&b"abc"[..]), None, OnExisting::Refuse)
             .await
             .expect("直接写成功");
         assert_eq!(e.name, "a.omy");
@@ -729,7 +782,7 @@ mod tests {
         s.fail_write
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let caps = s.capabilities();
-        let err = commit_upload(&s, caps, "/d", "a.omy", 3, Box::new(&b"abc"[..]), None)
+        let err = commit_upload(&s, caps, "/d", "a.omy", 3, Box::new(&b"abc"[..]), None, OnExisting::Refuse)
             .await
             .expect_err("写入应失败");
         assert!(err.residue, "无 delete 能力、无法清理时必须报残留风险");
@@ -774,8 +827,8 @@ mod tests {
                     .write_stream_with_hint(dir_id, name, size, reader, hint)
                     .await
             }
-            async fn rename(&self, id: &str, _n: &str) -> Result<()> {
-                self.0.rename(id, "_").await.ok();
+            async fn rename(&self, id: &str, _n: &str, existing: OnExisting) -> Result<()> {
+                self.0.rename(id, "_", existing).await.ok();
                 Err(Error::Network("rename boom".into()))
             }
         }
@@ -788,6 +841,7 @@ mod tests {
             3,
             Box::new(&b"abc"[..]),
             None,
+            OnExisting::Refuse,
         )
         .await
         .expect_err("rename 应失败");
@@ -798,13 +852,11 @@ mod tests {
     /// 头部缓存键要带 hdr 前缀与 size，且与正文键不撞。
     #[test]
     fn header_cache_key_is_namespaced() {
-        let k = header_cache_key("/a.omy", 4096);
+        let k = header_cache_key("/a.omy", 4096, "");
         assert!(k.contains("\u{1}hdr"), "头部键要有自己的前缀");
-        assert_ne!(
-            k,
-            header_cache_key("/a.omy", 8192),
-            "size 变了键必须变，否则覆盖更新后命中旧头部"
-        );
+        for other in [header_cache_key("/a.omy", 8192, ""), header_cache_key("/a.omy", 4096, "@2")] {
+            assert_ne!(k, other, "大小或版本变了键必须变，否则覆盖更新后命中旧头部");
+        }
         assert_ne!(k, "/a.omy\u{1}plain4096", "正文键与头部键不能撞");
     }
 

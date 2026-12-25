@@ -33,12 +33,15 @@
 //! # 一次 PIN 只用一次
 //!
 //! 每个函数都消费 self 或只能调用一次。SPAKE2 的安全性建立在
-//! "每次协议执行只允许一次在线猜测"上——允许用同一 PIN 重试
-//! 就把在线猜测变成了离线字典攻击。
+//! "每次协议执行只允许一次在线猜测"上，剩下的就是限制执行多少次，
+//! 见 [`host_pairing`]。
 
 use crate::channel::StaticKeypair;
 use crate::error::{NetError, Result};
 use crate::pairing::{Pairing, Role};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 /// 配对成功后需要持久化的信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +86,89 @@ pub async fn pair_over<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    pair_inner(stream, pin, role, local, local_name, None).await
+}
+
+/// 一个配对码最多让人猜几次。
+pub const MAX_PIN_GUESSES: u32 = 3;
+
+/// 单个对端完成握手的时限。配对码在连接之前就输好了，剩下全是机器之间的往返。
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 同时握手的对端数上限。
+const MAX_PEERS: usize = 8;
+
+/// 展示配对码的一方：等对端连进来完成配对，最多等 `valid_for`。
+///
+/// 单个连接失败不会结束整轮配对。这个端口在配对期间谁都能连，端口扫描器碰一下
+/// 就作废的话，用户盯着屏幕上还显示着的配对码，在另一台设备上怎么输都没用。
+///
+/// 但**猜错**的次数有限。6 位数字只有一百万种，两分钟里不限次地猜有相当大的机会
+/// 撞中，撞中之后就是永久配对的设备。算作一次猜测的时刻是我们发出确认值的时候：
+/// 对方拿到它就能在本地判断猜得对不对，之后断开还是继续都一样。没走到那一步的连接
+/// 不计数，所以扫描器耗不掉次数。
+///
+/// 各连接同时处理：逐个来的话，有人连上之后不说话，真正的对端就得排队。
+///
+/// # Errors
+///
+/// 到时限返回 [`NetError::Timeout`]，猜错次数用完返回 [`NetError::PinExhausted`]。
+pub async fn host_pairing(
+    listener: &tokio::net::TcpListener,
+    pin: &str,
+    local: Arc<StaticKeypair>,
+    local_name: &str,
+    valid_for: Duration,
+) -> Result<PairedDevice> {
+    crate::discovery::validate_device_name(local_name)?;
+    crate::pairing::validate_pin(pin)?;
+    let deadline = tokio::time::Instant::now() + valid_for;
+    let left = Arc::new(AtomicU32::new(MAX_PIN_GUESSES));
+    // 离开这个函数（成功、超时、被取消）时 drop，未完成的握手随之中止
+    let mut peers = tokio::task::JoinSet::new();
+    loop {
+        let open = left.load(Ordering::Acquire) > 0;
+        if !open && peers.is_empty() {
+            return Err(NetError::PinExhausted);
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => return Err(NetError::Timeout),
+            Some(done) = peers.join_next(), if !peers.is_empty() => {
+                if let Ok(Ok(Ok(device))) = done {
+                    return Ok(device);
+                }
+            }
+            accepted = listener.accept(), if open && peers.len() < MAX_PEERS => {
+                let Ok((mut sock, _)) = accepted else {
+                    // 多半是文件描述符临时耗尽，立刻重试只会空转
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let (pin, name) = (pin.to_owned(), local_name.to_owned());
+                let (local, left) = (Arc::clone(&local), Arc::clone(&left));
+                peers.spawn(async move {
+                    tokio::time::timeout(
+                        PEER_TIMEOUT,
+                        pair_inner(&mut sock, &pin, Role::Responder, &local, &name, Some(&left)),
+                    )
+                    .await
+                });
+            }
+        }
+    }
+}
+
+async fn pair_inner<S>(
+    stream: &mut S,
+    pin: &str,
+    role: Role,
+    local: &StaticKeypair,
+    local_name: &str,
+    guesses: Option<&AtomicU32>,
+) -> Result<PairedDevice>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     crate::discovery::validate_device_name(local_name)?;
 
     // ---- 第 1 步：SPAKE2 消息交换 ----
@@ -95,6 +181,14 @@ where
     let (confirm_state, our_confirm) = state.finish(&their_msg)?;
 
     // ---- 第 2 步：密钥确认。这才是真正判断 PIN 的地方 ----
+    // 先扣次数再发确认值，反过来的话同时进来的几个连接会一起越过上限
+    if let Some(left) = guesses {
+        // Rust 1.99 起改名为 try_update，而 MSRV 1.88 上还没有新名字，与 omy-gui 的
+        // transfers.rs 一样先用旧的
+        #[allow(deprecated)]
+        left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .map_err(|_| NetError::PinExhausted)?;
+    }
     write_chunk(stream, &our_confirm).await?;
     let their_confirm = read_chunk(stream).await?;
     let keys = confirm_state.verify(&their_confirm)?;
@@ -326,6 +420,74 @@ mod tests {
 
         assert!(cli.is_ok(), "配对交换的公钥必须能直接用于 Noise IK 握手");
         assert!(srv.await.expect("任务应完成").is_ok());
+    }
+
+    async fn host(pin: &str) -> (std::net::SocketAddr, tokio::task::JoinHandle<Result<PairedDevice>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("监听应成功");
+        let addr = listener.local_addr().expect("取地址应成功");
+        let kp = Arc::new(StaticKeypair::generate().expect("生成应成功"));
+        let pin = pin.to_owned();
+        let t = tokio::spawn(async move {
+            host_pairing(&listener, &pin, kp, "主机", Duration::from_secs(30)).await
+        });
+        (addr, t)
+    }
+
+    async fn guess(addr: std::net::SocketAddr, pin: &str) -> Result<PairedDevice> {
+        let kp = StaticKeypair::generate().expect("生成应成功");
+        let mut sock = tokio::net::TcpStream::connect(addr).await?;
+        pair_over(&mut sock, pin, Role::Initiator, &kp, "访客").await
+    }
+
+    /// 不这样会怎样：同一局域网里的人两分钟内能猜几万次，撞中就成了永久配对设备。
+    #[tokio::test]
+    async fn pin_is_void_after_three_wrong_guesses() {
+        let (addr, host) = host("314159").await;
+        for wrong in ["000001", "000002", "000003"] {
+            assert!(guess(addr, wrong).await.is_err());
+        }
+        let out = tokio::time::timeout(Duration::from_secs(10), host).await.expect("应当立即结束").expect("任务");
+        assert!(matches!(out, Err(NetError::PinExhausted)), "{out:?}");
+        assert!(guess(addr, "314159").await.is_err(), "作废之后，猜对也不能再配上");
+    }
+
+    /// 同时发起的猜测也只能算三次：逐个核对次数的话，并发会一起越过上限。
+    #[tokio::test]
+    async fn parallel_guesses_share_the_same_budget() {
+        let (addr, host) = host("314159").await;
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8u32 {
+            set.spawn(async move {
+                // 只走到能判断对错的那一步：拿到对方的确认值
+                let mut sock = tokio::net::TcpStream::connect(addr).await.ok()?;
+                let (_s, msg) = Pairing::start(&format!("{i:06}"), Role::Initiator).ok()?;
+                write_chunk(&mut sock, &msg).await.ok()?;
+                read_chunk(&mut sock).await.ok()?;
+                read_chunk(&mut sock).await.ok()
+            });
+        }
+        let mut judged = 0;
+        while let Some(r) = set.join_next().await {
+            judged += u32::from(matches!(r, Ok(Some(_))));
+        }
+        assert!(judged <= MAX_PIN_GUESSES, "实际让人判断了 {judged} 次");
+        assert!(host.await.expect("任务").is_err());
+    }
+
+    /// 端口扫描和连上不说话的都不能妨碍真正的对端。
+    #[tokio::test]
+    async fn strangers_that_never_guess_do_not_get_in_the_way() {
+        let (addr, host) = host("271828").await;
+        let mut silent = Vec::new();
+        for _ in 0..5 {
+            silent.push(tokio::net::TcpStream::connect(addr).await.expect("连接"));
+        }
+        for _ in 0..5 {
+            drop(tokio::net::TcpStream::connect(addr).await.expect("连接"));
+        }
+        let got = tokio::time::timeout(Duration::from_secs(4), guess(addr, "271828")).await;
+        assert!(matches!(got, Ok(Ok(_))), "{got:?}");
+        assert!(host.await.expect("任务").is_ok());
     }
 
     /// PIN 不匹配时**两侧都**必须失败。

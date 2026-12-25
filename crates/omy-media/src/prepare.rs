@@ -241,12 +241,7 @@ pub fn prepare(data: &[u8], opts: &PrepareOptions) -> Prepared {
             }
         }
         ThumbSource::VideoAuto => {
-            // 取 10% 处：片头常有黑帧或台标，取首帧往往是纯黑。
-            // 无时长信息时退回 1 秒——比 0 秒稳妥。
-            let sec = info
-                .duration_ms
-                .map_or(1.0, |ms| (ms as f64 / 1000.0 * 0.1).clamp(0.0, 600.0));
-            gen_video_thumb(data, sec, opts, &info, &mut out);
+            gen_video_thumb(data, auto_frame_time(&info), opts, &info, &mut out);
         }
         // 探测完才能分派：静态图片同样有一条"视频轨"（ffprobe 把它当成
         // 单帧视频），所以 `has_video()` 区分不了图和视频，只有 container
@@ -259,10 +254,7 @@ pub fn prepare(data: &[u8], opts: &PrepareOptions) -> Prepared {
             if is_still_image(&info) {
                 gen_image_thumb(data, opts, &mut out);
             } else {
-                let sec = info
-                    .duration_ms
-                    .map_or(1.0, |ms| (ms as f64 / 1000.0 * 0.1).clamp(0.0, 600.0));
-                gen_video_thumb(data, sec, opts, &info, &mut out);
+                gen_video_thumb(data, auto_frame_time(&info), opts, &info, &mut out);
             }
         }
         ThumbSource::None | ThumbSource::Image => {}
@@ -276,7 +268,7 @@ pub fn prepare(data: &[u8], opts: &PrepareOptions) -> Prepared {
 /// 小于等于它的文件整份读进内存做媒体探测（与 [`prepare`] 完全相同）。
 pub const PREPARE_IN_MEMORY_MAX: u64 = 256 * 1024 * 1024;
 
-/// 大文件只取前这么多字节做探测与抽帧。
+/// 大文件只取前这么多字节做探测。
 const LARGE_HEAD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 按路径生成媒体附加信息，内存占用有上限。
@@ -286,21 +278,25 @@ const LARGE_HEAD_BYTES: u64 = 32 * 1024 * 1024;
 /// 手机上直接被系统杀掉。这里：
 ///
 /// - 不超过 [`PREPARE_IN_MEMORY_MAX`] 的文件，行为与 `prepare` 完全相同；
-/// - 更大的 MP4，按 box 头部 seek 找到 `ftyp` 与 `moov`，用二者拼成的小缓冲
-///   探测：时长、编码、分级与 moov 副本都与整份探测一致（moov 原样拷贝，
-///   偏移仍对应原始载荷）。moov 在前 32 MiB 内时直接用这段前缀，还能抽帧；
-///   moov 在尾部时没有可解码的帧，缩略图缺省并记一条警告；
-/// - 其他大文件用前 32 MiB 探测与抽帧（取不到 10% 处的帧时退到首帧）。
+/// - 更大的文件只取一小部分来探测（见 [`large_file_sample`]），结果与整份探测一致；
+/// - 缩略图由 FFmpeg 直接读原文件抽，用户挑的是哪一帧就是哪一帧。
 #[must_use]
 pub fn prepare_file(path: &std::path::Path, opts: &PrepareOptions) -> Prepared {
-    use std::io::{Read, Seek, SeekFrom};
+    prepare_file_with(path, opts, PREPARE_IN_MEMORY_MAX)
+}
 
+/// 同 [`prepare_file`]，多大算「大文件」由参数定，测试不必真造几百兆的视频。
+fn prepare_file_with(
+    path: &std::path::Path,
+    opts: &PrepareOptions,
+    in_memory_max: u64,
+) -> Prepared {
     let mut out = Prepared::default();
     if !opts.media_meta && !opts.moov_cache && opts.thumbnail == ThumbSource::None {
         return out;
     }
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if size <= PREPARE_IN_MEMORY_MAX {
+    if size <= in_memory_max {
         return match std::fs::read(path) {
             Ok(data) => prepare(&data, opts),
             Err(e) => {
@@ -310,48 +306,67 @@ pub fn prepare_file(path: &std::path::Path, opts: &PrepareOptions) -> Prepared {
         };
     }
 
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
+    let no_thumb = PrepareOptions { thumbnail: ThumbSource::None, ..opts.clone() };
+    out = match large_file_sample(path) {
+        Ok(sample) => prepare(&sample, &no_thumb),
         Err(e) => {
             out.warnings.push(format!("读取文件失败：{e}"));
             return out;
         }
     };
-    let mut head = Vec::new();
-    if let Err(e) = (&mut f).take(LARGE_HEAD_BYTES).read_to_end(&mut head) {
-        out.warnings.push(format!("读取文件失败：{e}"));
-        return out;
+    if opts.thumbnail != ThumbSource::None {
+        large_file_thumb(path, opts, &mut out);
     }
+    out
+}
+
+/// 大文件里足够用来探测的那一小部分。
+///
+/// MP4 是 `ftyp` 加 `moov`，按 box 头部跳着找，在哪儿都找得到；别的格式信息都在
+/// 开头，取前 [`LARGE_HEAD_BYTES`]。
+fn large_file_sample(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut head = Vec::new();
+    (&mut f).take(LARGE_HEAD_BYTES).read_to_end(&mut head)?;
     if !mp4::looks_like_mp4(&head) {
-        return prepare(&head, opts);
+        return Ok(head);
     }
     let boxes = mp4::top_level_boxes_in(&mut f).unwrap_or_default();
-    let find = |k: &[u8; 4]| boxes.iter().find(|b| &b.kind == k).copied();
-    let (Some(ftyp), Some(moov)) = (find(b"ftyp"), find(b"moov")) else {
-        return prepare(&head, opts);
-    };
-    if moov.offset.saturating_add(moov.size) <= head.len() as u64 {
-        // moov 在前缀里：前缀本身就是一个能探测、能抽前段帧的 MP4
-        return prepare(&head, opts);
-    }
-    // moov 在尾部：只拼 ftyp + moov 用于探测与 moov 副本
     let mut buf = Vec::new();
-    for b in [ftyp, moov] {
-        let Ok(len) = usize::try_from(b.size) else {
-            return prepare(&head, opts);
-        };
-        let mut part = vec![0u8; len];
-        if f.seek(SeekFrom::Start(b.offset)).and_then(|_| f.read_exact(&mut part)).is_err() {
-            return prepare(&head, opts);
+    for kind in [b"ftyp", b"moov"] {
+        let Some(b) = boxes.iter().find(|b| &b.kind == kind) else { return Ok(head) };
+        f.seek(SeekFrom::Start(b.offset))?;
+        let got = (&mut f).take(b.size).read_to_end(&mut buf)?;
+        if got as u64 != b.size {
+            return Ok(head);
         }
-        buf.extend_from_slice(&part);
     }
-    let no_thumb = PrepareOptions { thumbnail: ThumbSource::None, ..opts.clone() };
-    let mut p = prepare(&buf, &no_thumb);
-    if opts.thumbnail != ThumbSource::None {
-        p.warnings.push(String::from("文件过大且 moov 在尾部，未生成视频缩略图"));
+    Ok(buf)
+}
+
+/// 给大文件抽一帧。直接让 FFmpeg 读原文件，它能跳到任意时间点。
+///
+/// 以前从开头那一段里抽，用户挑的画面不在里面，就悄悄换成了第一帧。
+fn large_file_thumb(path: &std::path::Path, opts: &PrepareOptions, out: &mut Prepared) {
+    // 只要缩略图、不要别的信息时，上一步不会探测
+    let info = out.info.clone().or_else(|| probe::probe(Source::Path(path)).ok());
+    let Some(info) = info.filter(|i| i.has_video() && !is_still_image(i)) else { return };
+    let sec = match opts.thumbnail {
+        ThumbSource::VideoAt(sec) => sec,
+        ThumbSource::Auto | ThumbSource::VideoAuto => auto_frame_time(&info),
+        ThumbSource::None | ThumbSource::Image => return,
+    };
+    match thumbnail::from_video_file(path, sec, opts.thumb_max_edge) {
+        Ok(t) => out.thumbnail = Some(t.bytes),
+        Err(e) => out.warnings.push(format!("视频缩略图生成失败：{e}")),
     }
-    p
+}
+
+/// 自动选帧的时间点：10% 处。片头常有黑帧或台标，取首帧往往是纯黑。
+/// 无时长信息时退回 1 秒，比 0 秒稳妥。
+fn auto_frame_time(info: &MediaInfo) -> f64 {
+    info.duration_ms.map_or(1.0, |ms| (ms as f64 / 1000.0 * 0.1).clamp(0.0, 600.0))
 }
 
 /// 判断探测结果是不是**静态图片**（而非视频）。
@@ -431,7 +446,10 @@ fn gen_video_thumb(
     }
 }
 
-/// 提取 MP4 的 moov box 原始字节。
+/// 索引副本最多存多大。两小时的电影约 2～4 MB。
+const MOOV_CACHE_MAX: usize = 4 * 1024 * 1024;
+
+/// 提取 MP4 的 moov box 原始字节，太大时返回 `None`。
 ///
 /// # 为什么要先 faststart 重排
 ///
@@ -457,6 +475,11 @@ fn extract_moov(data: &[u8]) -> crate::Result<Option<Vec<u8>>> {
     let len = usize::try_from(r.size).map_err(|_| MediaError::InvalidInput {
         reason: "moov 长度超出寻址范围".to_owned(),
     })?;
+    // 副本只是为了起播快一点，太大就不值得：列目录、打开远程文件都要先读完整个
+    // 文件头，超过上限的文件头更是谁都打不开，加密会直接失败
+    if len > MOOV_CACHE_MAX {
+        return Ok(None);
+    }
     let end = start
         .checked_add(len)
         .ok_or_else(|| MediaError::InvalidInput {
@@ -466,8 +489,76 @@ fn extract_moov(data: &[u8]) -> crate::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// 前 5 秒红、后 5 秒蓝的视频。没装完整版 FFmpeg 时返回 `None`，用例跳过。
+    pub(crate) fn red_then_blue(name: &str) -> Option<std::path::PathBuf> {
+        let out = std::env::temp_dir().join(format!("omy-prepare-{}-{name}", std::process::id()));
+        let args = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=red:size=160x120:rate=10:duration=5",
+            "-f", "lavfi", "-i", "color=blue:size=160x120:rate=10:duration=5",
+            "-filter_complex", "[0][1]concat=n=2", "-g", "10", "-pix_fmt", "yuv420p",
+        ];
+        let args: Vec<std::ffi::OsString> =
+            args.iter().map(Into::into).chain([out.clone().into()]).collect();
+        let run = crate::ffprobe::run_with_timeout(crate::ffprobe::Tool::Ffmpeg, &args, None);
+        if !run.is_ok_and(|o| o.success()) {
+            eprintln!("跳过：需要完整版 FFmpeg");
+            return None;
+        }
+        Some(out)
+    }
+
+    /// 大视频的封面就是用户挑的那一帧，索引在尾部的 MP4 也一样。
+    ///
+    /// 不这样会怎样：超过 256 MiB 的视频，用户在界面上挑好了画面，加密后封面
+    /// 却是第一帧，常常是一片黑。
+    #[test]
+    fn large_videos_use_the_chosen_frame() {
+        for name in ["a.mp4", "a.mkv"] {
+            let Some(path) = red_then_blue(name) else { return };
+            for (at, channel) in [(2.0, 0), (8.0, 2)] {
+                let opts = PrepareOptions {
+                    thumbnail: ThumbSource::VideoAt(at),
+                    ..PrepareOptions::default()
+                };
+                let out = prepare_file_with(&path, &opts, 0);
+                assert!(out.media_meta.is_some(), "{name}：{:?}", out.warnings);
+                let thumb = out.thumbnail.expect("应当有封面");
+                let img = image::load_from_memory(&thumb).expect("能解码").to_rgb8();
+                assert!(img.get_pixel(80, 60)[channel] > 150, "{name} 第 {at} 秒");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// 索引超过 8 MiB 时照样读得出时长，只是不再存索引副本。
+    ///
+    /// 不这样会怎样：几十小时的监控录像加密后没有时长、分级和缩略图。
+    #[test]
+    fn a_huge_index_is_read_in_full() {
+        let Some(path) = red_then_blue("index.mp4") else { return };
+        let data = std::fs::read(&path).expect("读样本");
+        let _ = std::fs::remove_file(&path);
+        // 在索引开头塞一块 9 MiB 的空白，真正有用的内容就被推到 8 MiB 之后
+        let moov = mp4::find_moov(&data).expect("解析").expect("有索引");
+        let (start, size) = (usize::try_from(moov.offset).unwrap(), usize::try_from(moov.size).unwrap());
+        let pad = 9 * 1024 * 1024;
+        let mut big = data[..start].to_vec();
+        big.extend(u32::try_from(size + pad).unwrap().to_be_bytes());
+        big.extend(b"moov");
+        big.extend(u32::try_from(pad).unwrap().to_be_bytes());
+        big.extend(b"free");
+        big.resize(big.len() + pad - 8, 0);
+        big.extend(&data[start + 8..]);
+
+        let opts = PrepareOptions { thumbnail: ThumbSource::None, ..PrepareOptions::default() };
+        let out = prepare(&big, &opts);
+        assert_eq!(out.info.and_then(|i| i.duration_ms), Some(10_000), "{:?}", out.warnings);
+        assert!(out.moov_cache.is_none(), "太大的副本会让文件头超出上限");
+    }
 
     #[test]
     fn all_disabled_returns_empty_without_probing() {

@@ -44,6 +44,7 @@
 use zeroize::Zeroizing;
 
 mod envelope;
+pub mod file_keys;
 mod hello;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -277,7 +278,7 @@ mod tests {
 
     /// 内存版后端，用于测试上层逻辑而不碰真实钥匙串。
     #[derive(Default)]
-    struct MemProtector {
+    pub(super) struct MemProtector {
         map: Mutex<HashMap<String, [u8; KEY_LEN]>>,
         /// 记录 store 被调用的次数，用于验证「第二次不该再建新密钥」。
         stores: Mutex<usize>,

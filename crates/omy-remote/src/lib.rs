@@ -14,6 +14,7 @@
 
 pub mod cache;
 pub mod caps;
+pub mod feishu;
 pub mod ops;
 pub mod pinned;
 pub mod placebook;
@@ -28,7 +29,7 @@ pub mod webdav;
 pub use caps::Capabilities;
 pub use ops::{
     CommitError, DecryptLocalOutcome, DecryptStreamRequest, cleanup_remote, commit_upload,
-    decrypt_stream_to_local, ensure_remote_dir, ensure_safe_remote, fetch_header,
+    decrypt_stream_to_local, ensure_remote_dir, ensure_safe_remote, ensure_vacant, fetch_header,
     fetch_header_with_pinned, header_cache_key, require_capability,
 };
 pub use placebook::{
@@ -37,7 +38,7 @@ pub use placebook::{
 };
 pub use provider::PlaceStore;
 pub use source::RemoteSource;
-pub use store::{Entry, RemoteStore, UploadMediaHint};
+pub use store::{Entry, OnExisting, RemoteStore, UploadMediaHint};
 pub use transfer::{TaskState, TransferKind, TransferManager};
 
 /// 远程操作错误。
@@ -57,12 +58,30 @@ pub enum Error {
     /// 服务端拒绝（权限不足）。
     #[error("没有权限")]
     Forbidden,
+    /// 飞书权限的可恢复诊断，不携带令牌或错误正文。
+    #[error("{0}")]
+    FeishuPermission(Box<feishu::permissions::PermissionIssue>),
+    /// 飞书 OAuth 阶段诊断，拒绝授权与云盘资源权限不是同一回事。
+    #[error("{0}")]
+    FeishuOAuth(Box<feishu::auth::OAuthFailure>),
+    /// 授权前应用检查尚未通过，不能把未知状态当成已具备权限。
+    #[error("飞书应用授权前检查未通过，请查看应用检查结果；尚未发起用户授权")]
+    FeishuPreflight(Box<feishu::preflight::AppPreflight>),
     /// 目标不存在。
     #[error("找不到: {0}")]
     NotFound(String),
+    /// 目标位置已有同名文件或文件夹，没有覆盖它。
+    #[error("已存在同名文件或文件夹: {0}")]
+    AlreadyExists(String),
+    /// 文件超过了这个位置单个文件的大小上限（字节）。
+    #[error("文件太大：这里单个文件最多 {} MB", .0 / 1024 / 1024)]
+    TooLarge(u64),
     /// 服务端内容已在本地编辑期间变化，拒绝覆盖。
     #[error("远端文件已被其他位置修改")]
     Conflict,
+    /// 非幂等请求可能已被服务端消费，必须核对或重新授权，不能盲重试。
+    #[error("飞书操作结果不确定（{0}），请核对远端或重新授权；不要直接重试")]
+    Uncertain(&'static str),
     /// 被服务端限流。
     #[error("请求过于频繁，请稍后再试")]
     RateLimited,
@@ -78,6 +97,10 @@ pub enum Error {
     /// 本地 I/O 失败（缓存读写等）。
     #[error("本地读写失败: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<omy_config::Error> for Error {
+    fn from(e: omy_config::Error) -> Self { Self::Io(std::io::Error::other(e.to_string())) }
 }
 
 /// 结果别名。

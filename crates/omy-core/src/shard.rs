@@ -89,6 +89,29 @@ impl ShardHeader {
         Ok(out)
     }
 
+    /// 取出这一片携带的密文，并核对校验和。
+    fn data_of<'a>(&self, raw: &'a [u8]) -> Result<&'a [u8]> {
+        let start = self.data_start();
+        let len = usize::try_from(self.data_len).map_err(|_| Error::MalformedHeader {
+            reason: "shard data_len exceeds addressable range",
+        })?;
+        let end = start.saturating_add(len);
+        let data = raw.get(start..end).ok_or(Error::Truncated {
+            context: "shard data",
+            need: end,
+            got: raw.len(),
+        })?;
+        let computed = crc32(data);
+        if computed != self.crc32 {
+            return Err(Error::ShardCrcMismatch {
+                index: self.shard_index,
+                expected: self.crc32,
+                computed,
+            });
+        }
+        Ok(data)
+    }
+
     /// 本片数据段在分片文件内的起始偏移。
     #[must_use]
     pub const fn data_start(&self) -> usize {
@@ -104,6 +127,12 @@ pub fn crc32(data: &[u8]) -> u32 {
     h.finalize()
 }
 
+/// 一次切分最多多少片。
+///
+/// 找片时按序号从 0 数到这里为止，切得更多就合不回来了；读的时候也靠它挡住
+/// 「片头声称有 40 亿片」的坏文件，否则列一遍缺了哪些片就会吃光内存。
+pub const MAX_SHARDS: u32 = 10_000;
+
 /// 把完整密文切分为多个分片。
 ///
 /// `redundant_header` 若提供，会附加到 `shard_index > 0` 的每一片中
@@ -111,7 +140,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 ///
 /// # Errors
 ///
-/// [`Error::MalformedHeader`]：`shard_size` 为 0，或片数超过 `u32` 上限。
+/// [`Error::MalformedHeader`]：`shard_size` 为 0，或片数超过 [`MAX_SHARDS`]。
 pub fn split(
     full_ciphertext: &[u8],
     file_uuid: &[u8; 16],
@@ -123,7 +152,9 @@ pub fn split(
     }
     let total = full_ciphertext.len().div_ceil(shard_size).max(1);
     let total_u32 = u32::try_from(total)
-        .map_err(|_| Error::MalformedHeader { reason: "shard count exceeds u32" })?;
+        .ok()
+        .filter(|n| *n <= MAX_SHARDS)
+        .ok_or(Error::MalformedHeader { reason: "too many shards, use a larger shard size" })?;
 
     let mut shards = Vec::with_capacity(total);
     for i in 0..total {
@@ -160,6 +191,177 @@ pub fn split(
     Ok(shards)
 }
 
+/// 从一堆分片里挑出属于同一次切分的那一套，返回 (选中的, 被忽略的个数)。
+///
+/// 同一个基名下可能混着上一次切分留下的片：先切成 10 片、后来改成 5 片，
+/// `.005` 到 `.009` 还在原地，而且 uuid 相同。全部拼起来会得到一个损坏的
+/// 文件。区分的依据是 `(uuid, 总片数)`；优先选不缺片的那套，都缺就选片数最多的。
+///
+/// # Errors
+///
+/// 某片不是分片文件时返回 [`Error::BadMagic`]。
+pub fn pick_set(shards: Vec<Vec<u8>>) -> Result<(Vec<Vec<u8>>, usize)> {
+    type Key = ([u8; 16], u32);
+    let given = shards.len();
+    let mut sets: Vec<(Key, std::collections::BTreeMap<u32, Vec<u8>>)> = Vec::new();
+    for raw in shards {
+        let h = ShardHeader::parse(&raw)?;
+        if h.shard_index >= h.shard_total {
+            continue;
+        }
+        let key = (h.file_uuid, h.shard_total);
+        let at = match sets.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                sets.push((key, std::collections::BTreeMap::new()));
+                sets.len().saturating_sub(1)
+            }
+        };
+        if let Some((_, set)) = sets.get_mut(at) {
+            set.entry(h.shard_index).or_insert(raw);
+        }
+    }
+    let best = sets
+        .into_iter()
+        .max_by_key(|((_, total), set)| (set.len() as u64 == u64::from(*total), set.len()))
+        .map(|(_, set)| set.into_values().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let ignored = given.saturating_sub(best.len());
+    Ok((best, ignored))
+}
+
+/// 一片密文。留着整个分片只记数据段位置：再拷一份的话内存占用翻倍。
+#[derive(Debug)]
+struct Part {
+    /// 在完整密文里的起点。
+    at: u64,
+    /// 数据段在 `raw` 里的起止。
+    range: core::ops::Range<usize>,
+    raw: Vec<u8>,
+}
+
+impl Part {
+    fn data(&self) -> &[u8] {
+        self.raw.get(self.range.clone()).unwrap_or_default()
+    }
+}
+
+/// 直接从分片读密文，不必先拼成完整文件；缺片时落在缺口外的块照常可读。
+#[derive(Debug)]
+pub struct ShardSource {
+    head: Vec<u8>,
+    header: crate::header::FixedHeader,
+    /// 按起点升序。
+    parts: Vec<Part>,
+    missing: Vec<u32>,
+    total: u32,
+}
+
+impl ShardSource {
+    /// `shards` 应当是 [`pick_set`] 选出的一套。
+    ///
+    /// # Errors
+    ///
+    /// 任一片损坏，或首片丢失且其余片没有冗余头时返回错误。
+    pub fn new(shards: Vec<Vec<u8>>) -> Result<Self> {
+        let coverage = analyze_coverage(&shards)?;
+        let gap = || Error::MissingShards {
+            missing: coverage.missing.clone(),
+            total: coverage.total,
+        };
+        let mut parts = Vec::with_capacity(shards.len());
+        let mut spare = None;
+        for raw in shards {
+            let h = ShardHeader::parse(&raw)?;
+            let len = h.data_of(&raw)?.len();
+            if spare.is_none() {
+                spare = recover_header_from_shard(&raw).ok();
+            }
+            let start = h.data_start();
+            parts.push(Part { at: h.data_offset, range: start..start.saturating_add(len), raw });
+        }
+        parts.sort_by_key(|p| p.at);
+        // 首片在就用首片里的头部；头部可能比一片还长，那时它跨到后面几片
+        let own = match parts.first().filter(|p| p.at == 0) {
+            Some(_) => {
+                let fixed = read_parts(&parts, 0, crate::header::FIXED_HEADER_LEN as u64);
+                match fixed {
+                    Some(b) => {
+                        let len = u64::from(crate::file::peek_header(&b)?.header_len);
+                        read_parts(&parts, 0, len)
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        let head = own.or(spare).ok_or_else(gap)?;
+        let header = crate::file::peek_header(&head)?;
+        Ok(Self { head, header, parts, missing: coverage.missing, total: coverage.total })
+    }
+
+    /// 完整头部，供解锁用。
+    #[must_use]
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    /// 缺了哪几片。
+    #[must_use]
+    pub fn missing(&self) -> &[u32] {
+        &self.missing
+    }
+
+    /// 总片数。
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+}
+
+/// 从按起点排好序的片里拼出 `[offset, offset + len)`；有缺口时返回 `None`。
+fn read_parts(parts: &[Part], offset: u64, len: u64) -> Option<Vec<u8>> {
+    let end = offset.checked_add(len)?;
+    let mut out = Vec::new();
+    let mut at = offset;
+    for p in parts {
+        let data = p.data();
+        let stop = p.at.saturating_add(data.len() as u64);
+        if at < end && p.at <= at && at < stop {
+            let from = usize::try_from(at.checked_sub(p.at)?).ok()?;
+            let to = usize::try_from(end.min(stop).checked_sub(p.at)?).ok()?;
+            out.extend_from_slice(data.get(from..to)?);
+            at = end.min(stop);
+        }
+    }
+    (at == end).then_some(out)
+}
+
+impl crate::source::BlockSource for ShardSource {
+    fn header(&self) -> &crate::header::FixedHeader {
+        &self.header
+    }
+
+    fn read_ct(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let abs = offset.saturating_add(u64::from(self.header.header_len));
+        read_parts(&self.parts, abs, len).ok_or_else(|| Error::MissingShards {
+            missing: self.missing.clone(),
+            total: self.total,
+        })
+    }
+
+    fn ct_len(&self) -> u64 {
+        self.parts
+            .last()
+            .map_or(0, |p| p.at.saturating_add(p.data().len() as u64))
+            .saturating_sub(u64::from(self.header.header_len))
+    }
+
+    fn describe(&self) -> String {
+        String::from("shards")
+    }
+}
+
 /// 合并分片，还原完整密文。
 ///
 /// 按规范 §8.3 的顺序校验：magic → uuid 一致性 → CRC → 排序 → 缺片检查 → 拼接。
@@ -194,25 +396,13 @@ pub fn merge(shards: &[Vec<u8>]) -> Result<Vec<u8>> {
             expect_total = Some(h.shard_total);
         }
 
-        let start = h.data_start();
-        let len = usize::try_from(h.data_len).map_err(|_| Error::MalformedHeader {
-            reason: "shard data_len exceeds addressable range",
-        })?;
-        let end = start.saturating_add(len);
-        let data = raw.get(start..end).ok_or(Error::Truncated {
-            context: "shard data",
-            need: end,
-            got: raw.len(),
-        })?;
-
-        let computed = crc32(data);
-        if computed != h.crc32 {
-            return Err(Error::ShardCrcMismatch {
-                index: h.shard_index,
-                expected: h.crc32,
-                computed,
+        // 不同次切分的片混在一起，拼出来必然是坏文件。调用方该先用 pick_set 选
+        if expect_total != Some(h.shard_total) || h.shard_index >= h.shard_total {
+            return Err(Error::MalformedHeader {
+                reason: "shards come from different split operations",
             });
         }
+        let data = h.data_of(raw)?;
         parsed.push((h, data));
     }
 
@@ -296,7 +486,10 @@ pub fn analyze_coverage(shards: &[Vec<u8>]) -> Result<ShardCoverage> {
         heads.push(ShardHeader::parse(raw)?);
     }
     let total = heads.first().map_or(0, |h| h.shard_total);
-    let present: Vec<u32> = heads.iter().map(|h| h.shard_index).collect();
+    if total > MAX_SHARDS {
+        return Err(Error::MalformedHeader { reason: "shard_total is implausibly large" });
+    }
+    let present: std::collections::BTreeSet<u32> = heads.iter().map(|h| h.shard_index).collect();
     let missing: Vec<u32> = (0..total).filter(|i| !present.contains(i)).collect();
 
     // 用已知片推断标准片大小：非末片的 data_len 即片大小

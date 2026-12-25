@@ -32,6 +32,9 @@ pub struct Args {
     /// 从标准输入读取密码
     #[arg(long)]
     pub password_stdin: bool,
+    /// 本机已保存私钥的指纹，可重复，提供后执行完整认证
+    #[arg(long)]
+    pub private_key: Vec<String>,
 }
 
 /// 执行 `verify`。
@@ -45,15 +48,20 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
         file: a.password_file.clone(),
         stdin: a.password_stdin,
     };
-    let with_password = !src.is_interactive() || std::io::IsTerminal::is_terminal(&std::io::stdin());
+    src.validate()?;
+    let private = super::file_keys::private_keys(ctx, &a.private_key)?;
+    let with_password = !src.is_interactive() || (private.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()));
     let pw = if with_password {
-        Some(read_password(&src, t("prompt.password"), false)?)
+        Some(zeroize::Zeroizing::new(read_password(&src, t("prompt.password"), false)?))
     } else {
         None
     };
 
     let mut results = Vec::new();
     let mut failed = 0usize;
+    // 退出码按最严重的那个给：有文件坏了是 4；都没坏、只是密码不对是 3；
+    // 只是读不到文件是 1
+    let mut worst: Option<omy_core::Error> = None;
 
     for f in &a.files {
         let data = match std::fs::read(f) {
@@ -83,14 +91,15 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
                     "stage": "header",
                     "error": e.to_string(),
                 }));
+                worst = Some(omy_core::Error::ContentHashMismatch);
                 continue;
             }
         };
 
         // 阶段 2：完整解密并校验内容哈希，需要密码
-        if let Some(pw) = &pw {
-            let kek = Kek::from_password(pw, &h.vault_salt, h.argon2_params())?;
-            match omy_core::file::open(&data, &[kek]).and_then(|o| o.decrypt_all(&data)) {
+        if pw.is_some() || !private.is_empty() {
+            let keks = pw.as_ref().map(|pw| Kek::from_password(pw, &h.vault_salt, h.argon2_params()).map(|key| vec![key])).transpose()?.unwrap_or_default();
+            match omy_core::file::open_with_keys(&data, &keks, &private).and_then(|o| o.decrypt_all(&data)) {
                 Ok(plain) => {
                     ctx.out.success(&format!(
                         "{} {}（{}，{} 块）",
@@ -110,6 +119,11 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
                 Err(e) => {
                     ctx.out.warn(&format!("{}: {e}", f.display()));
                     failed += 1;
+                    if !matches!(e, omy_core::Error::NoMatchingSlot) {
+                        worst = Some(omy_core::Error::ContentHashMismatch);
+                    } else if worst.is_none() {
+                        worst = Some(omy_core::Error::NoMatchingSlot);
+                    }
                     results.push(json!({
                         "file": f.display().to_string(),
                         "ok": false,
@@ -142,9 +156,12 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     );
 
     if failed > 0 {
-        // 用 core 的错误类型以取得正确的退出码
-        return Err(anyhow::Error::new(omy_core::Error::ContentHashMismatch)
-            .context(format!("{failed} 个文件校验失败")));
+        let why = format!("{failed} 个文件校验失败");
+        return Err(match worst {
+            // 用 core 的错误类型以取得正确的退出码
+            Some(e) => anyhow::Error::new(e).context(why),
+            None => anyhow::anyhow!(why),
+        });
     }
     Ok(())
 }

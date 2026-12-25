@@ -45,6 +45,10 @@ subtle           = "2.6"
 # KeePassXC-Browser 协议用 NaCl box（X25519 + XSalsa20-Poly1305）。不能换成
 # 仓库已有的 ChaCha20-Poly1305：协议字节不兼容，不是同类原语任选其一。
 crypto_box       = { version = "0.9", features = ["std"] }
+# 公钥文件加密使用标准 HPKE；只开启 X25519，不引入用不到的曲线。
+hpke             = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+# hpke 关闭 dalek 默认特性；必须显式恢复私钥析构清零，不能信赖上游注释。
+x25519-dalek     = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 
 # ---- 压缩 ----
 zstd = { version = "0.13", default-features = false }

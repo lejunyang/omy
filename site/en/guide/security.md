@@ -38,7 +38,7 @@ Every encryption tool has limits. Using one outside its design goals produces a 
 
 **Fully hiding metadata.** File sizes, counts and modification times are visible by default.
 
-**Screenshots or screen recording while unlocked.** Once content is on screen it is beyond control.
+**Screenshots or screen recording while unlocked.** Once content is on screen it is beyond control. The Android recent apps screen is an exception: turn on locking when the app goes to the background in Settings and it no longer shows the app content once you have left the app. Android 12 and earlier have no separate switch, so screenshots and screen casting are blocked too.
 
 **Secure erasure on SSDs.** Wear levelling and TRIM make overwrite-based erasure physically unreliable, so omy deliberately **does not offer** a "secure delete" feature — promising something unachievable is worse than not offering it.
 
@@ -90,9 +90,9 @@ The interface also **does not enable** Tauri's `protocol-asset`, which would exp
 
 ## A forgotten password means lost data
 
-There is deliberately no backdoor, master key or recovery phrase.
+There is no backdoor or platform master key. A recovery code configured ahead of time, another password, or the private key corresponding to an allowed public key can provide independent access. If every usable credential is lost, the data cannot be recovered. Local encryption of saved private keys does not defend against malware running as you; export a password-protected backup before migrating.
 
-This is not an oversight: any recovery mechanism is another route around the password, and therefore another attack surface. Back up your passwords yourself.
+Back up access credentials yourself. Removing a public key or password from the current file cannot recall old copies, extracted file keys or plaintext.
 
 ## High KDF profiles cost both ways
 

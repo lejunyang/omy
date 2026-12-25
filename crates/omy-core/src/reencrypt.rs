@@ -28,7 +28,7 @@
 //! 唯一诚实的表述是：轮换让这份文件从此与旧密码无关，**但不能收回已经泄露
 //! 的副本**。UI 不能把它说成「彻底作废旧密码」。
 
-use crate::crypto::{Fek, Kek, header_mac};
+use crate::crypto::{Kek, header_mac};
 use crate::error::{Error, Result};
 use crate::file::{EncryptOptions, EncryptedFile, RandomMaterial};
 use crate::header::{FixedHeader, HEADER_MAC_LEN, SLOT_AREA_LEN, SLOT_AREA_OFFSET, flags};
@@ -38,10 +38,8 @@ use crate::tlv::types;
 /// 轮换的结果。
 #[derive(Debug)]
 pub struct RotateOutcome {
-    /// 重新加密后的完整文件字节。
+    /// 重新加密后的完整文件字节。[`rotate_file`] 直接写回磁盘，这里为空。
     pub bytes: Vec<u8>,
-    /// 解开原文件时命中的 slot 下标。
-    pub opened_slot: u16,
     /// 轮换后占用的 slot 数量。
     pub slot_used: usize,
     /// 明文字节数，供调用方展示「重写了多少数据」。
@@ -83,7 +81,15 @@ pub fn replace_plaintext_preserving_slots(
     metadata: &ReplacementMetadata,
     new_base_nonce: [u8; 7],
 ) -> Result<EncryptedFile> {
-    let opened = crate::file::open(data, unlock)?;
+    replace_plaintext_preserving_slots_with_keys(data, unlock, &[], plaintext, metadata, new_base_nonce)
+}
+
+/// 私钥解锁的外部编辑回写。沿用原 FEK 与授权，只替换载荷与内容相关元数据。
+pub fn replace_plaintext_preserving_slots_with_keys(
+    data: &[u8], unlock: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], plaintext: &[u8],
+    metadata: &ReplacementMetadata, new_base_nonce: [u8; 7],
+) -> Result<EncryptedFile> {
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
     if opened.is_container() {
         return Err(Error::MalformedHeader {
             reason: "container payload cannot be replaced as a single file",
@@ -110,12 +116,8 @@ pub fn replace_plaintext_preserving_slots(
     opts.media_meta = metadata.media_meta.clone();
     opts.moov_cache = metadata.moov_cache.clone();
 
-    // encrypt_with_fek 需要一个 KEK 来造临时槽区；该槽区马上会被原槽区覆盖。
-    // 使用实际命中的 KEK，避免传入一个不相关候选使中间产物不可自检。
-    let keeper = unlock
-        .get(opened.kek_index)
-        .ok_or(Error::NoMatchingSlot)?
-        .duplicate();
+    // 临时槽区马上会被原字节覆盖；私钥访问不伪造 KEK 或对称槽下标。
+    let keepers: Vec<Kek> = opened.kek_index.and_then(|index| unlock.get(index)).map(|k| vec![k.duplicate()]).unwrap_or_default();
     let rnd = RandomMaterial {
         file_uuid: old.file_uuid,
         base_nonce: new_base_nonce,
@@ -123,7 +125,7 @@ pub fn replace_plaintext_preserving_slots(
     };
     let mut out = crate::file::encrypt_with_fek(
         plaintext,
-        &[keeper],
+        &keepers,
         &old.vault_salt,
         &opts,
         &rnd,
@@ -196,62 +198,82 @@ pub fn rotate_fek(
     keep: &[Kek],
     rnd: &RandomMaterial,
 ) -> Result<RotateOutcome> {
-    rotate_fek_with_progress(data, unlock, keep, rnd, None, None)
+    rotate_fek_with_keys(data, unlock, &[], keep, None, rnd)
 }
 
-/// 与 [`rotate_fek`] 相同，但分别回报解密与加密两个阶段的进度。
-///
-/// 分成两个回调而不是合成一条总进度：轮换要把载荷**读一遍再写一遍**，
-/// 合成一条会让进度条在中点莫名减速，用户以为卡住了。
+/// 私钥也可打开待轮换文件；公钥集合为 None 时保留原授权，Some 时显式替换。
+/// 绝不能搬旧封装：轮换生成新的 FEK，所有公钥入口必须重新封装它。
 ///
 /// # Errors
 ///
 /// 与 [`rotate_fek`] 一致。
-pub fn rotate_fek_with_progress(
-    data: &[u8],
+pub fn rotate_fek_with_keys(
+    data: &[u8], unlock: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keep: &[Kek],
+    public_keys: Option<&[crate::asymmetric::PublicKey]>, rnd: &RandomMaterial,
+) -> Result<RotateOutcome> {
+    let opened = crate::file::open_with_keys(data, unlock, private_keys)?;
+    let source = crate::source::MemorySource::new(data)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let (_, plaintext_size) = rotate_stream(&opened, &source, keep, public_keys, rnd, &mut out, None)?;
+    Ok(RotateOutcome { bytes: out.into_inner(), slot_used: keep.len(), plaintext_size })
+}
+
+/// 轮换磁盘文件并原子写回，内存占用与文件大小无关。
+///
+/// 进度按明文字节回报；读和写同步推进，所以只有一条进度。
+///
+/// # Errors
+///
+/// 与 [`rotate_fek`] 一致；另外读写失败、或保留的钥匙打不开新文件时返回。
+/// 出错时原文件不变。
+pub fn rotate_file(
+    path: &std::path::Path,
     unlock: &[Kek],
     keep: &[Kek],
-    rnd: &RandomMaterial,
-    decrypting: Option<ProgressFn<'_>>,
-    encrypting: Option<ProgressFn<'_>>,
+    progress: Option<ProgressFn<'_>>,
 ) -> Result<RotateOutcome> {
-    if keep.is_empty() {
-        return Err(Error::MalformedHeader {
-            reason: "refusing to leave a file with zero key slots; it could never be opened again",
-        });
+    let opened = crate::file::open(&crate::scan::read_header_area(path)?, unlock)?;
+    let source = crate::source::LocalFileSource::open(path)?;
+    let mut out = crate::fsatomic::AtomicWriter::create(path)?;
+    let (head, plaintext_size) =
+        rotate_stream(&opened, &source, keep, None, &RandomMaterial::generate(), &mut out, progress)?;
+    // 先确认每把保留的钥匙都能打开，再覆盖原文件
+    for k in keep {
+        crate::file::open(&head, &[k.duplicate()])?;
     }
+    out.commit()?;
+    Ok(RotateOutcome { bytes: Vec::new(), slot_used: keep.len(), plaintext_size })
+}
 
-    // 完整 open：验头部 MAC。跳过的话会把篡改后的字段连同新 MAC 一起签进去。
-    let opened = crate::file::open(data, unlock)?;
-    let header = FixedHeader::parse(data)?;
+/// 边解密边用新 FEK 重新加密到 `out`，返回新头部与明文长度。
+///
+/// `opened` 必须来自完整的 open（验过头部 MAC），否则会把篡改后的字段连同新 MAC
+/// 一起签进去。
+fn rotate_stream<S: crate::source::BlockSource, W: std::io::Write + std::io::Seek>(
+    opened: &crate::file::OpenedFile,
+    source: &S,
+    keep: &[Kek],
+    public_keys: Option<&[crate::asymmetric::PublicKey]>,
+    rnd: &RandomMaterial,
+    out: &mut W,
+    progress: Option<ProgressFn<'_>>,
+) -> Result<(Vec<u8>, u64)> {
+    let header = &opened.header;
+    let mut opts = rebuild_options(opened, header, keep.len())?;
+    if let Some(keys) = public_keys { opts.public_keys = keys.to_vec(); }
+    if keep.is_empty() && opts.public_keys.is_empty() { return Err(Error::MalformedHeader { reason: "refusing to leave a file without key access" }); }
 
-    // decrypt_all 会在文件写有内容哈希时自动校验。这一步必须在换 FEK 之前
-    // 做：若原文件载荷已经坏了，重新加密只会把损坏的明文用新密钥固定下来，
-    // 而且旧密文被覆盖后再也无从追查。
-    let plain = opened.decrypt_all_with_progress(data, decrypting)?;
-
-    let opts = rebuild_options(&opened, &header, keep.len())?;
-
-    // 新 FEK。file_uuid 与 base_nonce 由调用方通过 rnd 传入新值——
+    // encrypt_stream 内部生成新 FEK，file_uuid 与 base_nonce 由 rnd 传入新值——
     // 载荷密钥是 HKDF(FEK, file_uuid)，两者都换才能保证新旧密文之间
     // 不共用任何 (key, nonce)
-    let fek = Fek::random();
-    let enc: EncryptedFile = crate::file::encrypt_with_fek_and_progress(
-        &plain,
-        keep,
-        &header.vault_salt,
-        &opts,
-        rnd,
-        &fek,
-        encrypting,
+    let mut plain = crate::source::PlaintextReader::new(source, opened)?;
+    let written = crate::file::encrypt_stream(
+        &mut plain, header.plaintext_size, keep, &header.vault_salt, &opts, rnd, out, progress, None,
     )?;
-
-    Ok(RotateOutcome {
-        bytes: enc.bytes,
-        opened_slot: opened.slot_index,
-        slot_used: keep.len(),
-        plaintext_size: plain.len() as u64,
-    })
+    // 原文件写有内容哈希时在这里校验，不通过就丢弃产物：载荷已经坏了还继续，
+    // 只会把损坏的明文用新密钥固定下来，旧密文被覆盖后再也无从追查
+    let size = plain.finish()?;
+    Ok((written.head, size))
 }
 
 /// 从已打开的文件里把加密选项原样重建出来。
@@ -346,6 +368,8 @@ fn rebuild_options(
         media_meta,
         moov_cache,
         folder_index,
+        public_keys: opened.public_keys()?,
+        reserve_key_access: opened.has_key_access(),
     })
 }
 

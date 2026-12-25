@@ -107,8 +107,9 @@ pub async fn remote_cache_remove_file(
 ///
 /// # Errors
 ///
-/// 位置不存在，或驱动为查权限发起的请求失败时返回。**前端收到错误时不要回落到
-/// 位置级能力**：那恰好是把上界当成实际能力用，等于这层收窄没做。按只读处理。
+/// 位置不存在，或驱动为查权限发起的请求失败时返回。飞书只收窄到实际 scope，
+/// 文件夹资源权限仍由写操作检查；不能把它的返回值声称为已验证的编辑权限。
+/// **前端收到错误时不要回落到位置级能力**：那恰好是把上界当成实际能力用，等于这层收窄没做。按只读处理。
 #[tauri::command]
 pub async fn remote_effective_caps(
     reg: tauri::State<'_, Arc<PlaceRegistry>>,
@@ -251,9 +252,10 @@ pub async fn remote_cache_pin(
     //
     // 不登记会怎样：用户点完「转为永久」界面上什么都没有，而预热一个
     // 几 MB 的文件要好几秒，看起来像没点上。
-    // 总量用前端给的 size：RemoteSource 自己不知道明文大小，
-    // 而这个值本来就是列表里显示的那个，两处一致
-    let total = req.size;
+    // 飞书列表可能暂未给大小，任务总量与重试登记必须以已探测来源为准。
+    let total = source.total_size();
+    let mut req = req;
+    req.size = total;
     // 显示名由调用方给。
     //
     // 不在这里按分隔符切 id 去猜：Telegram 的条目 id 形如
@@ -289,20 +291,9 @@ pub(super) fn run_pin(
 ) -> CmdResult<u64> {
     use crate::transfers::TaskState;
 
-    let h2 = Arc::clone(h);
-    let app2 = app.clone();
-    let xfer2 = Arc::clone(xfer);
-    let r = tokio::task::block_in_place(|| {
-        source.pin_with_progress(&mut |done| {
-            h2.set_done(done);
-            xfer2.tick(&app2, &h2);
-            while h2.is_paused() && !h2.is_canceled() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            !h2.is_canceled()
-        })
-    })
-    .map_err(|e| to_cmd_err(&e));
+    let mut progress = crate::transfers::TaskProgress::new(app, xfer, h);
+    let r = tokio::task::block_in_place(|| source.pin_with_progress(&mut progress))
+        .map_err(|e| to_cmd_err(&e));
     if h.is_canceled() {
         return Err(CmdError::code("remote_canceled"));
     }
@@ -319,6 +310,7 @@ pub(super) fn run_pin(
             xfer.finish(app, h.id(), TaskState::Done);
         }
         Err(e) => {
+            crate::feishu_cmds::emit_permission(app, e, &req.place_id);
             crate::applog::error(
                 "pin",
                 &format!(

@@ -53,11 +53,30 @@ pub fn extension_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 仅按后缀判断类别与 MIME。
+/// 多大的 `.ts` 算视频。
 ///
-/// 用于没有媒体元信息的文件——文本、SVG 这类不走 ffprobe 的类型。
+/// 手写的 TypeScript 到不了 1 MiB，录下来的电视节目不会这么小。
+const TS_VIDEO_MIN: u64 = 1024 * 1024;
+
+/// 按文件名与大小判断类别与 MIME，用于没有媒体元信息的文件。
+///
+/// `.ts` 有两种东西在用：TypeScript 源码和电视录像。只看后缀一律当文本的话，
+/// 几个 GB 的录像点开是满屏乱码。不去读内容：列网盘目录时那是每个文件多一次
+/// 请求，而大小本来就知道。
 #[must_use]
-pub fn by_extension(name: &str) -> (&'static str, String) {
+pub fn by_name(name: &str, size: Option<u64>) -> (&'static str, String) {
+    if extension_of(name) == "ts"
+        && size.is_some_and(|s| s >= TS_VIDEO_MIN)
+        && let Some(m) = video_mime("ts")
+    {
+        return (kind::VIDEO, m.to_owned());
+    }
+    by_extension(name)
+}
+
+/// 仅按后缀判断类别与 MIME。
+#[must_use]
+fn by_extension(name: &str) -> (&'static str, String) {
     let ext = extension_of(name);
     if let Some(m) = image_mime(&ext) {
         return (kind::IMAGE, m.to_owned());
@@ -209,6 +228,18 @@ mod tests {
         assert_eq!(extension_of("noext"), "");
         assert_eq!(extension_of(""), "");
         assert_eq!(extension_of(".hidden"), "hidden");
+    }
+
+    /// `.ts` 录像按视频打开，源码按文本打开。
+    ///
+    /// 不这样会怎样：几个 GB 的录像被当成文本读进来，点开是满屏乱码。
+    #[test]
+    fn ts_is_video_only_when_it_is_big() {
+        assert_eq!(by_name("record.ts", Some(3 << 30)), (kind::VIDEO, String::from("video/mp2t")));
+        for size in [Some(20_000), None] {
+            assert_eq!(by_name("main.ts", size).0, kind::TEXT);
+        }
+        assert_eq!(by_name("big.log", Some(3 << 30)).0, kind::TEXT, "只针对 .ts");
     }
 
     #[test]

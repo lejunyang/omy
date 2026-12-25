@@ -44,6 +44,7 @@
 //! UI 必须说"这份文件从此与旧密码无关"，不能说"彻底作废旧密码"。
 
 use crate::commands::{CmdError, CmdResult, Shared};
+use crate::state::SessionTicket;
 use crate::encrypt::{ENCRYPT_PROGRESS_EVENT, EncryptProgress};
 use omy_core::crypto::{Argon2Params, Kek};
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,11 @@ pub struct KeyOutcome {
     pub new_path: String,
     /// 树形时改写的文件数。
     pub files_changed: usize,
+    /// 这次操作可能让恢复码或别的密码失效了，界面要提醒用户重新生成恢复码。
+    ///
+    /// 可否认模式下没有办法探测哪个槽是空的，新钥匙只能赌一个；重新加密则换掉了
+    /// 文件密钥，没有给出来的钥匙一律作废。只能说「可能」：有没有恢复码我们不知道。
+    pub recovery_at_risk: bool,
 }
 
 /// 给一个已加密文件增删改密码。
@@ -132,10 +138,10 @@ pub async fn manage_key(
         return Err(CmdError::code("same_password"));
     }
 
-    let handle: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
     // 两次 Argon2 各几百毫秒，轮换还要重写整个载荷，
     // 必须离开异步执行器，否则 UI 卡住
-    tauri::async_runtime::spawn_blocking(move || run(&handle, &app, &req, action))
+    tauri::async_runtime::spawn_blocking(move || run(&ticket, &app, &req, action))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
@@ -251,18 +257,12 @@ fn read_slots(_state: &Shared, req: &SlotQuery) -> CmdResult<SlotList> {
 }
 /// 造一个把 core 进度转成前端事件的回调。
 ///
-/// `stage` / `stages` 直接映射成 `index` / `total_files`，复用前端现成的
-/// 「第 i / n 个」渲染——轮换的两个阶段（读一遍、写一遍）对用户来说正好
-/// 就是"两步"。
-///
 /// 按整百分比节流：不节流的话 256 KiB 分块下处理 1 GB 要发四千多次事件，
 /// IPC 开销反而拖慢操作，进度条也会因刷新过密而卡顿（与 encrypt.rs 同一
 /// 理由，改动时两处都要看）。
 fn progress_cb<'a>(
     app: &'a tauri::AppHandle,
     name: &'a str,
-    stage: usize,
-    stages: usize,
 ) -> impl FnMut(u64, u64) + 'a {
     let mut last_pct = u8::MAX;
     move |done: u64, total: u64| {
@@ -281,8 +281,8 @@ fn progress_cb<'a>(
         let _ = app.emit(
             ENCRYPT_PROGRESS_EVENT,
             EncryptProgress {
-                index: stage,
-                total_files: stages,
+                index: 1,
+                total_files: 1,
                 name: name.to_owned(),
                 done,
                 total,
@@ -437,8 +437,28 @@ fn managed_rewrite(
     omy_core::keyslot::rewrite_slots_managed(data, &[current.duplicate()], &plans, &dir)
         .map_err(map_core_err)
 }
+/// 读文件头。改密码只动头部，不需要把几 GB 的载荷读进内存。
+fn read_head(path: &Path) -> CmdResult<Vec<u8>> {
+    omy_core::scan::read_header_area(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
+        _ => CmdError::code("io_error"),
+    })
+}
+
+/// 换掉文件头，载荷原样保留。写之前逐把确认保留的钥匙都能打开。
+///
+/// 顺序不能反：先覆盖再发现打不开，用户就同时失去了旧文件和访问权。也不能只验
+/// 第一把——新增密码最容易犯的错是新的能开、原来的被挤掉。
+fn write_head(path: &Path, head: &[u8], keep: &[Kek]) -> CmdResult<()> {
+    for k in keep {
+        omy_core::file::open(head, &[k.duplicate()])
+            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
+    }
+    omy_core::file::replace_header_file(path, head).map_err(|_| CmdError::code("io_error"))
+}
+
 fn run(
-    state: &Shared,
+    ticket: &SessionTicket,
     app: &tauri::AppHandle,
     req: &KeyRequest,
     action: Action,
@@ -447,12 +467,9 @@ fn run(
     // 目录走树形分支。不先判断的话 fs::read 会失败并报 io_error，
     // 用户只看到「读写失败」，看不出这是目录
     if path.is_dir() {
-        return run_tree(app, state, path, req, action);
+        return run_tree(app, ticket, path, req, action);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
 
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
     let params = header.argon2_params();
@@ -462,37 +479,25 @@ fn run(
     let next = derive_optional(&req.next, &header.vault_salt, params)?;
     let keep = action.keep(&current, next);
 
-    // 两条路径只差这一步：slot 改写只动头部，轮换要把载荷读一遍再写一遍。
-    // 前后的检查（自证可打开、原子写回、装入会话）完全共用——分开写的话，
-    // 将来加一项检查就必然漏掉一边
-    let (bytes, slot_used) = if action.rewrites_payload() {
+    let (slot_used, recovery_at_risk) = if action.rewrites_payload() {
         // 进度条上显示文件名，让用户知道在处理哪个文件。
         // 取磁盘名而不是解出来的原名：这一步还没解密，而且用户是在列表里
         // 按显示名选中它的
         let shown = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        // 两个阶段各自独立汇报，不合成一条总进度：合成会让进度条在中点
-        // 莫名减速（读的速度和写的速度不一样），用户以为卡住了
-        let mut dec = progress_cb(app, &shown, 1, 2);
-        let mut enc = progress_cb(app, &shown, 2, 2);
-        let out = omy_core::reencrypt::rotate_fek_with_progress(
-            &data,
-            &[current],
-            &keep,
-            &omy_core::file::RandomMaterial::generate(),
-            Some(&mut dec),
-            Some(&mut enc),
-        )
-        .map_err(map_core_err)?;
-        (out.bytes, out.slot_used)
+        let mut tick = progress_cb(app, &shown);
+        let out = omy_core::reencrypt::rotate_file(path, &[current], &keep, Some(&mut tick))
+            .map_err(map_core_err)?;
+        (out.slot_used, true)
     } else if header.has_flag(omy_core::header::flags::SLOT_DIRECTORY) {
         // 这里再开一次只是用 FEK 解头部，不含 Argon2，开销可忽略；
         // 换来的是不必把 OpenedFile 从上面一路传下来
         let opened = omy_core::file::open(&data, &[current.duplicate()])
             .map_err(|_| CmdError::code("wrong_password"))?;
         let out = managed_rewrite(&data, &opened, &current, &keep, action, req.slot_index)?;
-        (out.bytes, out.slot_used)
+        write_head(path, &out.bytes, &keep)?;
+        (out.slot_used, out.may_have_evicted)
     } else {
         // 可否认模式收到 slot_index 要如实拒绝，不能悄悄忽略：
         // 用户以为删掉的是某一个，实际做的是「清掉其余全部」
@@ -501,20 +506,9 @@ fn run(
         }
         let out = omy_core::keyslot::rewrite_slots(&data, &[current], &keep, action.other_slots())
             .map_err(map_core_err)?;
-        (out.bytes, out.slot_used)
+        write_head(path, &out.bytes, &keep)?;
+        (out.slot_used, out.may_have_evicted)
     };
-
-    // 写回前先自证每个保留密码都能打开新文件。逐个验而不是只验第一个：
-    // add 最容易犯的错是新密码能开、原密码被挤掉，只验一个正好漏掉。
-    //
-    // 顺序不能反——先覆盖原文件再发现打不开，用户就同时失去了旧文件
-    // 和访问权
-    for k in &keep {
-        omy_core::file::open(&bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &bytes).map_err(|_| CmdError::code("io_error"))?;
 
     // 把改动后仍然有效的密码装进会话，否则列表会把这个文件显示成
     // 「🔒 需要密码」——用户刚刚才输过密码，再被问一次很荒唐。
@@ -526,7 +520,7 @@ fn run(
     } else {
         &req.next
     };
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         // 必须是累加而不是替换。换成替换会修出一个更糟的缺陷：
         // 一个库里十个文件都用密码 A，用户把其中**一个**改成 B，
         // 替换语义会把会话里的 A 顶掉，于是另外九个文件当场全部锁上——
@@ -544,6 +538,7 @@ fn run(
         is_tree: false,
         new_path: req.path.clone(),
         files_changed: 1,
+        recovery_at_risk,
     })
 }
 
@@ -564,7 +559,7 @@ fn run(
 ///   它们仍然有效）
 fn run_tree(
     app: &tauri::AppHandle,
-    state: &Shared,
+    ticket: &SessionTicket,
     path: &Path,
     req: &KeyRequest,
     action: Action,
@@ -582,8 +577,10 @@ fn run_tree(
     let params = header.argon2_params();
 
     let current = derive(&req.current, &header.vault_salt, params)?;
+    let next = derive_optional(&req.next, &header.vault_salt, params)?;
     // 尽早验密码：让用户等完整棵树才被告知「密码不对」是很糟的体验
-    omy_core::file::open(&head, &[current.duplicate()]).map_err(map_core_err)?;
+    omy_core::tree::verify_tree_password(path, &current, next.as_ref(), &header.vault_salt, header.cipher_id)
+        .map_err(map_core_err)?;
 
     // 可管理模式下的精确删除：从边车与每个文件里清掉指定那一个槽，不动其它
     if let Some(slot) = req.slot_index {
@@ -624,6 +621,7 @@ fn run_tree(
             // 精确删除不改目录名：它由随机 DK 加密，与密码无关
             new_path: path.display().to_string(),
             files_changed: rep.changed,
+            recovery_at_risk: false,
         });
     }
 
@@ -631,7 +629,6 @@ fn run_tree(
     // 这时 keep 就是当前密码本身
     let rotate = action.rewrites_payload();
     let changing_password = !req.next.is_empty();
-    let next = derive_optional(&req.next, &header.vault_salt, params)?;
 
     // 只有轮换才发进度：change 是秒级的，发事件纯属噪音
     let mut tick = progress_tree(app);
@@ -664,7 +661,7 @@ fn run_tree(
     }
 
     if changing_password {
-        state.with_session(|s| {
+        ticket.with_session(|s| {
             // 同样是累加：这个目录下的树换了密码，不代表同一个 vault 里
             // 别处的文件也换了。旧密码留在会话里对它们仍然有用。
             //
@@ -681,6 +678,7 @@ fn run_tree(
         is_tree: true,
         new_path: rep.root.to_string_lossy().into_owned(),
         files_changed: rep.changed,
+        recovery_at_risk: rep.may_have_evicted || rep.payload_rewritten,
     })
 }
 
@@ -688,7 +686,7 @@ fn run_tree(
 ///
 /// 路径里含密文目录名，又长又无意义。名字本身也是密文，用户认不出来，但足以
 /// 对上列表里的条目。
-fn failed_names(rep: &omy_core::tree::RekeyReport) -> Vec<String> {
+pub(crate) fn failed_names(rep: &omy_core::tree::RekeyReport) -> Vec<String> {
     rep.failed
         .iter()
         .map(|(p, err)| {
@@ -771,15 +769,15 @@ pub async fn retry_key_files(
     state: tauri::State<'_, Shared>,
     req: RetryRequest,
 ) -> CmdResult<KeyOutcome> {
-    let handle = std::sync::Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || run_retry(&app, &handle, &req))
+    let ticket = state.ticket();
+    tauri::async_runtime::spawn_blocking(move || run_retry(&app, &ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
 fn run_retry(
     app: &tauri::AppHandle,
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RetryRequest,
 ) -> CmdResult<KeyOutcome> {
     if req.paths.is_empty() {
@@ -814,6 +812,7 @@ fn run_retry(
         &action.keep(&current, next),
         req.rotate,
         action.other_slots(),
+        omy_core::slotdir::SlotKind::Vault,
         if req.rotate { Some(&mut tick) } else { None },
     )
     .map_err(map_core_err)?;
@@ -834,7 +833,7 @@ fn run_retry(
     }
 
     if changing {
-        state.with_session(|s| {
+        ticket.with_session(|s| {
             // 累加。重试场景下尤其不能替换：这次补的是**上次失败的那些**
             // 文件，同一棵树里已经改好的那些用的也是新密码，但别处还有
             // 用旧密码的文件——把旧密码顶掉会让它们凭空锁上
@@ -851,6 +850,7 @@ fn run_retry(
         // 定位当前树，空串会被当成「路径失效」
         new_path: req.root.clone(),
         files_changed: rep.changed,
+        recovery_at_risk: rep.may_have_evicted || rep.payload_rewritten,
     })
 }
 
@@ -920,6 +920,7 @@ fn map_core_err(e: omy_core::Error) -> CmdError {
         E::UnsupportedVersion { .. } | E::UnknownCriticalTlv { .. } => {
             CmdError::code("incompatible_version")
         }
+        E::OutdatedFolder => CmdError::code("folder_outdated"),
         E::HeaderMacMismatch
         | E::ChunkAuthFailed { .. }
         | E::MalformedHeader { .. }
@@ -988,22 +989,19 @@ pub async fn generate_recovery(
     if req.current.is_empty() {
         return Err(CmdError::code("password_required"));
     }
-    let handle: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
     // Argon2 要几百毫秒，必须离开异步执行器，否则 UI 卡住
-    tauri::async_runtime::spawn_blocking(move || run_recovery(&handle, &req))
+    tauri::async_runtime::spawn_blocking(move || run_recovery(&ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
-fn run_recovery(state: &Shared, req: &RecoveryRequest) -> CmdResult<RecoveryOutcome> {
+fn run_recovery(ticket: &SessionTicket, req: &RecoveryRequest) -> CmdResult<RecoveryOutcome> {
     let path = Path::new(&req.path);
     if path.is_dir() {
-        return run_recovery_tree(state, req, path);
+        return run_recovery_tree(ticket, req, path);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
 
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
     let params = header.argon2_params();
@@ -1046,18 +1044,10 @@ fn run_recovery(state: &Shared, req: &RecoveryRequest) -> CmdResult<RecoveryOutc
         .map_err(map_core_err)?
     };
 
-    // 写回前自证：恢复码真的能打开新文件。顺序不能反——先写回再发现
-    // 恢复码无效，用户会拿着一张废纸以为自己有了兜底
-    for k in &keep {
-        omy_core::file::open(&out.bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &out.bytes)
-        .map_err(|_| CmdError::code("io_error"))?;
+    write_head(path, &out.bytes, &keep)?;
 
     // 当前密码仍然有效，装回会话：用户刚输过它，不该再被问一次
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.current, params);
     });
 
@@ -1115,21 +1105,18 @@ pub async fn restore_with_recovery(
     if req.next.is_empty() {
         return Err(CmdError::code("new_password_required"));
     }
-    let handle: Shared = std::sync::Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || run_restore(&handle, &req))
+    let ticket = state.ticket();
+    tauri::async_runtime::spawn_blocking(move || run_restore(&ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
-fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome> {
+fn run_restore(ticket: &SessionTicket, req: &RestoreRequest) -> CmdResult<RestoreOutcome> {
     let path = Path::new(&req.path);
     if path.is_dir() {
-        return run_restore_tree(state, req, path);
+        return run_restore_tree(ticket, req, path);
     }
-    let data = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
-        _ => CmdError::code("io_error"),
-    })?;
+    let data = read_head(path)?;
     let header = omy_core::file::peek_header(&data).map_err(map_core_err)?;
 
     // 解析错误要把 core 的原文带出去。它会说「第 7 个词『acadmic』不在
@@ -1190,16 +1177,10 @@ fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome
         .map_err(map_core_err)?
     };
 
-    for k in &keep {
-        omy_core::file::open(&out.bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
-    }
-
-    omy_core::fsatomic::write_atomic(path, &out.bytes)
-        .map_err(|_| CmdError::code("io_error"))?;
+    write_head(path, &out.bytes, &keep)?;
 
     // 装入新密码：用户刚设完，列表该立刻显形
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.next, params);
     });
 
@@ -1215,7 +1196,7 @@ fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome
 /// 共用一份而不是每个文件各一份：恢复码的用途是「密码忘了，把东西拿
 /// 回来」，每个文件各一份意味着要抄 N 张纸、丢一张少一个文件，与用途相悖。
 fn run_recovery_tree(
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RecoveryRequest,
     path: &Path,
 ) -> CmdResult<RecoveryOutcome> {
@@ -1258,21 +1239,19 @@ fn run_recovery_tree(
         ));
     }
 
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.current, params);
     });
 
     Ok(RecoveryOutcome {
         words: code.to_words().into_iter().map(str::to_owned).collect(),
-        // 树形走 rekey_tree，它不返回 may_have_evicted——整棵树统一改写，
-        // 不存在单文件那种「槽位下标撞车」的情形
-        may_have_evicted: false,
+        may_have_evicted: rep.may_have_evicted,
     })
 }
 
 /// 用恢复码重设整棵树的密码。
 fn run_restore_tree(
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RestoreRequest,
     path: &Path,
 ) -> CmdResult<RestoreOutcome> {
@@ -1311,7 +1290,7 @@ fn run_restore_tree(
         ));
     }
 
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.next, params);
     });
 
@@ -1416,6 +1395,7 @@ mod tests {
     fn core_errors_map_to_distinct_codes() {
         assert_eq!(map_core_err(omy_core::Error::NoMatchingSlot).code, "wrong_password");
         assert_eq!(map_core_err(omy_core::Error::HeaderMacMismatch).code, "corrupted");
+        assert_eq!(map_core_err(omy_core::Error::OutdatedFolder).code, "folder_outdated");
         assert_eq!(
             map_core_err(omy_core::Error::BadMagic { got: [0; 8] }).code,
             "not_encrypted",

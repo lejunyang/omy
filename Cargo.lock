@@ -2348,6 +2348,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpke"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4917627a14198c3603282c5158b815ad5534795451d3c074b53cf3cee0960b11"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "chacha20poly1305",
+ "digest 0.10.7",
+ "generic-array",
+ "hkdf",
+ "hmac 0.12.1",
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,6 +3270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "normpath"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b11ce00d2594068e8a27c9146fdc5cf9f3ac38eb42c7cd34d05fea618873ac9f"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3565,9 +3594,11 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "tokio",
+ "tokio-util",
  "toml 1.1.4+spec-1.1.0",
  "trash",
  "walkdir",
+ "zeroize",
 ]
 
 [[package]]
@@ -3590,12 +3621,14 @@ version = "0.0.1"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "base64 0.22.1",
  "blake2",
  "chacha20poly1305",
  "crc32fast",
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "hpke",
  "proptest",
  "rand_core 0.6.4",
  "serde",
@@ -3604,6 +3637,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "uuid",
+ "x25519-dalek",
  "zeroize",
  "zstd",
 ]
@@ -3621,6 +3655,7 @@ dependencies = [
  "omy-password-manager",
  "omy-remote",
  "omy-secret",
+ "opener",
  "serde",
  "serde_json",
  "sys-locale",
@@ -3628,8 +3663,10 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "tokio-util",
  "toml 1.1.4+spec-1.1.0",
  "trash",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -3781,6 +3818,17 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opener"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c826edd923022c3907477383fc77708fa68807170754fe7be1fd3496c57a1f1c"
+dependencies = [
+ "normpath",
+ "url",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "openssl"
@@ -4549,6 +4597,7 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -7322,6 +7371,17 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core 0.6.4",
+ "zeroize",
 ]
 
 [[package]]

@@ -175,7 +175,7 @@ function mockAdvancedSearch(req: { query: TgAdvancedQuery; cursor: string | null
     const h = mockHit(i);
     if (mockMatches(h, req.query)) hits.push(h);
   }
-  return { hits, cursor: to < MOCK_HISTORY ? String(to) : null, scanned: to };
+  return { hits, cursor: to < MOCK_HISTORY ? String(to) : null, scanned: to, text_by_server: false };
 }
 
 // 字段与 omy-config 的真实配置一致：设置页直接读 cfg.defaults.* 等，少一节就整页渲染失败
@@ -210,6 +210,7 @@ export function installMockIpc(): void {
       case 'storage_access': return { granted: true, mode: 'not-applicable' };
       case 'list_places': return places;
       case 'browse_directory': return delay(listDir(args?.dir || ROOT));
+      case 'probe_disguised': return [];
       case 'parent_of': {
         const d: string = args?.path || '';
         if (d === ROOT || !d.startsWith(ROOT)) return null;
@@ -218,6 +219,7 @@ export function installMockIpc(): void {
       case 'scan_directory': return [];
       case 'probe_one': return { is_encrypted: false };
       case 'remote_place_list': return remotePlaces;
+      case 'telegram_detached_list': return [{ id: 'p9', name: '旧账号' }];
       case 'virtual_places': return [{ id: 'v1', name: '精选合集', encrypted: false, unlocked: false }];
       case 'transfer_list': return transfers;
       case 'device_status': return { opened: true, paired_count: 2 };

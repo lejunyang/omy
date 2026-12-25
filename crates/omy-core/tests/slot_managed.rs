@@ -244,3 +244,40 @@ fn deniable_file_reports_no_directory() {
     assert!(!opened.is_slot_managed());
     assert!(opened.slot_directory().is_err(), "可否认模式不该给出目录");
 }
+
+#[test]
+fn two_versions_of_a_file_do_not_reveal_what_changed() {
+    // 不这样会怎样：改密码前后各留一份（网盘的历史版本、备份）的人，把两份槽位
+    // 目录的密文一异或就得到明文的差，不用任何密码就能看出哪个槽被删、哪个是恢复码。
+    let (first, owner, _, _, dir) = three_key_file();
+    let raw = |bytes: &[u8]| {
+        let opened = omy_core::file::open(bytes, &[owner.duplicate()]).expect("打开");
+        opened.tlvs.find(omy_core::tlv::types::SLOT_DIRECTORY).expect("目录").value.clone()
+    };
+    let clear = |bytes: &[u8], dir: &SlotDirectory, slot: usize| {
+        let mut after = *dir;
+        after.set(slot, SlotEntry::empty()).expect("清空");
+        let plans: Vec<SlotPlan> = (0..omy_core::header::SLOT_COUNT)
+            .map(|i| if i == slot { SlotPlan::Clear } else { SlotPlan::Keep })
+            .collect();
+        let out = rewrite_slots_managed(bytes, &[owner.duplicate()], &plans, &after).expect("改写");
+        (out.bytes, after)
+    };
+    let (second, dir2) = clear(&first, &dir, 1);
+    let (third, dir3) = clear(&second, &dir2, 2);
+
+    let versions = [(raw(&first), dir), (raw(&second), dir2), (raw(&third), dir3)];
+    for (i, (ct_a, dir_a)) in versions.iter().enumerate() {
+        for (ct_b, dir_b) in versions.iter().skip(i + 1) {
+            assert_eq!(ct_a.len(), ct_b.len(), "长度变了文件头就对不上");
+            let diff: Vec<u8> =
+                dir_a.encode().iter().zip(dir_b.encode()).map(|(a, b)| a ^ b).collect();
+            // 密文里正文可能在标签前面，也可能在后面，两种摆法都不能露出明文的差
+            let ct_diff: Vec<u8> = ct_a.iter().zip(ct_b).map(|(a, b)| a ^ b).collect();
+            assert!(!ct_diff.windows(diff.len()).any(|w| w == diff), "两个版本推得出改了什么");
+        }
+    }
+    // 改写过的还要读得回来，否则之后再也管理不了这个文件的密码
+    let opened = omy_core::file::open(&third, &[owner.duplicate()]).expect("打开");
+    assert_eq!(opened.slot_directory().expect("目录").encode(), dir3.encode());
+}

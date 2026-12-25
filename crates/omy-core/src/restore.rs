@@ -196,15 +196,32 @@ impl RestoreReport {
 /// 所有问题都进报告，由调用方决定怎么展示。
 #[must_use]
 pub fn restore_metadata(root: &Path, idx: &ContainerIndex) -> RestoreReport {
+    restore_metadata_at(
+        idx.entries.iter().map(|e| (root.join(e.path.join(std::path::MAIN_SEPARATOR_STR)), e)),
+    )
+}
+
+/// 同 [`restore_metadata`]，但由调用方指明每个条目实际落在哪。
+///
+/// 解包时有些条目会改名（平台不允许的字符、只差大小写的重名）。按原名去找的话，
+/// 轻则漏掉它们的时间，重则把时间设到另一个文件上。
+pub(crate) fn restore_metadata_at<'a>(
+    items: impl Iterator<Item = (std::path::PathBuf, &'a crate::container::ContainerEntry)>,
+) -> RestoreReport {
     let mut rep = RestoreReport::default();
 
     // 一个循环处理所有类型。曾经把目录拆出来按深度倒序处理，理由是
     // 「设子项会更新父目录的 mtime」——实测证明那是错的（见模块文档），
     // 于是删掉了那段排序
-    for e in &idx.entries {
-        let p = root.join(e.path.join(std::path::MAIN_SEPARATOR_STR));
+    for (p, e) in items {
+        // 符号链接自己的权限位没有意义（Linux 上恒为 0777），时间也没有可移植的
+        // 设法。而 set_permissions 会**跟随**链接：照着设的话，被指向的文件会被
+        // 改成谁都能写
+        if e.kind == crate::container::EntryKind::Symlink {
+            continue;
+        }
         if !p.exists() {
-            // 落盘阶段跳过或改名的条目，那边已经报告过，这里不重复记
+            // 落盘阶段跳过的条目，那边已经报告过，这里不重复记
             continue;
         }
         apply(&p, &e.meta, &e.display_path(), &mut rep);

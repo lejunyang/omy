@@ -11,15 +11,24 @@ import { encryptable, reload, restorable } from './local';
 
 /* ---------------- 加密与解锁 ---------------- */
 
-/** 把没能加密进去的条目写成一句话；没有则返回空串。只列前几个，其余给数量。 */
-function skippedText(items: { skipped: { path: string; reason: string }[] }[]): string {
-  const all = items.flatMap((it) => it.skipped);
+interface Skipped { path: string; reason: string }
+
+/** 还原结果里的一项。后端把空的列表整个省掉，所以都是可选的。 */
+interface Restored {
+  output: string;
+  adjusted?: string[];
+  skipped?: [path: string, reason: string][];
+  metadata?: { unsupported?: [code: string, count: number][] };
+}
+
+/** 把漏掉的条目写成一句话；没有则返回空串。只列前几个，其余给数量。 */
+function skippedText(key: string, all: Skipped[]): string {
   if (!all.length) return '';
   const names = all
     .slice(0, 3)
     .map((s) => i18n.t('notice.skipped_item', { path: s.path, reason: i18n.te(s.reason, s.reason) }))
     .join(i18n.t('notice.skipped_sep'));
-  return i18n.tn('notice.encrypt_skipped', all.length, { names });
+  return i18n.tn(key, all.length, { names });
 }
 
 /** 加密选中的路径。 */
@@ -53,7 +62,10 @@ export async function encryptSelected(opts) {
     state.credentials = await api.credentialCount().catch(() => state.credentials);
     await reload();
 
-    const skipped = skippedText(summary.items);
+    const skipped = skippedText(
+      'notice.encrypt_skipped',
+      summary.items.flatMap((it: { skipped: Skipped[] }) => it.skipped),
+    );
     if (summary.failed.length) {
       // 部分失败要说清楚哪些失败了，不能只报个数字。
       // 用户需要知道是哪个文件出了问题才能处理
@@ -95,7 +107,8 @@ export async function restoreSelected(opts) {
   // 字段是 entry_id 不是 id：DirEntry 里的 id 专指「已登记的 FileEntry
   // 的 id」，与磁盘条目本身区分开
   const ids = restorable.value.map((e) => e.entry_id).filter(Boolean);
-  if (!ids.length) {
+  const trees = restorable.value.filter((e) => e.is_encrypted_dir).map((e) => e.path);
+  if (!ids.length && !trees.length) {
     state.error = i18n.te('empty_selection');
     return null;
   }
@@ -118,7 +131,14 @@ export async function restoreSelected(opts) {
   }
 
   try {
-    const summary = await api.decryptPaths({ ids, ...opts });
+    const summary = await api.decryptPaths({ ids, trees, ...opts });
+    const items: Restored[] = summary.items;
+    // 用不会自动消失的错误条：没还原出来的文件只剩密文里那一份，用户看漏了
+    // 就可能接着把密文删掉
+    const skipped = skippedText(
+      'notice.restore_skipped',
+      items.flatMap((it) => (it.skipped || []).map(([path, reason]) => ({ path, reason }))),
+    );
 
     if (summary.failed.length) {
       // 部分失败要说清是哪个、为什么。只报数字的话用户无从下手，
@@ -129,8 +149,11 @@ export async function restoreSelected(opts) {
         failed: summary.failed.length,
         reason: i18n.te(first[1], first[1]),
       });
+      if (skipped) state.error += ` ${skipped}`;
+    } else if (skipped) {
+      state.error = skipped;
     } else {
-      setNotice(restoreNotice(summary.items));
+      setNotice(restoreNotice(items));
     }
     return summary;
   } catch (e) {
@@ -151,9 +174,15 @@ export async function restoreSelected(opts) {
  * 元数据那句不能省：解出来的文件时间戳不对是用户会注意到的事，
  * 事先说明「哪些项没还原、为什么」比让他事后怀疑文件坏了要好。
  */
-function restoreNotice(items) {
+function restoreNotice(items: Restored[]): string {
   const where = items[0]?.output || '';
-  const base = i18n.tn('notice.restored', items.length, { path: where });
+  let base = i18n.tn('notice.restored', items.length, { path: where });
+  // 名字变了要说：按原名去找会以为少还原了几个
+  const renamed = items.flatMap((it) => it.adjusted || []);
+  if (renamed.length) {
+    const names = renamed.slice(0, 3).join(i18n.t('notice.skipped_sep'));
+    base += ` ${i18n.tn('notice.restore_renamed', renamed.length, { names })}`;
+  }
 
   // 汇总所有条目的不支持项。同一种原因在多个文件上出现算一次——
   // 用户要知道的是「哪类元数据没还原」，不是每个文件重复一遍
@@ -344,11 +373,11 @@ export async function manageKey(req) {
     // `state.selected = []`，放在前面会被清掉。表现是改完密码一项都没选中，
     // 而列表里的名字又变了，用户会以为操作对象弄错了
     if (moved) state.selected = [r.new_path];
-    setNotice(
-      r.is_tree
-        ? i18n.t('keymgmt.done_tree', { n: r.files_changed })
-        : i18n.t(`keymgmt.done_${r.action}`),
-    );
+    const done = r.is_tree
+      ? i18n.t('keymgmt.done_tree', { n: r.files_changed })
+      : i18n.t(`keymgmt.done_${r.action}`);
+    // 恢复码失效时用户看不出任何异样，要等到真忘了密码那天才发现，所以现在就说
+    setNotice(r.recovery_at_risk ? `${done} ${i18n.t('keymgmt.recovery_at_risk')}` : done);
     return r;
   } catch (e) {
     // 部分失败要说清是哪些文件。i18n.te() 只按码取文案、不做插值，

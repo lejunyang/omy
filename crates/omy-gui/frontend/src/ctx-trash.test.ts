@@ -4,9 +4,15 @@
  * 不这样会怎样：Android 上点它只会报 trash_not_supported，紧挨着的「永久删除」
  * 就成了唯一能用的删除——用户会以为两者一样，误删无法找回。
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeAll } from 'vitest';
 
 vi.mock('./api.js', () => ({ errCode: () => undefined, uiLog: vi.fn() }));
+
+// 第一次加载要转换整个 store 的依赖，机器忙时超过单条用例的 5 秒上限。先热一遍，
+// 之后每条用例重新 import 都走缓存
+beforeAll(async () => {
+  await import('./store');
+}, 60_000);
 
 async function trashItem() {
   vi.resetModules();

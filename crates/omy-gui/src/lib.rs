@@ -43,6 +43,7 @@ pub mod applog;
 mod browse;
 mod citem;
 mod commands;
+mod connect_gate;
 mod decrypt;
 mod device_cmds;
 mod device_key;
@@ -50,8 +51,10 @@ mod devices;
 mod encrypt;
 mod external_edit;
 mod fileops;
+mod file_keys;
 mod keymgmt;
 mod lan;
+mod lan_android;
 mod mime;
 mod place_cmds;
 mod place_files;
@@ -67,6 +70,7 @@ mod settings;
 mod state;
 mod storage;
 mod telegram_cmds;
+mod feishu_cmds;
 pub mod transfers;
 mod vault_reg;
 mod video;
@@ -114,46 +118,30 @@ pub fn run() {
     let for_protocol_remote = Arc::clone(&remote_session);
 
     // 虚拟远程位置注册表：本地「收藏夹式」位置，只存对真实远程文件的引用。
-    // 首帧就载入，侧栏要立即显示它们（同真实位置的理由）。载入失败只记日志、
-    // 不挡启动——收藏坏了不该让整个应用起不来。
     let virtual_registry: Arc<virtual_place::VirtualRegistry> =
         Arc::new(virtual_place::VirtualRegistry::new());
-    if let Err(e) = virtual_registry.load() {
-        applog::warn("virtual", &format!("载入虚拟远程位置失败：{e}"));
-    }
     // 全局已见 vault 登记表：用于「同密码跨 vault 自动解锁」。
-    let vaults: Arc<vault_reg::VaultRegistry> = Arc::new(vault_reg::VaultRegistry::new());
-    #[cfg(not(target_os = "android"))]
-    if let Err(e) = vaults.load() {
-        applog::warn("virtual", &format!("载入 vault 登记表失败：{e}"));
-    }
-    #[cfg(target_os = "android")]
-    let for_setup_vaults = Arc::clone(&vaults);
-    // 把每个已加密虚拟位置自身的 KDF salt 也登记进全局表。必须在启动就做：
-    // 否则该 salt 只在显式解锁该位置时才进表，用户先在别处（本地文件/Telegram）
-    // 用同密码解锁时，全局表没有这个 salt，无法为它派生 KEK，虚拟位置就不会免密
-    // 自动解锁（实测「先解本地，Telegram 开了、虚拟位置仍锁」）。
-    vaults.register_all(&virtual_registry.encrypted_vault_materials());
-    #[cfg(not(target_os = "android"))]
-    restore_saved_places(&place_registry, &vaults);
+    let vaults: Arc<vault_reg::VaultRegistry> = Arc::clone(&shared.vaults);
     // 远程播放：全局密文块缓存（只存密文、按上限 LRU）与打开文件句柄表。
     // 句柄表在协议线程与命令间共享，让多次 Range 请求复用同一来源。
     let remote_cache: Arc<place_files::RemoteCache> =
-        Arc::new(place_files::RemoteCache::from_config());
+        Arc::new(place_files::RemoteCache::default());
     let place_files: Arc<place_files::PlaceFiles> = Arc::new(place_files::PlaceFiles::new());
     let for_protocol_places = Arc::clone(&place_files);
     // 远程列表缩略图句柄表：文件头 token 刷新目录即清；清晰缩略图额外落盘
     // （<缓存根>/rthumbs），重启后直接读盘出清晰图、不重新拉。
-    let thumb_disk = place_files::RemoteCache::resolve_root(
-        omy_config::Config::load()
-            .unwrap_or_default()
-            .remote
-            .cache_dir
-            .clone(),
-    )
-    .and_then(|remote_root| remote_root.parent().map(|p| p.join("rthumbs")));
     let place_thumbs: Arc<place_files::PlaceThumbs> =
-        Arc::new(place_files::PlaceThumbs::with_disk_dir(thumb_disk));
+        Arc::new(place_files::PlaceThumbs::default());
+    let local_data = LocalData {
+        places: Arc::clone(&place_registry),
+        vaults: Arc::clone(&vaults),
+        virtuals: Arc::clone(&virtual_registry),
+        cache: Arc::clone(&remote_cache),
+        thumbs: Arc::clone(&place_thumbs),
+    };
+    // Android 要等 setup 里拿到应用私有目录才能载入，见 LocalData
+    #[cfg(not(target_os = "android"))]
+    local_data.load();
     let for_protocol_thumbs = Arc::clone(&place_thumbs);
     // 远程容器内条目的登记表。与 PlaceFiles 分开：一个管「打开了哪些远程
     // 文件」，一个管「那些文件里的容器条目」，后者跟着前者失效
@@ -175,6 +163,7 @@ pub fn run() {
 
     // Telegram 扫码登录任务。同一时刻只允许一个：并发扫码会让两条流程抢同一份
     // session，而且必然撞限流——Telegram 对 exportLoginToken 的频率限制很紧。
+    let feishu_login: feishu_cmds::SharedLogin = Arc::new(feishu_cmds::LoginState::default());
     let telegram_login: telegram_cmds::SharedLogin = Arc::new(telegram_cmds::LoginTask::new());
     let telegram_phone_login: telegram_cmds::SharedPhoneLogin =
         Arc::new(telegram_cmds::PhoneLoginTask::new());
@@ -196,7 +185,8 @@ pub fn run() {
     let builder = builder
         .plugin(storage::init())
         .plugin(external_edit::init())
-        .plugin(password_manager::init());
+        .plugin(password_manager::init())
+        .plugin(lan_android::init());
 
     let app = match builder
         .manage(Arc::clone(&shared))
@@ -217,6 +207,7 @@ pub fn run() {
         .manage(Arc::clone(&cache_batches))
         .manage(Arc::clone(&advanced_batches))
         .manage(Arc::clone(&telegram_login))
+        .manage(Arc::clone(&feishu_login))
         .manage(Arc::clone(&telegram_phone_login))
         .manage(Arc::clone(&password_managers))
         .manage(Arc::clone(&external_edits))
@@ -252,12 +243,15 @@ pub fn run() {
             commands::pick_folder,
             commands::pick_files,
             browse::browse_directory,
+            browse::probe_disguised,
             browse::list_places,
             browse::parent_of,
             storage::storage_access,
             storage::request_storage_access,
             external_edit::external_edit_open,
             external_edit::external_edit_sync_now,
+            external_edit::external_edit_conflicts,
+            external_edit::external_edit_resolve,
             plain::open_external,
             plain::list_file_associations,
             plain::clear_file_association,
@@ -271,6 +265,10 @@ pub fn run() {
             fileops::delete_paths,
             fileops::rename_path,
             fileops::create_folder,
+            file_keys::file_key_list,
+            file_keys::file_key_manage,
+            file_keys::file_key_pick_backup,
+            file_keys::file_key_access,
             keymgmt::manage_key,
             keymgmt::list_slots,
             device_key::device_key_status,
@@ -317,6 +315,8 @@ pub fn run() {
             place_cmds::remote_place_list,
             place_cmds::remote_secret_status,
             place_cmds::remote_place_remove,
+            place_cmds::remote_place_form,
+            place_cmds::remote_place_edit,
             place_cmds::remote_browse,
             place_cmds::remote_search,
             place_cmds::remote_messages,
@@ -366,6 +366,8 @@ pub fn run() {
             telegram_cmds::telegram_api_id_reset,
             telegram_cmds::telegram_has_session,
             telegram_cmds::telegram_place_detach,
+            telegram_cmds::telegram_detached_list,
+            telegram_cmds::telegram_place_reattach,
             telegram_cmds::telegram_place_delete_account,
             telegram_cmds::telegram_place_rename,
             telegram_cmds::telegram_place_encrypted,
@@ -397,6 +399,13 @@ pub fn run() {
             telegram_cmds::telegram_tdata_check,
             telegram_cmds::telegram_tdata_import,
             telegram_cmds::telegram_login_start,
+            feishu_cmds::feishu_app_check,
+            feishu_cmds::feishu_login_start,
+            feishu_cmds::feishu_login_finish,
+            feishu_cmds::feishu_login_cancel,
+            feishu_cmds::feishu_authorization_open,
+            feishu_cmds::feishu_permission_check,
+            feishu_cmds::feishu_permission_open,
             telegram_cmds::telegram_submit_password,
             telegram_cmds::telegram_login_cancel,
             telegram_cmds::telegram_phone_start,
@@ -413,10 +422,7 @@ pub fn run() {
                 // 安卓的窗口由 tauri.android.conf.json 覆盖成 create: true，
                 // Tauri 在 setup 前就按它建好了 WebView，这里只补设备库路径。
                 if android_setup(app, &for_setup_devices) {
-                    if let Err(e) = for_setup_vaults.load() {
-                        applog::warn("virtual", &format!("载入 vault 登记表失败：{e}"));
-                    }
-                    restore_saved_places(&for_setup_places, &for_setup_vaults);
+                    local_data.load();
                 }
                 external_edit_setup(app, &for_setup_edits);
                 external_edit_timer(
@@ -507,6 +513,49 @@ pub fn run() {
     });
 }
 
+/// 存在应用私有目录里、启动时要读出来的东西。
+///
+/// 收在一起是因为它们有同一个前提：目录已经就绪。Android 上那要等到 setup，
+/// 早先收藏夹与远程缓存各自在更早的地方初始化，拿不到目录就悄悄退回纯内存，
+/// 用户建的收藏每次重启都会消失。以后新增同类数据也放进来。
+struct LocalData {
+    places: Arc<places::PlaceRegistry>,
+    vaults: Arc<vault_reg::VaultRegistry>,
+    virtuals: Arc<virtual_place::VirtualRegistry>,
+    cache: Arc<place_files::RemoteCache>,
+    thumbs: Arc<place_files::PlaceThumbs>,
+}
+
+impl LocalData {
+    /// 首帧之前就要载入，侧栏要立即显示它们。单项失败只记日志、不挡启动：
+    /// 收藏坏了不该让整个应用起不来。
+    fn load(&self) {
+        if let Err(e) = self.vaults.load() {
+            applog::warn("virtual", &format!("载入 vault 登记表失败：{e}"));
+        }
+        if let Err(e) = self.virtuals.load() {
+            applog::warn("virtual", &format!("载入虚拟远程位置失败：{e}"));
+        }
+        // 把每个已加密虚拟位置自身的 KDF salt 也登记进全局表。必须在启动就做：
+        // 否则该 salt 只在显式解锁该位置时才进表，用户先在别处（本地文件/Telegram）
+        // 用同密码解锁时，全局表没有这个 salt，无法为它派生 KEK，虚拟位置就不会免密
+        // 自动解锁（实测「先解本地，Telegram 开了、虚拟位置仍锁」）。
+        self.vaults.register_verified(&self.virtuals.encrypted_vault_materials());
+        restore_saved_places(&self.places, &self.vaults);
+
+        let remote = omy_config::Config::load().unwrap_or_default().remote;
+        let root = place_files::RemoteCache::resolve_root(remote.cache_dir);
+        // 清晰缩略图放在缓存根旁边的 rthumbs
+        self.thumbs.set_disk_dir(
+            root.as_ref().and_then(|r| r.parent()).map(|p| p.join("rthumbs")),
+        );
+        self.cache.reload(root, remote.cache_limit);
+        if let Some(c) = self.cache.snapshot() {
+            std::thread::spawn(move || c.purge_legacy_lists());
+        }
+    }
+}
+
 fn restore_saved_places(
     place_registry: &Arc<places::PlaceRegistry>,
     vaults: &Arc<vault_reg::VaultRegistry>,
@@ -543,7 +592,7 @@ fn restore_saved_places(
     // 冷启动就登记 Telegram vault 材料，让同密码跨位置自动解锁仍然生效。
     for tid in place_registry.telegram_ids() {
         if let Ok(Some(v)) = omy_remote::telegram::session::place_vault(&tid) {
-            vaults.register_all(&[vault_reg::VaultMaterial {
+            vaults.register_verified(&[vault_reg::VaultMaterial {
                 salt: v.salt,
                 m_kib: v.m_kib,
                 t: v.t,
@@ -623,4 +672,16 @@ fn android_setup(app: &tauri::App, devices: &device_cmds::SharedDevices) -> bool
 
     devices.set_default_path(config.join("devices.omy"));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_the_same_everywhere() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        // 不这样会怎样：Release 与 crates.io 用 Cargo.toml 的版本，应用里显示的和
+        // Android 的 versionCode 用 tauri.conf.json 的。只改了前者的话，新 APK 的
+        // versionCode 没变，手机上装了也不算升级
+        assert_eq!(conf["version"], env!("CARGO_PKG_VERSION"), "两处版本号要一起改");
+    }
 }

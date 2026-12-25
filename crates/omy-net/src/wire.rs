@@ -64,6 +64,14 @@ pub enum Request {
     },
     /// 心跳，用于保活与探测连接是否仍然有效。
     Ping,
+    /// 列出 `after` 之后的一页，`None` 表示从头开始。
+    ///
+    /// [`Self::List`] 把所有文件的完整头部塞进一条消息，几个视频或带缩略图的
+    /// 照片就会超出 [`MAX_FRAME`]。保留它只为应答旧版访问端。
+    ListPage {
+        /// 上一页最后一个条目的句柄。
+        after: Option<Handle>,
+    },
 }
 
 /// 服务端响应。
@@ -73,6 +81,15 @@ pub enum Response {
     ListOk {
         /// 共享点内的全部条目，按 handle 排序以保证顺序稳定。
         entries: Vec<Entry>,
+    },
+    /// LISTPAGE 的结果，按 handle 升序。
+    ///
+    /// 头部较大的条目 `header` 为空，由访问端用 READ 从偏移 0 自己取。
+    ListPage {
+        /// 这一页的条目。
+        entries: Vec<Entry>,
+        /// 后面还有没有。
+        more: bool,
     },
     /// STAT 的结果。
     StatOk {
@@ -178,12 +195,14 @@ const T_LIST: u8 = 0x01;
 const T_STAT: u8 = 0x02;
 const T_READ: u8 = 0x03;
 const T_PING: u8 = 0x04;
+const T_LIST_PAGE: u8 = 0x05;
 
 const T_LIST_OK: u8 = 0x81;
 const T_STAT_OK: u8 = 0x82;
 const T_READ_OK: u8 = 0x83;
 const T_PONG: u8 = 0x84;
 const T_ERR: u8 = 0x85;
+const T_LIST_PAGE_OK: u8 = 0x86;
 
 /// 只增不减的写入器。
 struct Writer {
@@ -211,6 +230,16 @@ impl Writer {
         let len = u32::try_from(v.len()).map_err(|_| NetError::FrameTooLarge)?;
         self.u32(len);
         self.raw(v);
+        Ok(())
+    }
+    fn entries(&mut self, entries: &[Entry]) -> Result<()> {
+        self.u32(u32::try_from(entries.len()).map_err(|_| NetError::FrameTooLarge)?);
+        for e in entries {
+            self.raw(&e.handle);
+            self.u64(e.size);
+            self.u32(e.header_len);
+            self.bytes(&e.header)?;
+        }
         Ok(())
     }
     fn finish(self) -> Result<Vec<u8>> {
@@ -256,6 +285,31 @@ impl<'a> Reader<'a> {
         let b = self.take(8)?;
         let arr: [u8; 8] = b.try_into().map_err(|_| NetError::MalformedFrame)?;
         Ok(u64::from_le_bytes(arr))
+    }
+
+    /// 布尔值，只认 0 和 1。
+    fn flag(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(NetError::MalformedFrame),
+        }
+    }
+
+    fn entries(&mut self) -> Result<Vec<Entry>> {
+        let n = usize::try_from(self.u32()?).map_err(|_| NetError::MalformedFrame)?;
+        // 不预分配 n 个元素：n 来自网络。
+        // 每轮循环里的 take 会自然限制真实条目数——
+        // 声称有 40 亿条但只给 10 字节的消息会在第一轮就失败。
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let handle = self.handle()?;
+            let size = self.u64()?;
+            let header_len = self.u32()?;
+            let header = self.bytes()?;
+            out.push(Entry { handle, size, header_len, header });
+        }
+        Ok(out)
     }
 
     fn handle(&mut self) -> Result<Handle> {
@@ -309,6 +363,12 @@ impl Request {
                 w
             }
             Self::Ping => Writer::new(T_PING),
+            Self::ListPage { after } => {
+                let mut w = Writer::new(T_LIST_PAGE);
+                w.u8(u8::from(after.is_some()));
+                w.raw(after.as_ref().map_or(&[][..], |h| &h[..]));
+                w
+            }
         };
         let _ = &mut w;
         w.finish()
@@ -331,6 +391,9 @@ impl Request {
                 Self::Read { handle, offset, len }
             }
             T_PING => Self::Ping,
+            T_LIST_PAGE => Self::ListPage {
+                after: if r.flag()? { Some(r.handle()?) } else { None },
+            },
             _ => return Err(NetError::MalformedFrame),
         };
         r.finish()?;
@@ -347,14 +410,13 @@ impl Response {
         match self {
             Self::ListOk { entries } => {
                 let mut w = Writer::new(T_LIST_OK);
-                let n = u32::try_from(entries.len()).map_err(|_| NetError::FrameTooLarge)?;
-                w.u32(n);
-                for e in entries {
-                    w.raw(&e.handle);
-                    w.u64(e.size);
-                    w.u32(e.header_len);
-                    w.bytes(&e.header)?;
-                }
+                w.entries(entries)?;
+                w.finish()
+            }
+            Self::ListPage { entries, more } => {
+                let mut w = Writer::new(T_LIST_PAGE_OK);
+                w.u8(u8::from(*more));
+                w.entries(entries)?;
                 w.finish()
             }
             Self::StatOk { info } => {
@@ -386,20 +448,10 @@ impl Response {
         let mut r = Reader::new(buf);
         let tag = r.u8()?;
         let resp = match tag {
-            T_LIST_OK => {
-                let n = usize::try_from(r.u32()?).map_err(|_| NetError::MalformedFrame)?;
-                // 不预分配 n 个元素：n 来自网络。
-                // 每轮循环里的 take 会自然限制真实条目数——
-                // 声称有 40 亿条但只给 10 字节的消息会在第一轮就失败。
-                let mut entries = Vec::new();
-                for _ in 0..n {
-                    let handle = r.handle()?;
-                    let size = r.u64()?;
-                    let header_len = r.u32()?;
-                    let header = r.bytes()?;
-                    entries.push(Entry { handle, size, header_len, header });
-                }
-                Self::ListOk { entries }
+            T_LIST_OK => Self::ListOk { entries: r.entries()? },
+            T_LIST_PAGE_OK => {
+                let more = r.flag()?;
+                Self::ListPage { entries: r.entries()?, more }
             }
             T_STAT_OK => {
                 let size = r.u64()?;
@@ -438,6 +490,8 @@ mod tests {
             Request::Ping,
             Request::Stat { handle: h(7) },
             Request::Read { handle: h(9), offset: 1 << 40, len: 4096 },
+            Request::ListPage { after: None },
+            Request::ListPage { after: Some(h(3)) },
         ];
         for c in cases {
             let enc = c.encode().expect("编码应成功");
@@ -450,6 +504,10 @@ mod tests {
     fn response_roundtrip() {
         let cases = vec![
             Response::Pong,
+            Response::ListPage {
+                entries: vec![Entry { handle: h(1), size: 100, header_len: 656, header: Vec::new() }],
+                more: true,
+            },
             Response::ReadOk { data: vec![1, 2, 3, 4] },
             Response::StatOk { info: FileInfo { size: 12345, header_len: 656 } },
             Response::Err { code: ErrCode::NoSuchHandle, msg: "没有这个文件".into() },

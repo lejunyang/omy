@@ -25,6 +25,7 @@ vi.mock('../store', async () => {
 vi.mock('../ask', () => ({ askConfirm: vi.fn(async () => true), askText: vi.fn(async () => null) }));
 
 import PlaceList from './PlaceList.vue';
+import { permissionDialog } from '../feishu-permissions';
 
 const tg = { id: 'p1', kind: 'telegram', name: 'TG' };
 
@@ -53,6 +54,14 @@ describe('PlaceList', () => {
     expect(w.emitted('open')).toEqual([[tg]]);
   });
 
+  it('飞书权限检查绑定当前位置，不会误触进入或删除', async () => {
+    hv.state.remotePlaces = [{id:'fs-test',kind:'feishu',name:'云盘'}];
+    const w=mount(PlaceList);
+    await w.find('[data-feishu-check-place="fs-test"]').trigger('click');
+    expect(permissionDialog.value).toEqual({placeId:'fs-test',name:'云盘'}); // 否则检查会串错位置。
+    expect(w.emitted('open')).toBeUndefined(); // 检查不是进入操作。
+    permissionDialog.value=null;w.unmount();
+  });
   it('列表不空时也有新建入口', async () => {
     const w = mount(PlaceList);
     await w.find('[data-pb="new-remote"]').trigger('click');

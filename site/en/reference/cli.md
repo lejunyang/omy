@@ -70,6 +70,9 @@ omy encrypt [OPTIONS] <PATHS>...
 | `--force` | Overwrite an existing output file; the default is to fail |
 | `--name-mode <MODE>` | `encrypt` / `keep-ext` / `plain` |
 | `--add-password` | Add a key slot, repeatable, up to 8. Interactive only |
+| `--public-key <TEXT_OR_ID>` | Public-key text or a saved fingerprint; repeats, at most 8 per object |
+| `--public-key-file <PATH>` | Public-key text file; repeats |
+| `--no-password` | Public-key-only encryption; no password prompt, originals must be kept |
 | `--kdf-profile <PROFILE>` | `mobile` / `interactive` / `moderate` / `sensitive` |
 | `--vault <PATH>` | Join an existing vault, reusing its salt and KDF parameters |
 | `--cipher <CIPHER>` | `xchacha20` / `aes256gcm` |
@@ -104,9 +107,16 @@ omy decrypt [OPTIONS] <FILES>...
 |---|---|
 | `-o, --output <PATH>` | Output path (single input only) |
 | `--output-dir <DIR>` | Batch output directory |
+| `--force` | Overwrite an existing file or folder. The default is to fail |
 | `--stdout` | Write to standard output. Conflicts with `-o` / `--output-dir` |
-| `--verify-only` | Check without writing |
-| `--ignore-missing-shards` | Emit the available part when shards are missing |
+| `--verify-only` | Check without writing. No plaintext reaches the disk |
+| `--ignore-missing-shards` | Emit the available part when shards are missing, with zeros where nothing could be read |
+
+If the file you name exists, that file is what gets decrypted. Shards are only merged when it does not exist, or when you name a shard such as `xxx.omy.000`.
+
+Even with `--force`, two inputs of one command may not write to the same place. Decrypting onto an existing folder replaces files of the same name and leaves the rest.
+
+If some files in a folder are damaged, the others are still restored, the damaged ones are listed (`failed` or `skipped` in `--json`), and the exit code is 4.
 
 ## info
 
@@ -117,7 +127,7 @@ omy info [OPTIONS] <FILE>
 | Option | Notes |
 |---|---|
 | `--with-password` | Supply a password to see encrypted metadata (original filename etc.) |
-| `--extract-thumbnail <PATH>` | Export the thumbnail (password required, WebP format) |
+| `--extract-thumbnail <PATH>` | Export the thumbnail (password required, WebP format, or JPEG if your FFmpeg has no WebP encoder) |
 
 Without a password the public fields are visible: format version, UUID, cipher, KDF parameters, chunk size, chunk count, ciphertext and plaintext sizes. Slot occupancy always reads "unknown" — unprobeable by design.
 
@@ -283,8 +293,10 @@ It is not a backup. Keep remembering your password.
 :::
 
 One device key covers a whole vault (every file sharing the same `vault_salt`), and
-different vaults are isolated automatically. Folders work too:
-`omy key device <encrypted folder> add`.
+different vaults are isolated automatically. Folders work too: `omy key device <folder> add`.
+An encrypted folder is handled as a whole; for a plain folder it handles the encrypted files and
+encrypted folders directly inside, and lists the ones that use a different password as skipped.
+If nothing could be enrolled no key is kept, and `status` still reports it as not enrolled.
 
 Current platform availability (read this first):
 
@@ -307,6 +319,14 @@ Silicon; only the **Touch ID passwordless unlock** itself is not yet available.
 
 It uses the "any enrolled finger" policy: adding or removing a fingerprint later does
 not invalidate existing device keys.
+
+## key pair / key access
+
+`key pair` manages saved local public/private keys: `list`, `generate <NAME>`, `import-public <NAME> --file <PATH>`, `import-private <NAME> <PATH>`, `export-private <ID> <PATH>` and `remove <ID>`. Private-key import/export requires a backup password through the existing `--password-env`, `--password-file` or `--password-stdin` channels.
+
+`key access <PATH>` manages public-key access for a file, directory container or encrypted tree: `--list` is read-only; `--public-key <TEXT_OR_ID>` / `--public-key-file <PATH>` supplies the entire desired set; `--clear` explicitly removes all public keys but requires a working password entry. Unlock with `--private-key <ID>` or existing password inputs.
+
+`decrypt`, `cat`, `verify` and `scan` also accept repeatable `--private-key <ID>`. An ID is a saved entry's public fingerprint, not private-key text. Without an explicit password channel they use only private keys and do not prompt for a password. Private keys are never printed or placed in encrypted user files. See [Public/private keys](../guide/passwords.md#public-private-keys-and-key-access) for the workflow and old-copy boundary.
 
 ## shard
 
@@ -371,7 +391,8 @@ Exit codes: 2 for usage errors; **3 for a wrong password on an encrypted Telegra
 | `list` | List registered locations (id, r/w, kind, name; never the password) |
 | `show <location>` | Show one location's connection info (no password) |
 | `add-webdav <name> --url <URL>` | Add a WebDAV location |
-| `remove <location>` | Remove a location (registration only; **cloud files untouched**, with a confirm) |
+| `edit-webdav <location>` | Change a WebDAV location's address, username, password or write access |
+| `remove <location>` | Remove a location (registration only; **cloud files untouched**, with a confirm). A Telegram location keeps its sign-in on this machine; `telegram attach` adds it back |
 | `rename <location> <new-name>` | Change the local display name only; the server is not touched |
 
 `add-webdav` options:
@@ -387,6 +408,18 @@ Exit codes: 2 for usage errors; **3 for a wrong password on an encrypted Telegra
 
 Unless you pass `--anonymous`, the password is **required** (interactive hidden input / stdin / file / env); leaving it blank to mean anonymous no longer works. Before saving, it builds the client and lists the root as a liveness probe: an invalid URL or an unreachable server means the location is **not saved**. Like every other command there is **no `--password <plaintext>`**.
 
+`edit-webdav` changes only what you pass and leaves the rest alone:
+
+| Option | Notes |
+|---|---|
+| `--name` / `--url` / `--user` / `--vendor` | New display name, address, username, vendor |
+| `--read-only` / `--writable` | Make it read-only or writable |
+| `--ask-password` | Type a new password interactively |
+| `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | Source of the new password |
+| `--anonymous` | Switch to anonymous access and delete the saved password |
+
+Without a password option the current password is kept. If `--url` points to another server you must supply the password as well, otherwise it fails: the old password is never sent to the new server. When the address, username, password or vendor changes, it first lists the root with the new settings and changes nothing if that fails; changing only the name or write access works offline.
+
 ### Browsing and file operations
 
 | Subcommand | Purpose |
@@ -397,10 +430,10 @@ Unless you pass `--anonymous`, the password is **required** (interactive hidden 
 | `copy <src-loc>:<file> <dst-loc>:<path>` | Copy a remote file verbatim (ciphertext bytes) between two locations |
 | `mkdir <location> <remote-dir>` | Create a remote directory, creating missing parents |
 | `delete <location> <remote-path>` | Delete a remote file or directory (directories recurse; irreversible; confirm by default, `--force` skips it) |
-| `move <location> <src> <dst>` | Rename/move within the same directory; cross-directory move is not supported and errors out |
+| `move <location> <src> <dst>` | Rename/move within the same directory; fails if the target exists unless `--force` is given; cross-directory move is not supported and errors out |
 | `decrypt <location> <remote.omy> <local-dir>` | Stream a single remote `.omy` down-and-decrypt into a local directory |
 
-These write operations take `--force`: by default they **refuse to overwrite** an existing same-name target — add it to confirm. `upload` overwrites an existing remote file, `download` / `decrypt` overwrite an existing local file, `copy` overwrites an existing target remote file. For `delete`, `--force` skips the "permanent delete" confirm.
+These write operations take `--force`: they **refuse same-name overwrites by default**, and force only enables overwrites supported by the provider. Feishu always conflicts on same names; `download` / `decrypt` overwrite local files. For `delete`, `--force` skips the permanent-delete confirmation.
 
 **`ls` / `upload` / `download` / `mkdir` / `delete` / `move` / `cache pin` / `cache unpin` all share one set of `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>`.** That is the **place session password**, not a `.omy` file password, and it is **only actually needed for a per-place-encrypted Telegram place whose local machine key cannot auto-unlock it**: WebDAV places never need it (their password is unwrapped by the local credential-store envelope); an unencrypted Telegram place does not; an encrypted place the machine key can already open does not either. When it is not needed, the command **neither prompts nor consumes stdin** — piping `--password-stdin` at an unencrypted place will not swallow the input a later stage of your pipeline needs. If it *is* needed but no channel was given and you are not on a TTY, you get `TG_PLACE_PASSWORD_REQUIRED` (exit 1).
 
@@ -425,6 +458,26 @@ Real behavior worth knowing:
 
 The cache directory and limit use the same keys as the GUI (`remote.cache_dir` / `remote.cache_limit`). The temporary tier remains internally hashed and block-based. The permanent tier stores complete original files under stable remote identities: Telegram uses `userId/chatId/messageId/server filename`; WebDAV separates sources by normalized URL + username and items by remote-path hash. Copying or merging the whole `pinned` directory lets another machine reuse it after adding the same remote. Ordinary unencrypted remote files remain visible in their original format there.
 
+### Feishu Drive
+
+Authorization failures return `FEISHU_OAUTH_FAILED`, exit 1, and `oauth_diagnostic` (`stage`, fixed `reason`, `http_status`, and Feishu numeric `code`) with `--json`. Local logs retain the same fields; free-text server responses are not echoed.
+
+`omy remote feishu permission-link --app-id <AppID> [--writable]` prints the one-step permission link and a terminal QR code from the App ID alone, with the same scopes as **Enable permissions** in the GUI: `application:application:self_manage` for reading app info plus the selected read/write scopes. `--json` returns `scopes` and `permission_url`. No App Secret is needed and no authorization starts.
+
+`omy remote feishu app-check --app-id <AppID> --app-secret-env <variable>` verifies credentials, queries the app's own user scopes, and lists each required permission: ✓ enabled, ✕ not enabled, ? list unreadable. After exit 0, inspect `state=ready/missing/unavailable`. Missing scopes can proceed through `login` / `reauthorize` so the device page enables and authorizes them; disabled apps block starting. New logins request operation scopes for listing/download/upload/folder creation/deletion, not legacy Drive umbrellas; GUI and CLI share this policy. `--app-permissions-checked` remains compatible but hidden. `invalid_scope / HTTP400 / 21001` at the app-token step permits one public legacy-credential attempt; tokens are neither persisted nor used for Drive. `offline_access` is added only when confirmed by the query.
+
+`omy remote feishu check <location>` checks actual API scopes and reads one root-directory page without creating test files. Completed diagnosis exits 0; scripts inspect `checks` / `directory_access` / `issue`. Connection/login failures exit non-zero. JSON preserves structured results; human output includes a permission link and terminal QR code. No extra app-management scopes are required.
+
+`omy remote feishu reauthorize <location>` reuses protected app credentials for device authorization, keeping the original account, root and read-only/write configuration. A different account is rejected. Ordinary permission failures use `FEISHU_PERMISSION_REQUIRED` with `permission_issue` in JSON. Authorize and check again after scopes take effect. Resource denials are not disguised as missing app scopes, and checks do not verify upload resource permissions.
+
+```sh
+omy remote feishu login --app-id cli_xxx --app-secret-env FEISHU_APP_SECRET
+```
+
+Read-only is the default. `--writable` requests writes, `--root-folder` selects an ordinary folder token or URL, and `--name` sets a local label. App Secret also accepts `--app-secret-file`, `--app-secret-stdin`, or hidden terminal input, never a plaintext argument. Device authorization needs no callback URL; closing or Ctrl+C cancels the wait. Enable and publish the relevant user-identity Drive scope; `offline_access` is optional for refresh, not required for short-term use. GUI/CLI share the configuration and encrypted session; authorize again after changing devices.
+
+File and folder identities are `fs:file:<token>` and `fs:folder:<token>`. `/name/path` and `fs:folder:<token>/child/path` also work; ambiguous names are rejected. `ls` / `upload` / `download` / `copy` / `mkdir` / `delete` are supported, including empty file upload/download/copy. Feishu does not support in-place rename or same-name overwrites: `--force` still conflicts and never deletes an old object first. `remove` only removes registration, leaving remote files and the machine-encrypted session untouched. See [Feishu Drive](../guide/remote-locations#feishu-drive) for current verification limits.
+
 ### Telegram
 
 ```
@@ -439,6 +492,7 @@ omy remote telegram <COMMAND>
 | `phone` | Phone number + code + two-step-password login |
 | `logout <location>` | Remove the location **and destroy** the local session (must log in again to use it) |
 | `detach <location>` | Remove from the list but **keep** the local session (can be re-added without logging in again) |
+| `attach [location]` | Add a removed account back without signing in again; without an argument, list the ones you can add back |
 | `tdata probe` | Probe common local tdata locations (read-only) |
 | `tdata check <dir>` | Check whether a directory looks like tdata (structure only, no decryption) |
 | `tdata import <dir>` | Import a session from desktop tdata: ask the server first, adopt only on success |

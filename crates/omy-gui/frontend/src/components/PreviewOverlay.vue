@@ -24,6 +24,7 @@ import { playing } from '../autolock';
 import OmyVideoPlayer from './OmyVideoPlayer.vue';
 import OmyAudioPlayer from './OmyAudioPlayer.vue';
 import * as i18n from '../i18n';
+import { decodeText, readHead } from '../preview-text';
 import {
   fileUrl,
   remoteFileUrl,
@@ -187,7 +188,11 @@ function onKey(ev: KeyboardEvent) {
 }
 
 const text = ref('');
+/** 文本太长只显示了开头时的说明。 */
+const textNote = ref('');
 const mediaError = ref('');
+/** 图片显示不出来。HEIC 与 TIFF 多数 WebView 都不认。 */
+const imageFailed = ref(false);
 
 const src = computed(() => {
   if (props.inContainer) return containerItemUrl(props.file.id);
@@ -200,9 +205,14 @@ const kind = computed(() => props.file.kind || 'other');
 /** 文本内容取回后渲染。 */
 async function loadText() {
   try {
-    const r = await fetch(src.value);
-    if (!r.ok) throw new Error(String(r.status));
-    text.value = await r.text();
+    const { bytes, total } = await readHead(src.value);
+    text.value = decodeText(bytes);
+    if (total > bytes.length) {
+      textNote.value = i18n.t('playback.text_truncated', {
+        shown: i18n.formatSize(bytes.length),
+        total: i18n.formatSize(total),
+      });
+    }
   } catch {
     text.value = i18n.te('preview_failed');
   }
@@ -266,6 +276,7 @@ onBeforeUnmount(() => {
       <OmyVideoPlayer
         v-else-if="kind === 'video'"
         :src="src"
+        :no-timeline-preview="place"
         autoplay
         @error="onVideoError"
         @play="onVideoPlay"
@@ -286,7 +297,7 @@ onBeforeUnmount(() => {
       <!-- SVG 也走 <img>：浏览器的受限模式会禁掉其中的脚本。
            绝不用 v-html 插入 SVG——那等于执行未知代码 -->
       <img
-        v-else-if="kind === 'image'"
+        v-else-if="kind === 'image' && !imageFailed"
         id="pv"
         ref="media"
         class="pv-img"
@@ -298,15 +309,19 @@ onBeforeUnmount(() => {
         draggable="false"
         @dblclick="toggleZoom"
         @pointerup="onImgPointerUp"
+        @error="imageFailed = true"
       />
 
       <!-- {{ }} 是 textContent 语义，文件内容不会被当成 HTML 解析 -->
-      <pre v-else-if="kind === 'text'" id="pv">{{ text }}</pre>
+      <div v-else-if="kind === 'text'" class="pv-text">
+        <p v-if="textNote" class="pv-note">{{ textNote }}</p>
+        <pre id="pv">{{ text }}</pre>
+      </div>
 
       <!-- 应用内看不了的类型：给一条出路，而不是一句「不支持」就完事。
            PDF、压缩包、Office 文档都会走到这里（文档 §8 的既定设计） -->
       <div v-else class="overlay-msg">
-        <p>{{ i18n.t('playback.cannot_preview') }}</p>
+        <p>{{ i18n.t(imageFailed ? 'playback.image_failed' : 'playback.cannot_preview') }}</p>
         <button v-if="plain" class="btn primary" @click="$emit('external')">
           <AppIcon name="external" /> {{ i18n.t('file.open_external') }}
         </button>

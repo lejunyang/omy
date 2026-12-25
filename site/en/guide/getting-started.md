@@ -147,7 +147,7 @@ omy --json verify archive.omy
 if [ $? -eq 3 ]; then echo "wrong password"; fi
 ```
 
-See [Exit codes](/en/reference/exit-codes) for the full list — and note the caveat about `verify` there.
+See [Exit codes](/en/reference/exit-codes) for the full list.
 
 ## Next
 

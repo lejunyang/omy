@@ -42,6 +42,24 @@ Alpine 等 musl 系统请选择对应架构的 musl CLI；该版本静态链接�
 
 Linux 与 macOS（Intel）的产物经过 CI 编译与打包，但尚未在真机上实测运行；Windows、Android 与 macOS（Apple Silicon）已实测。
 
+### 核对下载的文件
+
+0.0.1 之后的版本附带 `SHA256SUMS.txt`，列出每个文件的 SHA-256。和下载的文件放在同一个目录里核对：
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+# macOS：算出来的值与文件里那一行比较
+shasum -a 256 omy-*.tar.gz
+```
+
+```powershell
+# Windows：算出来的值与文件里那一行比较（大小写不同没关系）
+Get-FileHash .\omy-*.zip -Algorithm SHA256
+```
+
+对得上说明下载没有损坏，与发布页上的是同一个文件。
+
 下载后把 `omy`（Windows 上是 `omy.exe`）可执行文件放到 `PATH` 里的任一目录即可。验证一下：
 
 ```bash
@@ -103,7 +121,7 @@ Linux 的图形界面发行包（deb/rpm/AppImage）也内置 FFmpeg；各平台
 
 - 视频缩略图（图片缩略图不需要 FFmpeg，走的是纯 Rust 的 image crate）
 - 媒体元信息探测与播放路径分级
-- P2 转封装播放（把 MKV 之类的容器转成 fMP4 再喂给播放器）
+- 加密前的视频转换（转成 MP4、压缩）
 
 ### 换成自己的 FFmpeg
 
@@ -132,7 +150,7 @@ ARM64 设备选择 `android-arm64.apk`，x86_64 设备或模拟器选择 `androi
 没有 32 位或通用 APK，每个包只包含对应架构的原生库。
 发布产物未签名，安装前需自行签名，并允许安装未知来源应用。
 
-注意 Android 上没有 FFmpeg，所以视频缩略图与转封装播放不可用；另外回收站也不可用——`trash` crate 在 Android 上不提供任何实现，所以那里的「移到回收站」显示为灰色，只能永久删除，删除前会二次确认。
+注意 Android 上没有 FFmpeg，所以视频缩略图与加密前的视频转换不可用；另外回收站也不可用——`trash` crate 在 Android 上不提供任何实现，所以那里的「移到回收站」显示为灰色，只能永久删除，删除前会二次确认。
 
 ## 下一步
 

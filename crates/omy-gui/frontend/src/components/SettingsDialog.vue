@@ -25,6 +25,8 @@ import { isMobile } from '../viewport';
 import { isAndroid, registerMobileBack } from '../mobile-platform';
 import { setAccent, setTheme } from '../theme';
 import AccentPicker from './AccentPicker.vue';
+import FileKeysDialog from './FileKeysDialog.vue';
+import { fileKeys, refreshFileKeys } from '../file-keys';
 import * as api from '../api';
 import { state, setNotice, reloadRemotePlaces } from '../store';
 
@@ -106,7 +108,7 @@ async function loadFileAssociations() {
     const result = await api.listFileAssociations();
     fileAssociations.value = result?.supported && Array.isArray(result.items) ? result.items : [];
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.file_associations_load_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.file_associations_load_failed'));
   } finally {
     associationLoading.value = false;
   }
@@ -120,7 +122,7 @@ async function removeFileAssociation(item: any) {
     fileAssociations.value = fileAssociations.value.filter((x) => x.extension !== item.extension);
     setNotice(i18n.t('settings.file_association_removed'));
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.file_association_remove_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.file_association_remove_failed'));
   } finally {
     associationRemoving.value = '';
   }
@@ -174,14 +176,23 @@ const CACHE_LIMITS = [
 /** 自动锁定的可选值（秒）。0 表示从不。 */
 const LOCK_OPTIONS = [0, 300, 600, 1800, 3600];
 
+/** 公私钥管理单独成对话框：设置页只放一行摘要，保持与其它设置行一致的布局 */
+const showFileKeys = ref(false);
+const fileKeySummary = computed(() => {
+  const pairs = fileKeys.value.filter((k) => k.has_private_key).length;
+  return i18n.t('file_keys.summary', { pairs, publics: fileKeys.value.length - pairs });
+});
+
 onMounted(async () => {
   try {
     const [c, p] = await Promise.all([api.configGet(), api.configPaths()]);
     cfg.value = c;
     paths.value = p;
     await dkRefresh();
+    // 摘要读不出来不影响其它设置；打开管理对话框时会再读一次并显示错误
+    void refreshFileKeys().catch(() => {});
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.load_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.load_failed'));
   } finally {
     loading.value = false;
   }
@@ -238,7 +249,7 @@ async function save() {
       /* 重建失败不影响配置已保存 */
     }
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.save_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.save_failed'));
     return false;
   }
   return true;
@@ -347,7 +358,7 @@ async function clearCache() {
     const used = await api.remoteCacheClear();
     cacheUsage.value = { ...cacheUsage.value, used: Number(used) || 0 };
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.cache_clear_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.cache_clear_failed'));
   } finally {
     clearing.value = false;
   }
@@ -377,7 +388,7 @@ async function openPinnedPane() {
     await reloadRemotePlaces();
     pinned.value = await api.remoteCacheListPinned();
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.pinned_list_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.pinned_list_failed'));
   } finally {
     pinnedLoading.value = false;
   }
@@ -402,7 +413,7 @@ async function unpinOne(f) {
     setNotice(i18n.t('settings.pinned_unpinned',
       { size: i18n.formatSize(Number(freed) || 0) }));
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.pinned_unpin_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.pinned_unpin_failed'));
   } finally {
     unpinning.value = '';
   }
@@ -529,13 +540,19 @@ async function dkEnroll() {
   dkNotice.value = '';
   error.value = '';
   try {
-    await api.deviceKeyEnroll(state.cwd, dkPassword.value);
+    const r = await api.deviceKeyEnroll(state.cwd, dkPassword.value);
     // 成功后立刻清掉密码：它没有必要在内存里多留一秒
     dkPassword.value = '';
-    dkNotice.value = i18n.t('devicekey.enroll_done');
+    // 没覆盖到的文件要说出来：用户以为全都能免密了，忘了密码就真的打不开它们
+    dkNotice.value = [
+      i18n.t('devicekey.enroll_done'),
+      r.failed.length ? i18n.t('devicekey.enroll_failed', { files: r.failed.join('、') }) : '',
+      r.skipped ? i18n.t('devicekey.enroll_skipped', { n: r.skipped }) : '',
+      r.recovery_at_risk ? i18n.t('keymgmt.recovery_at_risk') : '',
+    ].filter(Boolean).join(' ');
     await dkRefresh();
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'devicekey.enroll_title');
+    error.value = i18n.te(api.errCode(e), i18n.te('device_key_enroll_failed'));
   } finally {
     dkBusy.value = false;
   }
@@ -550,7 +567,7 @@ async function dkForget() {
     dkNotice.value = i18n.t('devicekey.forget_done');
     await dkRefresh();
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'devicekey.forget');
+    error.value = i18n.te(api.errCode(e), i18n.te('device_key_forget_failed'));
   } finally {
     dkBusy.value = false;
   }
@@ -564,7 +581,7 @@ async function openCacheDir() {
   try {
     await api.remoteCacheOpenDir();
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.cache_open_failed');
+    error.value = i18n.te(api.errCode(e), i18n.t('settings.cache_open_failed'));
   }
 }
 
@@ -573,7 +590,7 @@ async function openLogDir() {
   try {
     await api.openLogDir();
   } catch (e) {
-    error.value = i18n.te(api.errCode(e), 'settings.log_open_failed');
+    error.value = i18n.te(api.errCode(e), i18n.te('log_open_failed'));
   }
 }
 </script>
@@ -967,6 +984,16 @@ async function openLogDir() {
           <!-- 安全 -->
           <template v-else-if="(isMobile ? mobilePane : pane) === 'security'">
             <div class="row">
+              <label class="lb">{{ i18n.t('file_keys.title') }}</label>
+              <div class="fld">
+                <div>{{ fileKeySummary }}</div>
+                <button type="button" class="btn small" data-sf="file_keys" @click="showFileKeys = true">
+                  {{ i18n.t('file_keys.manage') }}
+                </button>
+                <div class="desc">{{ i18n.t('file_keys.settings_desc') }}</div>
+              </div>
+            </div>
+            <div class="row">
               <label class="lb">{{ i18n.t('settings.auto_lock') }}</label>
               <div class="fld">
                 <select data-sf="auto_lock_secs" v-model.number="cfg.security.auto_lock_secs">
@@ -1258,6 +1285,7 @@ async function openLogDir() {
         </button>
       </nav>
     </div>
+    <FileKeysDialog v-if="showFileKeys" @close="showFileKeys = false" />
   </div>
 </template>
 

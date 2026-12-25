@@ -24,7 +24,11 @@
 use crate::container::{ContainerIndex, EntryKind};
 use crate::error::{Error, Result};
 use crate::restore::RestoreReport;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+/// [`SkippedEntry::reason`]：内容没通过认证，或载荷缺了一段。
+pub const DAMAGED: &str = "damaged";
 
 /// 未能还原的条目及原因。
 #[derive(Debug, Clone)]
@@ -33,6 +37,51 @@ pub struct SkippedEntry {
     pub path: String,
     /// 稳定代号，同时是 JSON 字段值与翻译键后缀。
     pub reason: &'static str,
+}
+
+/// 给一次还原里的每个条目找位置，保证它们不会互相覆盖。
+///
+/// 密文里两个不同的名字，到磁盘上可能是同一个：Windows 与 macOS 不分大小写，
+/// `a?` 与 `a*` 在 Windows 上都会清理成 `a_`。直接写的话后一个静默盖掉前一个，
+/// 报告里却算成功还原了两个文件。
+#[derive(Debug, Default)]
+pub(crate) struct Placer(HashSet<String>);
+
+impl ExtractReport {
+    /// 是否有文件因内容损坏而没能还原。
+    #[must_use]
+    pub fn has_damage(&self) -> bool {
+        self.skipped.iter().any(|s| s.reason == DAMAGED)
+    }
+}
+
+impl Placer {
+    fn key(p: &Path) -> String {
+        p.to_string_lossy().to_lowercase()
+    }
+
+    /// 记下一个目录。重名的目录合并即可，不需要改名。
+    pub(crate) fn dir(&mut self, p: &Path) {
+        self.0.insert(Self::key(p));
+    }
+
+    /// `p` 会盖掉本次已写出的内容时，换成 `名字 (2).后缀`。返回 (位置, 是否改了名)。
+    ///
+    /// 是否真的相撞由文件系统说了算：区分大小写的系统上 `A` 与 `a` 是两个文件，
+    /// 都该保留原名。
+    pub(crate) fn file(&mut self, p: PathBuf) -> (PathBuf, bool) {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let mut at = p.clone();
+        let mut n = 2u32;
+        while self.0.contains(&Self::key(&at)) && at.symlink_metadata().is_ok() {
+            at = p.with_file_name(format!("{stem} ({n}){ext}"));
+            n = n.saturating_add(1);
+        }
+        self.0.insert(Self::key(&at));
+        let renamed = at != p;
+        (at, renamed)
+    }
 }
 
 /// 解包结果。
@@ -62,11 +111,16 @@ pub struct ExtractReport {
 /// 会在 `target` 里建一层以容器根名命名的目录，条目落在其中——与 CLI
 /// 既有行为一致。容器根名来自索引，不是密文文件名。
 ///
+/// 那层目录若已存在，同名文件会被替换。要不要允许由调用方先用
+/// [`container_root`] 检查：是否覆盖是用户的决定，core 替不了他。
+///
 /// # Errors
 ///
-/// 目录创建失败、路径逃逸、载荷区间越界或逐文件哈希不匹配时返回错误。
-/// 单个符号链接无法还原**不算错误**，记进 `skipped` 继续——为一个链接
-/// 让整个解包失败，代价与收益不成比例。
+/// 目录创建失败、写盘失败、路径逃逸或载荷区间越界时返回错误。
+///
+/// 单个条目的问题**不算错误**，记进 `skipped` 继续：为一个链接、一个坏文件
+/// 让其余内容都拿不出来，代价与收益不成比例。内容损坏的记为 [`DAMAGED`]，
+/// 调用方应当检查 [`ExtractReport::has_damage`] 并如实告诉用户没有完整还原。
 pub fn extract_container(
     idx: &ContainerIndex,
     payload: &[u8],
@@ -105,8 +159,14 @@ pub fn extract_container_with(
     read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>,
     target: &Path,
 ) -> Result<ExtractReport> {
-    let root = target.join(sanitize_filename(&idx.root));
+    let root = container_root(idx, target);
+    if root.is_dir() {
+        // 上次还原到一半被强行结束，临时文件里是明文
+        crate::fsatomic::cleanup_stale(&root);
+    }
     std::fs::create_dir_all(&root).map_err(Error::Io)?;
+    let mut placer = Placer::default();
+    let mut placed: Vec<(PathBuf, &crate::container::ContainerEntry)> = Vec::new();
 
     let mut files = 0usize;
     let mut dirs = 0usize;
@@ -118,6 +178,7 @@ pub fn extract_container_with(
     let mut link_failures: Vec<(String, String)> = Vec::new();
     let mut adjusted: Vec<String> = Vec::new();
     let mut skipped: Vec<SkippedEntry> = Vec::new();
+    let link_map = LinkMap::new(idx);
 
     // 先建所有目录，含空目录——空目录必须显式还原，否则会丢失
     // （文档 05 §2.2 为此在索引里显式记录 dir 条目）
@@ -127,8 +188,13 @@ pub fn extract_container_with(
             if was_adjusted {
                 adjusted.push(e.display_path());
             }
+            if p.is_dir() {
+                crate::fsatomic::cleanup_stale(&p);
+            }
             std::fs::create_dir_all(&p).map_err(Error::Io)?;
             dirs = dirs.saturating_add(1);
+            placer.dir(&p);
+            placed.push((p, e));
         }
     }
 
@@ -136,15 +202,20 @@ pub fn extract_container_with(
         match e.kind {
             EntryKind::File => {
                 let (p, was_adjusted) = safe_join(&root, &e.path)?;
-                if was_adjusted {
+                let (p, renamed) = placer.file(p);
+                if was_adjusted || renamed {
                     adjusted.push(e.display_path());
                 }
                 if let Some(parent) = p.parent() {
                     // 父目录可能因为改名而与上面建的那个不同名，补一次
                     std::fs::create_dir_all(parent).ok();
                 }
-                write_entry(&p, e.offset, e.size, e.hash.as_ref(), read)?;
-                files = files.saturating_add(1);
+                if write_entry(&p, e.offset, e.size, e.hash.as_ref(), read)? {
+                    files = files.saturating_add(1);
+                    placed.push((p, e));
+                } else {
+                    skipped.push(SkippedEntry { path: e.display_path(), reason: DAMAGED });
+                }
             }
             EntryKind::Symlink | EntryKind::Dir => {}
         }
@@ -190,7 +261,7 @@ pub fn extract_container_with(
         //
         // 拒绝而不是改写成安全路径：改写会得到一个指向别处的链接，看着正常
         // 却指错地方，比不建更难发现。如实报告，让用户知道容器里有这么一项。
-        if !link_target_stays_inside(&root, &p, target) {
+        if !link_target_stays_inside(&root, &p, target) || !link_map.stays_inside(&e.path, target) {
             skipped.push(SkippedEntry {
                 path: e.display_path(),
                 reason: "symlink_escapes_root",
@@ -215,7 +286,7 @@ pub fn extract_container_with(
     }
 
     // 必须在这里——所有条目都已落盘。见模块文档
-    let mut metadata = crate::restore::restore_metadata(&root, idx);
+    let mut metadata = crate::restore::restore_metadata_at(placed.into_iter());
 
     // 链接的结果并进同一份报告，而不是在 ExtractReport 上另开两个字段：
     // 对用户来说「链接没能还原」和「权限位没能还原」是同一类信息——这次
@@ -239,51 +310,57 @@ pub fn extract_container_with(
     })
 }
 
+/// 容器会解开到 `target` 下的哪个目录。
+#[must_use]
+pub fn container_root(idx: &ContainerIndex, target: &Path) -> PathBuf {
+    target.join(sanitize_filename(&idx.root))
+}
+
 /// 把一个容器条目分段写到 `path`，边写边算哈希。
 ///
 /// 逐文件哈希校验：容器里某个文件坏了要能精确指出是哪个。整体 AEAD 已经
 /// 保证了完整性，但它只能说「这个容器坏了」。流式写入时哈希要到最后才知道，
-/// 所以不匹配时删掉已写出的文件再报错，不留半成品。
+/// 所以先写临时文件，对上了才换到目标位置：直接写目标的话，中途失败时用户
+/// 原来那份同名文件已经被截断，再删掉半成品就什么都不剩了。
+///
+/// 返回 `false` 表示这个条目的内容坏了、没有写出任何东西。写盘失败、索引本身
+/// 不合法才是错误——那些继续下去也没有意义。
 fn write_entry(
     path: &Path,
     offset: u64,
     size: u64,
     expect: Option<&[u8; 32]>,
     read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>>,
-) -> Result<()> {
+) -> Result<bool> {
     use blake2::digest::{Digest, consts::U32};
-    use std::io::Write as _;
 
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(Error::Io)?);
+    let mut out = crate::fsatomic::AtomicWriter::create(path)?;
     let mut hasher = blake2::Blake2b::<U32>::new();
     let mut done = 0u64;
-    let result = (|| {
-        while done < size {
-            let n = size.saturating_sub(done).min(STREAM_WINDOW);
-            let bytes = read(offset.saturating_add(done), n)?;
-            if bytes.len() as u64 != n {
-                return Err(Error::MalformedHeader {
-                    reason: "container entry payload range out of bounds",
-                });
-            }
-            hasher.update(&bytes);
-            out.write_all(&bytes).map_err(Error::Io)?;
-            done = done.saturating_add(n);
+    while done < size {
+        let n = size.saturating_sub(done).min(STREAM_WINDOW);
+        let bytes = match read(offset.saturating_add(done), n) {
+            Ok(b) => b,
+            Err(e @ Error::MalformedHeader { .. }) => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        if bytes.len() as u64 != n {
+            return Err(Error::MalformedHeader {
+                reason: "container entry payload range out of bounds",
+            });
         }
-        out.flush().map_err(Error::Io)?;
-        if let Some(expect) = expect {
-            let actual: [u8; 32] = hasher.clone().finalize().into();
-            if &actual != expect {
-                return Err(Error::ContentHashMismatch);
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(out);
-        let _ = std::fs::remove_file(path);
+        hasher.update(&bytes);
+        out.write_all(&bytes)?;
+        done = done.saturating_add(n);
     }
-    result
+    if let Some(expect) = expect {
+        let actual: [u8; 32] = hasher.finalize().into();
+        if &actual != expect {
+            return Ok(false);
+        }
+    }
+    out.commit_restored()?;
+    Ok(true)
 }
 
 /// 创建一个符号链接，`target` 是链接内容，`link` 是要创建的路径。
@@ -347,7 +424,78 @@ fn create_symlink(target: &str, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// 链接目标解析后是否仍落在 `root` 内。
+/// 名字在磁盘上的比较形式：先经 [`sanitize_filename`]，再在大小写不敏感的
+/// 平台上折叠。
+fn on_disk_key(name: &str) -> String {
+    let s = sanitize_filename(name);
+    if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+}
+
+/// 容器里全部符号链接，用来按「系统实际会怎么走」推演一条链接。
+///
+/// # 为什么只看单条链接的字面路径不够
+///
+/// [`link_target_stays_inside`] 逐条看都在容器内的链接，串起来可以走出去：
+///
+/// ```text
+/// a/b/up  -> ../..            （容器根，合法）
+/// out     -> a/b/up/../secret （字面上是 a/b/secret，合法）
+/// ```
+///
+/// 系统解析 `out` 时先跟随 `up` 回到根，再执行 `..`，就到了容器外面。
+/// 所以这里带着「哪些路径是链接」的知识，逐个组件地走一遍。
+struct LinkMap<'a>(HashMap<Vec<String>, &'a str>);
+
+impl<'a> LinkMap<'a> {
+    fn new(idx: &'a ContainerIndex) -> Self {
+        let mut map = HashMap::new();
+        for e in idx.entries.iter().filter(|e| e.kind == EntryKind::Symlink) {
+            if let Some(t) = &e.target {
+                // 同一位置先出现的先建出来，后一条会因「已存在」而失败
+                map.entry(e.path.iter().map(|c| on_disk_key(c)).collect::<Vec<_>>())
+                    .or_insert(t.as_str());
+            }
+        }
+        Self(map)
+    }
+
+    /// 从 `link` 所在目录出发走 `target`，全程不离开容器根。
+    fn stays_inside(&self, link: &[String], target: &str) -> bool {
+        // 与系统的 ELOOP 上限同一个量级，兼防循环链接
+        let mut budget = 40u32;
+        let mut at: Vec<String> = Vec::new();
+        let parent: PathBuf = link.iter().take(link.len().saturating_sub(1)).collect();
+        self.walk(&mut at, &parent, &mut budget) && self.walk(&mut at, Path::new(target), &mut budget)
+    }
+
+    fn walk(&self, at: &mut Vec<String>, path: &Path, budget: &mut u32) -> bool {
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if at.pop().is_none() {
+                        return false;
+                    }
+                }
+                Component::Normal(name) => {
+                    at.push(on_disk_key(&name.to_string_lossy()));
+                    if let Some(next) = self.0.get(at.as_slice()) {
+                        let Some(left) = budget.checked_sub(1) else { return false };
+                        *budget = left;
+                        at.pop();
+                        if !self.walk(at, Path::new(next), budget) {
+                            return false;
+                        }
+                    }
+                }
+                Component::Prefix(_) | Component::RootDir => return false,
+            }
+        }
+        true
+    }
+}
+
+/// 单条链接的字面目标是否仍落在 `root` 内。多条串起来的情况见 [`LinkMap`]。
 ///
 /// `link` 是链接自身的落盘路径，`target` 是要写进链接的内容。
 ///
@@ -456,6 +604,10 @@ pub fn safe_join(root: &Path, comps: &[String]) -> Result<(PathBuf, bool)> {
 
 /// 把文件名调整为当前平台可用形式。
 ///
+/// 名字来自密文内部，是不可信输入。结果保证是**单个**路径组件，且不是 `.` 或
+/// `..`——调用方会直接拿它拼到目标目录后面，放过 `..` 就等于让发文件的人决定
+/// 往哪写。
+///
 /// Windows 禁止 `\ / : * ? " < > |`、控制字符，以及一批设备保留名。
 /// **绝不静默丢弃**：调用方会把改过名的项报告给用户（决策 N3）。
 #[must_use]
@@ -499,7 +651,11 @@ pub fn sanitize_filename(name: &str) -> String {
             .chars()
             .map(|c| if c == '/' || c == '\0' { '_' } else { c })
             .collect();
-        if s.is_empty() { String::from("_") } else { s }
+        match s.as_str() {
+            "" | "." => String::from("_"),
+            ".." => String::from("__"),
+            _ => s,
+        }
     }
 }
 
@@ -598,10 +754,10 @@ mod tests {
         b.add_file(vec!["a.txt".into()], 3, Some([0u8; 32]), EntryMeta::default())
             .unwrap();
         let idx = b.finish().unwrap();
-        assert!(
-            extract_container(&idx, b"aaa", &root).is_err(),
-            "哈希不匹配必须报错，不能静默写出坏内容"
-        );
+        let rep = extract_container(&idx, b"aaa", &root).unwrap();
+        assert!(rep.has_damage(), "哈希不匹配必须报告，不能静默写出坏内容");
+        assert_eq!((rep.files, rep.skipped[0].path.as_str()), (0, "a.txt"), "要指出是哪个");
+        assert!(!rep.root.join("a.txt").exists(), "坏内容不能落盘");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -893,6 +1049,122 @@ mod tests {
         assert_eq!(sanitize_filename("CON"), "_CON");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename(""), "_");
+    }
+
+    #[test]
+    fn failed_extract_keeps_the_file_already_there() {
+        // 原地截断写入时，哈希对不上会先毁掉用户现有的同名文件，再把半成品
+        // 删掉——旧内容和新内容都没了。
+        let target = tmp("keep-existing");
+        std::fs::create_dir_all(target.join("r")).unwrap();
+        std::fs::write(target.join("r/a.txt"), b"mine").unwrap();
+        let mut b = ContainerBuilder::new("r");
+        b.add_file(vec!["a.txt".into()], 3, Some([9u8; 32]), EntryMeta::default()).unwrap();
+        assert!(extract_container(&b.finish().unwrap(), b"bad", &target).unwrap().has_damage());
+        assert_eq!(std::fs::read(target.join("r/a.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(target.join("r")).unwrap().count(), 1, "不能留下临时文件");
+    }
+
+    #[test]
+    fn names_that_collide_on_disk_are_both_kept() {
+        // Linux 上打包的 `Readme` 与 `README` 到 Windows、macOS 上是同一个文件。
+        // 后写的盖掉先写的，报告却说还原了两个。
+        let target = tmp("case");
+        let mut b = ContainerBuilder::new("r");
+        for name in ["Readme.txt", "README.TXT"] {
+            b.add_file(vec![name.into()], 3, None, EntryMeta::default()).unwrap();
+        }
+        let rep = extract_container(&b.finish().unwrap(), b"onetwo", &target).unwrap();
+        let mut got: Vec<_> = std::fs::read_dir(&rep.root)
+            .unwrap()
+            .flatten()
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got, [b"one".to_vec(), b"two".to_vec()], "两份内容都必须在");
+        let same_file = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(rep.adjusted.len(), usize::from(same_file), "改了名必须报告，没撞名不能乱改");
+
+        // 再解一次到同一个地方是「替换」，不能因为文件已存在就越解越多
+        extract_container(
+            &{
+                let mut b = ContainerBuilder::new("r");
+                b.add_file(vec!["Readme.txt".into()], 3, None, EntryMeta::default()).unwrap();
+                b.finish().unwrap()
+            },
+            b"new",
+            &target,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&rep.root).unwrap().count(), 2);
+        assert_eq!(std::fs::read(rep.root.join("Readme.txt")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restoring_a_link_does_not_open_up_its_target() {
+        // 链接的权限位恒为 0777，而设置权限会跟随链接。照着设的话，私钥之类
+        // 0600 的文件只因为有个链接指着它，就变成谁都能读写。
+        use std::os::unix::fs::PermissionsExt as _;
+        let target = tmp("link-mode");
+        let mut b = ContainerBuilder::new("r");
+        let mode = |m| EntryMeta { mode: Some(m), ..EntryMeta::default() };
+        b.add_file(vec!["key".into()], 1, None, mode(0o600)).unwrap();
+        b.add_symlink(vec!["link".into()], "key".into(), mode(0o777)).unwrap();
+        let rep = extract_container(&b.finish().unwrap(), b"x", &target).unwrap();
+        let got = std::fs::metadata(rep.root.join("key")).unwrap().permissions().mode();
+        assert_eq!(got & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sanitized_name_is_always_one_harmless_component() {
+        // 容器根名、树形目录名都来自密文。放过 `..` 或绝对路径，别人发来的
+        // 一个加密包就能把文件写到用户选的目录之外。
+        for evil in ["..", ".", "", "/etc", "../../x", "/", "a/../b"] {
+            let s = sanitize_filename(evil);
+            let comps: Vec<_> = Path::new(&s).components().collect();
+            assert!(
+                matches!(comps.as_slice(), [Component::Normal(_)]),
+                "{evil:?} 清理后是 {s:?}，拼接后会离开目标目录"
+            );
+        }
+    }
+
+    #[test]
+    fn container_root_name_cannot_leave_the_target() {
+        let base = tmp("evil-root");
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut b = ContainerBuilder::new("..");
+        b.add_file(vec!["evil.txt".into()], 4, None, EntryMeta::default()).unwrap();
+        let rep = extract_container(&b.finish().unwrap(), b"evil", &target).unwrap();
+        assert!(!base.join("evil.txt").exists(), "根名是 .. 时文件写到了目标目录外面");
+        assert!(rep.root.starts_with(&target) && rep.root != target);
+    }
+
+    #[test]
+    fn chained_links_cannot_walk_out() {
+        // 每条单看都在容器内，跟着系统的解析顺序走就出去了。只逐条检查字面
+        // 路径的话，用户点进 `out` 看到的是容器外面的文件。
+        let link = |path: &str, target: &str| {
+            crate::container::ContainerEntry::symlink(
+                path.split('/').map(str::to_owned).collect(),
+                target.to_owned(),
+            )
+        };
+        let check = |entries: Vec<crate::container::ContainerEntry>, i: usize| {
+            let idx = ContainerIndex { root: "r".into(), entries };
+            let map = LinkMap::new(&idx);
+            let e = &idx.entries[i];
+            map.stays_inside(&e.path, e.target.as_deref().unwrap())
+        };
+        let up = || link("a/b/up", "../..");
+        assert!(check(vec![up()], 0), "指回容器根本身是合法的");
+        assert!(!check(vec![up(), link("out", "a/b/up/../secret")], 1), "目标里途经另一条链接");
+        assert!(!check(vec![up(), link("a/b/up/y", "../../e")], 1), "链接自己落在另一条链接下面");
+        assert!(!check(vec![link("x", "y"), link("y", "x")], 0), "循环链接不能死循环");
+        assert!(check(vec![up(), link("ok", "a/b/file")], 1), "正常链接不能误伤");
+        assert!(check(vec![link("lib/so", "so.1"), link("lib/so.1", "so.1.2")], 0), "常见的版本号链接链");
     }
 
     #[test]

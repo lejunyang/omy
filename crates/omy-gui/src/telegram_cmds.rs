@@ -34,7 +34,7 @@ use omy_remote::telegram::phonelogin::{PhoneEvent, PhoneSession};
 use omy_remote::telegram::qrlogin::{QrError, QrEvent, QrSession};
 use omy_remote::telegram::store::{FORWARD_PROTECTED, TelegramStore};
 use omy_remote::telegram::{
-    connect, proxy, resolve_app, resolve_proxy, session as tgsession, tdata, AppIdChoice,
+    connect, proxy, register, resolve_app, resolve_proxy, session as tgsession, tdata, AppIdChoice,
     ContextError, ForwardTarget,
 };
 use omy_remote::telegram::proxy::ConnCheck;
@@ -503,10 +503,58 @@ pub fn telegram_place_detach(
     reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
     place_id: String,
 ) {
+    // 先记下来再摘掉，之后才加得回来
+    if let Err(e) = omy_config::Config::update(|c| {
+        register::detach(&mut c.remote, &place_id);
+        Ok::<(), omy_config::Error>(())
+    }) {
+        eprintln!("[omy] 记录移除的账号失败：{e}");
+    }
     reg.remove(&place_id);
     // 立刻落盘，否则删掉的位置重启后又回来了
     if let Err(e) = reg.persist() {
         eprintln!("[omy] 保存远程位置失败：{e}");
+    }
+}
+
+/// 从列表移除过、可以加回来的账号。
+#[derive(Debug, serde::Serialize)]
+pub struct DetachedAccount {
+    pub id: String,
+    pub name: String,
+}
+
+/// 列出从列表移除过、登录态还在本机的账号。
+#[tauri::command]
+#[must_use]
+pub fn telegram_detached_list() -> Vec<DetachedAccount> {
+    let detached = omy_config::Config::load().map(|c| c.remote.detached).unwrap_or_default();
+    detached.into_iter().map(|p| DetachedAccount { id: p.id, name: p.name }).collect()
+}
+
+/// 把移除过的账号加回列表，不用重新登录。
+///
+/// # Errors
+///
+/// 没有这个账号，或写不了配置时返回。
+#[tauri::command]
+pub fn telegram_place_reattach(
+    reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
+    place_id: String,
+) -> CmdResult<()> {
+    reattach(&reg, &place_id)
+}
+
+fn reattach(reg: &crate::places::PlaceRegistry, place_id: &str) -> CmdResult<()> {
+    let mut back = None;
+    omy_config::Config::update(|c| {
+        back = register::reattach(&mut c.remote, place_id);
+        Ok::<(), omy_config::Error>(())
+    })
+    .map_err(|e| CmdError::with("config_write_failed", detail(&e.to_string())))?;
+    match back {
+        Some(sp) if reg.restore_telegram(&sp) => Ok(()),
+        _ => Err(CmdError::code("remote_no_such_place")),
     }
 }
 
@@ -537,6 +585,13 @@ pub fn telegram_place_delete_account(
     place_id: String,
 ) -> CmdResult<()> {
     reg.remove(&place_id);
+    // 从列表移除过的账号也能走到这里，一并划掉
+    if let Err(e) = omy_config::Config::update(|c| {
+        c.remote.detached.retain(|p| p.id != place_id);
+        Ok::<(), omy_config::Error>(())
+    }) {
+        eprintln!("[omy] 清除移除记录失败：{e}");
+    }
     if let Err(e) = reg.persist() {
         eprintln!("[omy] 保存远程位置失败：{e}");
     }
@@ -637,6 +692,7 @@ pub fn telegram_tdata_check(path: String) -> bool {
 #[tauri::command]
 pub async fn telegram_tdata_import(
     reg: tauri::State<'_, Arc<crate::places::PlaceRegistry>>,
+    state: tauri::State<'_, crate::commands::Shared>,
     path: String,
     passcode: Option<String>,
 ) -> CmdResult<RegisterOutcome> {
@@ -689,11 +745,10 @@ pub async fn telegram_tdata_import(
     // 去重在**建位置之前**做——这样命中时根本不必回滚一个刚建的位置。
     // exclude 传 None：tdata 这条路此刻还没有属于自己的占位。
     if let Some(existing) = dedupe_target(&reg, user_id, None) {
-        // 命中已有账号：不新建。用这次的登录态覆盖已有位置的 session 与连接，
-        // 不留孤儿——tdata 的 session 此刻还没落盘，直接 save_current 到
-        // 已有位置的 id 即可。
-        if let Err(e) = tgsession::save_current(&saved, &existing) {
-            eprintln!("[omy] 覆盖已有账号 session 失败：{e}");
+        // 命中已有账号：不新建，用这次的登录态换掉已有位置的，它设的密码照旧。
+        match tgsession::replace(&saved, &existing, &crate::place_keys::unlock_keks(&state)) {
+            Ok(_) | Err(tgsession::SessionError::NoProtector) => {}
+            Err(e) => return Err(replace_error(&e)),
         }
         reg.update_telegram_connection(&existing, store, proxy.clone(), user_id);
         if let Err(e) = reg.persist() {
@@ -789,7 +844,23 @@ fn dedupe_target(
     exclude: Option<&str>,
 ) -> Option<String> {
     let uid = user_id?;
-    reg.find_telegram_by_user(uid, exclude)
+    if let Some(id) = reg.find_telegram_by_user(uid, exclude) {
+        return Some(id);
+    }
+    // 从列表移除过的同一个账号，加回来接着用
+    let remote = omy_config::Config::load().ok()?.remote;
+    let id = register::detached_of(&remote, user_id)?.id.clone();
+    reattach(reg, &id).ok()?;
+    Some(id)
+}
+
+/// 新的登录态放不进去：这个账号的位置设了密码，还没解锁。
+fn replace_error(e: &tgsession::SessionError) -> CmdError {
+    let code = match e {
+        tgsession::SessionError::PlaceLocked => "tg_relogin_locked",
+        _ => "tg_session_unreadable",
+    };
+    CmdError::with(code, detail(&e.to_string()))
 }
 
 /// # 每次调用都新建一个位置，**不再复用已有的**
@@ -838,13 +909,10 @@ pub async fn telegram_place_connect(
 
     // 去重：这个账号是不是已经加过了？此处还没建位置，exclude 传 None。
     if let Some(existing) = dedupe_target(&reg, user_id, None) {
-        // 命中已有账号：不新建。用这次更新鲜的登录态覆盖已有位置的连接，
-        // 并把 PENDING 那份 session 收编成已有位置的（覆盖旧的），
-        // 绝不留孤儿 session 文件。
+        // 命中已有账号：不新建。把 PENDING 那份 session 收编成已有位置的，它设的密码
+        // 照旧。先收编再换连接：位置锁着时收编不了，那就什么都不该变
+        tgsession::adopt_pending(&app, &existing, &keks).map_err(|e| replace_error(&e))?;
         reg.update_telegram_connection(&existing, store, proxy.clone(), user_id);
-        if let Err(e) = tgsession::adopt_pending(&existing) {
-            eprintln!("[omy] 覆盖已有账号 session 失败：{e}");
-        }
         if let Err(e) = reg.persist() {
             eprintln!("[omy] 保存 Telegram 位置失败：{e}");
         }
@@ -863,7 +931,7 @@ pub async fn telegram_place_connect(
     //
     // 不做这一步的话，下次启动按位置 id 去找必然落空，用户要重新扫码——
     // 而 pending 那份还躺在磁盘上，成了谁也不认领的孤儿。
-    if let Err(e) = tgsession::adopt_pending(&id) {
+    if let Err(e) = tgsession::adopt_pending(&app, &id, &keks) {
         eprintln!("[omy] 收编 Telegram 登录态失败：{e}");
     }
 
@@ -975,6 +1043,7 @@ pub(crate) fn telegram_session_unlocked(place_id: &str, state: &crate::commands:
 pub fn telegram_place_encrypt(
     state: tauri::State<'_, crate::commands::Shared>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
+    cache: tauri::State<'_, Arc<crate::place_files::RemoteCache>>,
     place_id: String,
     password: String,
     kdf_profile: Option<String>,
@@ -989,10 +1058,12 @@ pub fn telegram_place_encrypt(
     let app = config_app_id();
     tgsession::encrypt_place_with_password(&app, &place_id, password.as_bytes(), params, &session_keks)
         .map_err(|e| CmdError::with("tg_encrypt_failed", detail(&e.to_string())))?;
+    // 加密之前浏览留下的列表快照是明文，里面有对话名和文件名
+    cache.clear_meta();
     // 加密刚落盘，pw_kdf 已可读出：登记进全局 vault 表，让这个位置密码与
     // 其它同密码的库互通。
     if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
-        vault_reg.register_all(&[crate::vault_reg::VaultMaterial {
+        vault_reg.register_verified(&[crate::vault_reg::VaultMaterial {
             salt: v.salt, m_kib: v.m_kib, t: v.t, p: v.p,
         }]);
     }
@@ -1041,7 +1112,7 @@ pub fn telegram_place_decrypt(
 ///
 /// 密码为空返回 `tg_unlock_empty_pw`；密码与已解锁 KEK 都开不了返回
 /// `tg_unlock_wrong`；不是加密格式 / 没存过返回 `tg_unlock_not_encrypted`。
-#[tauri::command]
+#[tauri::command(async)] // 要跑好几次 Argon2，放在主线程会卡住整个窗口
 pub fn telegram_place_unlock(
     state: tauri::State<'_, crate::commands::Shared>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
@@ -1051,6 +1122,7 @@ pub fn telegram_place_unlock(
     if password.is_empty() {
         return Err(CmdError::code("tg_unlock_empty_pw"));
     }
+    let ticket = state.ticket();
     let session_keks = crate::place_keys::session_keks(&state);
     let app = config_app_id();
     // 先验证密码能解出 session（也确认它确实是加密格式）
@@ -1063,27 +1135,16 @@ pub fn telegram_place_unlock(
     // 并把该位置 vault 登记进全局表，再用已证实正确的密码为表里**所有** vault
     // 重派生 KEK——于是同密码的本地 .omy、其它远程/虚拟位置一并自动解锁。
     // 这里密码已通过 place_secret 开槽验证，不是仅凭 Argon2 派生成功。
-    state.with_session(|sess| {
-        if let Ok(Some((kek, salt))) = tgsession::place_password_kek(&place_id, password.as_bytes())
-        {
-            sess.add_kek(
-                "远程位置密码",
-                omy_core::session::CredentialKind::Vault,
-                &salt,
-                kek,
-            );
-        }
-        if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
-            let material = crate::vault_reg::VaultMaterial {
-                salt: v.salt,
-                m_kib: v.m_kib,
-                t: v.t,
-                p: v.p,
-            };
-            vault_reg.register_all(&[material]);
-            vault_reg.install_everywhere(sess, password.as_bytes(), "远程位置密码");
-        }
-    });
+    let mut keys = omy_core::session::SessionKeys::new();
+    if let Ok(Some((kek, salt))) = tgsession::place_password_kek(&place_id, password.as_bytes()) {
+        keys.add_kek("远程位置密码", omy_core::session::CredentialKind::Vault, &salt, kek);
+    }
+    if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
+        let material = crate::vault_reg::VaultMaterial { salt: v.salt, m_kib: v.m_kib, t: v.t, p: v.p };
+        vault_reg.register_verified(&[material]);
+        vault_reg.install_everywhere(&mut keys, password.as_bytes(), "远程位置密码");
+    }
+    ticket.with_session(|s| s.absorb(&keys)).ok_or_else(|| CmdError::code("locked_meanwhile"))?;
     Ok(true)
 }
 
@@ -1124,16 +1185,29 @@ pub async fn ensure_connected(
     place_id: &str,
     keks: &[omy_core::crypto::Kek],
 ) -> CmdResult<()> {
-    let Some(p) = reg.get(place_id) else {
-        return Ok(()); // 位置不存在由调用方自己报，这里不越俎代庖
-    };
-    if p.kind != "telegram" {
+    reg.retry_password(place_id);
+    // 位置不存在由调用方自己报，这里不越俎代庖
+    if reg.get(place_id).is_none_or(|p| p.kind != "telegram") {
         return Ok(());
     }
     let proxy = global_proxy()?;
-    if telegram_store_connected(&p.store) && p.connected_proxy == proxy {
-        return Ok(());
-    }
+    let ready = || {
+        reg.get(place_id)
+            .is_none_or(|p| telegram_store_connected(&p.store) && p.connected_proxy == proxy)
+    };
+    reg.connecting
+        .once(place_id, ready, || connect_place(reg, place_id, proxy.clone(), keks))
+        .await
+}
+
+/// 真正建连并换掉占位。只由 [`ensure_connected`] 在排到队之后调用。
+async fn connect_place(
+    reg: &Arc<crate::places::PlaceRegistry>,
+    place_id: &str,
+    proxy: Option<String>,
+    keks: &[omy_core::crypto::Kek],
+) -> CmdResult<()> {
+    let Some(p) = reg.get(place_id) else { return Ok(()) };
     // 每次建连都解析全局策略。自动模式会重新读取当前系统代理，因此端口变化
     // 不需要修改任何 Telegram 位置；已有连接使用的代理不同则在这里换新。
     // api_id 必须与当初登录落盘时同源，否则 SessionMismatch 拒用旧 session。
@@ -1182,15 +1256,9 @@ pub async fn ensure_connected(
     };
     let backfilled = p.user_id.is_none() && user_id.is_some();
     let store = TelegramStore::from_connection(conn.client, conn.runner);
-    // 换掉占位：先摘再加，否则会并存两条。
-    reg.remove(place_id);
-    reg.add_telegram_with_id(
-        String::from(place_id),
-        p.name.clone(),
-        store,
-        proxy,
-        user_id,
-    );
+    // 原地换掉占位。不能先摘再加：摘掉的那一瞬别的命令会报「没有这个位置」，
+    // 重新加还会把它挪到侧栏最后；连接期间用户改的名字也会被冲掉
+    reg.update_telegram_connection(place_id, store, proxy, user_id);
     // 补取了 user id 就落盘一次，让它下次启动也在（否则每次进都要重取）
     if backfilled
         && let Err(e) = reg.persist() {
@@ -1213,7 +1281,7 @@ pub async fn ensure_connected(
 fn telegram_store_connected(store: &omy_remote::PlaceStore) -> bool {
     match store {
         omy_remote::PlaceStore::Telegram(t) => t.is_connected(),
-        omy_remote::PlaceStore::WebDav(_) => false,
+        _ => false,
     }
 }
 

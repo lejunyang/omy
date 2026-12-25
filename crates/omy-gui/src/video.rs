@@ -84,7 +84,7 @@ pub struct VideoInfo {
     /// 它比普通文本字幕多一个代价：转成 mov_text 后文字还在，但字体、
     /// 颜色、定位、卡拉OK 特效全部丢失。界面据此多给一个选项。
     pub has_styled_subtitles: bool,
-    /// 转封装到 MP4 时音轨会怎样：`copy` / `to_aac` / `drop`。
+    /// 转封装到 MP4 时音轨会怎样：`copy` / `to_aac` / `partial` / `drop`。
     ///
     /// 这个判断放在后端算，而不是让前端按编码名猜：它依赖「容器能装下
     /// 哪些编码」与「有没有 AAC 编码器」两件事，前端重复实现一遍迟早
@@ -97,12 +97,18 @@ pub struct VideoInfo {
     pub mp4_subtitle_plan: String,
 }
 
-/// 把 `AudioPlan` 转成前端用的字符串。
-const fn plan_name(p: AudioPlan) -> &'static str {
-    match p {
-        AudioPlan::Copy => "copy",
-        AudioPlan::ToAac => "to_aac",
-        AudioPlan::Drop => "drop",
+/// 把各条音轨的处理方式归纳成前端用的一个词。
+///
+/// `drop` 是一条都不剩，`partial` 是丢了一部分——对用户来说前者没有声音，
+/// 后者多半只是少了一种语言，不能用同一句话。
+fn plan_name(plans: &[AudioPlan]) -> &'static str {
+    let dropped = plans.iter().filter(|p| **p == AudioPlan::Drop).count();
+    if dropped == 0 {
+        if plans.contains(&AudioPlan::ToAac) { "to_aac" } else { "copy" }
+    } else if dropped == plans.len() {
+        "drop"
+    } else {
+        "partial"
     }
 }
 
@@ -177,7 +183,7 @@ pub async fn video_info(state: tauri::State<'_, Shared>, token: String) -> CmdRe
         let caps = omy_media::capabilities();
         let plan = omy_media::convert::plan_audio(
             Container::Mp4,
-            a.map(|x| x.codec.as_str()),
+            &info.audio.iter().map(|x| x.codec.clone()).collect::<Vec<_>>(),
             caps.can_encode_aac(),
         );
 
@@ -213,7 +219,7 @@ pub async fn video_info(state: tauri::State<'_, Shared>, token: String) -> CmdRe
             subtitle_codecs: sub_codecs,
             has_bitmap_subtitles: has_bitmap,
             has_styled_subtitles: has_styled,
-            mp4_audio_plan: plan_name(plan).to_owned(),
+            mp4_audio_plan: plan_name(&plan).to_owned(),
             mp4_subtitle_plan: sub_plan_name(sub_plan).to_owned(),
         })
     })
@@ -297,6 +303,7 @@ pub struct ConvertResult {
 /// - `unknown_file`：token 未登记
 /// - `ffmpeg_unavailable` / `encoder_unavailable`：能力不足
 /// - `bad_container`：容器名不认得
+/// - `convert_probe_failed`：读不出源文件里有哪些音轨和字幕
 /// - `convert_failed`：FFmpeg 失败
 #[tauri::command]
 pub async fn convert_video(
@@ -341,18 +348,17 @@ pub async fn convert_video(
         // 音轨与字幕的计划都要按**实际的**源文件算，不能信前端传过来的：
         // 对话框开着的时候文件可能被替换，而更常见的是前端的判断本来就
         // 和后端不一致。一次探测同时拿两样，不要探两遍
-        let probed = omy_media::probe::probe(omy_media::probe::Source::Path(&src)).ok();
-        let audio_codec = probed
-            .as_ref()
-            .and_then(|i| i.audio.first().map(|a| a.codec.clone()));
-        let sub_codecs: Vec<String> = probed
-            .as_ref()
-            .map(|i| i.subtitles.iter().map(|s| s.codec.clone()).collect())
-            .unwrap_or_default();
+        //
+        // 探测失败就不转。当成「没有音轨、没有字幕」接着转的话，它们会被悄悄丢掉，
+        // 用户往往在删了原片之后才发现
+        let probed = omy_media::probe::probe(omy_media::probe::Source::Path(&src))
+            .map_err(|_| CmdError::code("convert_probe_failed"))?;
+        let audio_codecs: Vec<String> = probed.audio.iter().map(|a| a.codec.clone()).collect();
+        let sub_codecs: Vec<String> = probed.subtitles.iter().map(|s| s.codec.clone()).collect();
 
         let plan = omy_media::convert::plan_audio(
             container,
-            audio_codec.as_deref(),
+            &audio_codecs,
             caps.can_encode_aac(),
         );
         let sub_plan = if req.drop_subtitles {
@@ -367,8 +373,9 @@ pub async fn convert_video(
 
         let opts = ConvertOptions {
             container,
-            audio: plan,
+            audio: plan.clone(),
             subtitles: sub_plan,
+            source_video: probed.primary_video().map(|v| v.codec.clone()),
             faststart: req.faststart,
             video_encode: req.encode.as_ref().map(|e| VideoEncode {
                 encoder: e.encoder.clone(),
@@ -398,7 +405,7 @@ pub async fn convert_video(
             size: r.size,
             original_size,
             warnings: r.warnings,
-            audio_plan: plan_name(plan).to_owned(),
+            audio_plan: plan_name(&plan).to_owned(),
             subtitle_plan: sub_plan_name(sub_plan).to_owned(),
         })
     })
@@ -660,8 +667,15 @@ mod tests {
     /// 计划名与枚举一一对应，前端按这几个字符串分支。
     #[test]
     fn plan_names_are_stable() {
-        assert_eq!(plan_name(AudioPlan::Copy), "copy");
-        assert_eq!(plan_name(AudioPlan::ToAac), "to_aac");
-        assert_eq!(plan_name(AudioPlan::Drop), "drop");
+        use AudioPlan::{Copy, Drop, ToAac};
+        for (plans, name) in [
+            (&[][..], "copy"),
+            (&[Copy], "copy"),
+            (&[Copy, ToAac], "to_aac"),
+            (&[Copy, Drop], "partial"),
+            (&[Drop, Drop], "drop"),
+        ] {
+            assert_eq!(plan_name(plans), name);
+        }
     }
 }

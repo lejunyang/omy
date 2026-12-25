@@ -493,11 +493,13 @@ impl Conversation {
 /// 缓存它是为了让 `read_range` 不必为每次读都重新拉一遍消息——那会让一次视频
 /// seek 变成两次请求，而 Telegram 对请求频率很敏感。
 #[derive(Clone)]
-struct CachedMedia {
-    /// 下载位置。**会过期**（`file_reference` 有时效），过期后要重新 list。
-    location: tl::enums::InputFileLocation,
+pub(super) struct CachedMedia {
+    /// 下载位置。**会过期**（`file_reference` 有时效），过期后要重新取那条消息。
+    pub(super) location: tl::enums::InputFileLocation,
     /// 字节数。
-    size: u64,
+    pub(super) size: u64,
+    /// 文件存在哪个数据中心；空表示先问账号所在的那个。
+    pub(super) dc: Option<i32>,
 }
 
 /// 把一次读取收敛到文件尾之内。
@@ -545,6 +547,11 @@ fn is_migrated_away(peer: &grammers_client::peer::Peer) -> bool {
     }
 }
 
+/// 普通账号单个文件的上限：最多 4000 片，每片 512 KiB。
+const MAX_UPLOAD: u64 = 4000 * 512 * 1024;
+/// Premium 账号的上限，片数翻倍。
+const MAX_UPLOAD_PREMIUM: u64 = 2 * MAX_UPLOAD;
+
 /// 从对话对象推导当前账号能否发送消息/媒体，以及能否删除消息。
 ///
 /// `ChatBannedRights` 里的布尔值表示“被禁止”，不是“被允许”，所以这里必须取反。
@@ -562,7 +569,9 @@ fn conversation_permissions(peer: &grammers_client::peer::Peer) -> (bool, bool) 
     };
 
     match peer {
-        Peer::User(_) => (true, false),
+        // 「收藏夹」（Saved Messages）是和自己的对话，里面全是自己的东西。
+        // 和别人的私聊仍不给删：那里删除会连对方那份一起删掉
+        Peer::User(user) => (true, user.is_self()),
         Peer::Group(group) => match &group.raw {
             tl::enums::Chat::Chat(chat) => {
                 if chat.left || chat.deactivated {
@@ -1221,6 +1230,8 @@ pub struct TelegramStore {
     /// 逐个下、下完一个就通过事件把那张卡片的图标补上（对齐官方「列表先出、
     /// 头像后补」）。下载本身仍在 store（要用 client），只是由命令层驱动节奏。
     pending_avatars: Mutex<Vec<(i64, grammers_client::media::ChatPhoto)>>,
+    /// 服务端要求暂停请求到什么时候。
+    quiet_until: Mutex<Option<std::time::Instant>>,
     /// 分片大小。
     ///
     /// 可配置而不是写死常量，这样实测出真实约束后改一处即可，也便于单测。
@@ -1256,11 +1267,13 @@ impl std::fmt::Debug for TelegramStore {
 
 /// 把 grammers 的错误翻成本 crate 的错误。
 ///
-/// `FLOOD_WAIT` 单独归到 [`Error::RateLimited`]：上层据此决定「等一下自动重试」
+/// 限流单独归到 [`Error::RateLimited`]：上层据此决定「等一下自动重试」
 /// 而不是「报错让用户重来」，两者对用户的观感差别很大。
-fn map_rpc(e: &InvocationError) -> Error {
+pub(super) fn map_rpc(e: &InvocationError) -> Error {
     if let InvocationError::Rpc(r) = e {
-        if r.name.starts_with("FLOOD_WAIT") {
+        // 420 都是「等一会儿再来」。不能只认 FLOOD_WAIT：非会员下载大文件时常见的
+        // 是 FLOOD_PREMIUM_WAIT，漏掉它就会变成一条不能重试的协议错误
+        if r.code == 420 {
             return Error::RateLimited;
         }
         if r.code == 401 {
@@ -1316,6 +1329,7 @@ impl TelegramStore {
             peers: Mutex::new(std::collections::HashMap::new()),
             media: Mutex::new(std::collections::HashMap::new()),
             pending_avatars: Mutex::new(Vec::new()),
+            quiet_until: Mutex::new(None),
             chunk: CHUNK,
         }
     }
@@ -1330,6 +1344,7 @@ impl TelegramStore {
             peers: Mutex::new(std::collections::HashMap::new()),
             media: Mutex::new(std::collections::HashMap::new()),
             pending_avatars: Mutex::new(Vec::new()),
+            quiet_until: Mutex::new(None),
             chunk: CHUNK,
         }
     }
@@ -1348,6 +1363,7 @@ impl TelegramStore {
             peers: Mutex::new(std::collections::HashMap::new()),
             media: Mutex::new(std::collections::HashMap::new()),
             pending_avatars: Mutex::new(Vec::new()),
+            quiet_until: Mutex::new(None),
             chunk: CHUNK,
         }
     }
@@ -1366,7 +1382,29 @@ impl TelegramStore {
             peers: Mutex::new(std::collections::HashMap::new()),
             media: Mutex::new(std::collections::HashMap::new()),
             pending_avatars: Mutex::new(Vec::new()),
+            quiet_until: Mutex::new(None),
             chunk: CHUNK,
+        }
+    }
+
+    /// 翻译一个错误，并记下服务端要求的等待时间。所有请求的错误都走这里。
+    fn rpc_error(&self, e: &InvocationError) -> Error {
+        self.note_limit(e);
+        map_rpc(e)
+    }
+
+    /// 服务端说要等多久就记到什么时候；已经记着更晚的时刻时不缩短。
+    ///
+    /// 只认 `FLOOD_*`：`SLOWMODE_WAIT` 限制的是某个群的发言频率，与别的请求无关。
+    fn note_limit(&self, e: &InvocationError) {
+        let InvocationError::Rpc(r) = e else { return };
+        let Some(secs) = r.value.filter(|_| r.code == 420 && r.name.starts_with("FLOOD")) else {
+            return;
+        };
+        let until = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(u64::from(secs)));
+        if let Ok(mut q) = self.quiet_until.lock() {
+            *q = (*q).max(until);
         }
     }
 
@@ -1485,7 +1523,7 @@ impl TelegramStore {
             let d = match it.next().await {
                 Ok(Some(d)) => d,
                 Ok(None) => break,
-                Err(e) => return Err(map_rpc(&e)),
+                Err(e) => return Err(self.rpc_error(&e)),
             };
             let peer = d.peer();
             let title = peer.name().unwrap_or("(无标题)").to_string();
@@ -1667,7 +1705,7 @@ impl TelegramStore {
         let mut exhausted = false;
         for _ in 0..MAX_PAGE_SCAN {
             let next = if use_search { search.next().await } else { history.next().await };
-            let Some(msg) = next.map_err(|e| map_rpc(&e))? else { exhausted = true; break };
+            let Some(msg) = next.map_err(|e| self.rpc_error(&e))? else { exhausted = true; break };
             if !scan.push(self.advanced_hit(chat, msg))? { break; }
         }
         scan.finish(exhausted)
@@ -1678,7 +1716,7 @@ impl TelegramStore {
         query.validate()?;
         let chat = Conversation::parse_dir_id(dir)?;
         let peer = self.peer_ref(chat).await?;
-        let msgs = self.client()?.get_messages_by_id(peer, ids).await.map_err(|e| map_rpc(&e))?;
+        let msgs = self.client()?.get_messages_by_id(peer, ids).await.map_err(|e| self.rpc_error(&e))?;
         Ok(msgs.into_iter().flatten().map(|m| self.advanced_hit(chat, m)).filter(|h| query.matches(h)).collect())
     }
 
@@ -1701,12 +1739,13 @@ impl TelegramStore {
         let (file_name, file_size) = match media.as_ref().and_then(|m| m.to_raw_input_location().map(|loc| (m, loc))) {
             Some((m, location)) => {
                 let size = media_size(m);
-                if let Ok(mut cache) = self.media.lock() { cache.insert(id.clone(), CachedMedia { location, size }); }
+                if let Ok(mut cache) = self.media.lock() { cache.insert(id.clone(), CachedMedia { location, size, dc: None }); }
                 (Some(media_name(m, msg.id())), Some(size))
             }
             None => (None, None),
         };
-        SearchHit { id, message: msg.id(), date: msg.date().timestamp(), text: msg.text().to_owned(), media: kind, file_name, file_size, thumb_token: None, thumb: media.as_ref().and_then(embedded_thumb), has_link }
+        SearchHit { id, message: msg.id(), date: msg.date().timestamp(), text: msg.text().to_owned(), media: kind, file_name, file_size, thumb_token: None, thumb: media.as_ref().and_then(embedded_thumb), has_link,
+            service: matches!(msg.raw, tl::enums::Message::Service(_)) }
     }
 
     /// 在批量任务创建前校验保护状态与目标能力，不等到首批发送才拒绝。
@@ -1742,7 +1781,7 @@ impl TelegramStore {
             let msg = match it.next().await {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
-                Err(error) => return Err(map_rpc(&error)),
+                Err(error) => return Err(self.rpc_error(&error)),
             };
             let date = msg.date().timestamp();
             if filter.from.is_some_and(|from| date < from) {
@@ -1766,7 +1805,7 @@ impl TelegramStore {
             let size = media_size(&media);
             let name = media_name(&media, msg.id());
             if let Ok(mut cache) = self.media.lock() {
-                cache.insert(id.clone(), CachedMedia { location, size });
+                cache.insert(id.clone(), CachedMedia { location, size, dc: None });
             }
             matched = matched.saturating_add(1);
             if !on_candidate(CacheCandidate {
@@ -1847,7 +1886,7 @@ impl TelegramStore {
             let msg = match it.next().await {
                 Ok(Some(m)) => m,
                 Ok(None) => break,
-                Err(e) => return Err(map_rpc(&e)),
+                Err(e) => return Err(self.rpc_error(&e)),
             };
             scanned += 1;
             // 收一条（collect_media 会顺带缓存下载位置）；没媒体的返回空
@@ -1914,7 +1953,7 @@ impl TelegramStore {
             match it.next().await {
                 Ok(Some(m)) => msgs.push(m),
                 Ok(None) => break,
-                Err(e) => return Err(map_rpc(&e)),
+                Err(e) => return Err(self.rpc_error(&e)),
             }
         }
         // 链接栏的消息多半没有可下载媒体（就是带 URL 的文本），collect_media
@@ -1965,6 +2004,7 @@ impl TelegramStore {
                 CachedMedia {
                     location: loc,
                     size,
+                    dc: None,
                 },
             ));
             out.push(Entry {
@@ -2045,7 +2085,7 @@ impl TelegramStore {
             match it.next().await {
                 Ok(Some(m)) => msgs.push(m),
                 Ok(None) => break,
-                Err(e) => return Err(map_rpc(&e)),
+                Err(e) => return Err(self.rpc_error(&e)),
             }
         }
         Ok(self.rows_from_messages(chat, msgs))
@@ -2073,7 +2113,7 @@ impl TelegramStore {
                     Some(loc) => {
                         let key = id.encode();
                         let size = media_size(&media);
-                        cache.push((key.clone(), CachedMedia { location: loc, size }));
+                        cache.push((key.clone(), CachedMedia { location: loc, size, dc: None }));
                         (Some(key), Some(media_name(&media, msg.id())), Some(size))
                     }
                     None => (None, None, None),
@@ -2153,7 +2193,7 @@ impl TelegramStore {
                 match it.next().await {
                     Ok(Some(m)) => older.push(m),
                     Ok(None) => break,
-                    Err(e) => return Err(map_rpc(&e)),
+                    Err(e) => return Err(self.rpc_error(&e)),
                 }
             }
             // 取满请求条数才可能还有更旧的（空对话/到头时少于这个数）。
@@ -2175,7 +2215,7 @@ impl TelegramStore {
                 match it.next().await {
                     Ok(Some(m)) => newer.push(m),
                     Ok(None) => break,
-                    Err(e) => return Err(map_rpc(&e)),
+                    Err(e) => return Err(self.rpc_error(&e)),
                 }
             }
             newer_full = newer.len() >= after;
@@ -2226,7 +2266,7 @@ impl TelegramStore {
             match it.next().await {
                 Ok(Some(m)) => msgs.push(m),
                 Ok(None) => break,
-                Err(e) => return Err(map_rpc(&e)),
+                Err(e) => return Err(self.rpc_error(&e)),
             }
         }
         // reverse 迭代器按旧→新返回；rows_from_messages 保持入参顺序，所以先转成
@@ -2283,7 +2323,7 @@ impl TelegramStore {
         let results = client
             .forward_messages(target_peer, &ids, source_peer)
             .await
-            .map_err(|e| map_rpc(&e))?;
+            .map_err(|e| self.rpc_error(&e))?;
         Ok(results.into_iter().filter(Option::is_some).count())
     }
 
@@ -2310,7 +2350,7 @@ impl TelegramStore {
                 ttl_period: None,
             })
             .await
-            .map_err(|e| map_rpc(&e))?;
+            .map_err(|e| self.rpc_error(&e))?;
         let chats = match updates {
             tl::enums::Updates::Combined(u) => u.chats,
             tl::enums::Updates::Updates(u) => u.chats,
@@ -2354,20 +2394,43 @@ impl TelegramStore {
         })
     }
 
-    /// 取一个文件的下载位置；缓存里没有就重新列一次那个对话。
-    ///
-    /// 会重新列是因为 `file_reference` 有时效：过期后必须靠重新拉消息换新的，
-    /// 这正是 id 用 `(对话, 消息号)` 而不是用引用本身的原因。
+    /// 取一个文件的下载位置；缓存里没有就去取那条消息。
     async fn locate(&self, id: &TelegramId) -> Result<CachedMedia> {
-        let key = id.encode();
-        if let Some(m) = self.media.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if let Some(m) = self.media.lock().ok().and_then(|m| m.get(&id.encode()).cloned()) {
             return Ok(m);
         }
-        self.list_messages(id.chat, DEFAULT_MESSAGE_PAGE).await?;
+        self.relocate(id).await
+    }
+
+    /// 重新取那条消息，拿到没过期的下载位置。
+    ///
+    /// 按消息号精确取，**不能靠重列对话**：列表只有最新一批，几周前的文件不在
+    /// 里面，从收藏打开旧文件就会报「找不到」。
+    async fn relocate(&self, id: &TelegramId) -> Result<CachedMedia> {
+        let key = id.encode();
+        self.message_file(id).await?;
         self.media
             .lock()
             .ok()
             .and_then(|m| m.get(&key).cloned())
+            .ok_or_else(|| Error::NotFound(format!("找不到消息：{key}")))
+    }
+
+    /// 按消息号取那条消息里的文件，并更新下载位置缓存。
+    async fn message_file(&self, id: &TelegramId) -> Result<Entry> {
+        let key = id.encode();
+        let peer = self.peer_ref(id.chat).await?;
+        let msgs = self
+            .client()?
+            .get_messages_by_id(peer, &[id.message])
+            .await
+            .map_err(|e| self.rpc_error(&e))?;
+        // 先清掉旧的：消息已删时不能又把过期的那份拿出来
+        if let Ok(mut m) = self.media.lock() {
+            m.remove(&key);
+        }
+        self.collect_media(msgs.into_iter().flatten().collect(), id.chat)
+            .pop()
             .ok_or_else(|| Error::NotFound(format!("找不到消息：{key}")))
     }
 
@@ -2387,6 +2450,10 @@ impl TelegramStore {
     /// id 非法、消息已删、无缩略图或网络失败时返回 `None`（调用方保留占位图）。
     pub async fn thumb_full(&self, dir_id: &str) -> Option<Vec<u8>> {
         let id = TelegramId::decode(dir_id).ok()?;
+        // 缩略图是成批在后台取的，限制期内继续要只会让限制更久
+        if self.cooldown().is_some() {
+            return None;
+        }
         let client = self.client().ok()?;
         let peer = self.peer_ref(id.chat).await.ok()?;
         let msgs = client.get_messages_by_id(peer, &[id.message]).await.ok()?;
@@ -2395,7 +2462,56 @@ impl TelegramStore {
     }
 }
 
+/// 真正走网络的 [`FileRpc`](super::download::FileRpc)。
+struct StoreRpc<'a> {
+    store: &'a TelegramStore,
+    client: &'a Client,
+    id: &'a TelegramId,
+}
+
+impl super::download::FileRpc for StoreRpc<'_> {
+    async fn get(
+        &self,
+        dc: Option<i32>,
+        location: &tl::enums::InputFileLocation,
+        offset: i64,
+        limit: i32,
+    ) -> std::result::Result<tl::enums::upload::File, InvocationError> {
+        let req = tl::functions::upload::GetFile {
+            precise: false,
+            // 明确不支持 CDN 重定向：要支持得自己实现 CDN 下载，本期不做
+            cdn_supported: false,
+            location: location.clone(),
+            offset,
+            limit,
+        };
+        let result = match dc {
+            Some(dc) => self.client.invoke_in_dc(dc, &req).await,
+            None => self.client.invoke(&req).await,
+        };
+        result.inspect_err(|e| self.store.note_limit(e))
+    }
+
+    async fn authorize(&self, dc: i32) -> std::result::Result<(), InvocationError> {
+        let tl::enums::auth::ExportedAuthorization::Authorization(auth) = self
+            .client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await?;
+        let req = tl::functions::auth::ImportAuthorization { id: auth.id, bytes: auth.bytes };
+        self.client.invoke_in_dc(dc, &req).await.map(|_| ())
+    }
+
+    async fn refresh(&self) -> Result<CachedMedia> {
+        self.store.relocate(self.id).await
+    }
+}
+
 impl RemoteStore for TelegramStore {
+    fn cooldown(&self) -> Option<std::time::Duration> {
+        let until = (*self.quiet_until.lock().ok()?)?;
+        until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
+    }
+
     /// 位置级**上界**：所有对话里最宽松的那种情况。
     ///
     /// 用 `conversation_writable(true, true)` 而不是 `cloud_writable()`，
@@ -2433,6 +2549,14 @@ impl RemoteStore for TelegramStore {
 
     fn describe(&self) -> String {
         String::from("Telegram")
+    }
+
+    async fn stat(&self, id: &str) -> Result<Option<Entry>> {
+        match TelegramId::decode(id) {
+            Ok(id) => self.message_file(&id).await.map(Some),
+            // 是对话而不是文件，交给调用方按目录处理
+            Err(_) => Ok(None),
+        }
     }
 
     /// 列目录。
@@ -2556,7 +2680,7 @@ impl RemoteStore for TelegramStore {
                 match it.next().await {
                     Ok(Some(m)) => msgs.push(m),
                     Ok(None) => break true,
-                    Err(e) if map_rpc(&e).is_retryable() => return Err(map_rpc(&e)),
+                    Err(e) if self.rpc_error(&e).is_retryable() => return Err(self.rpc_error(&e)),
                     // 非暂时性错误（没权限之类）就跳过这个对话，继续搜别的
                     Err(_) => break false,
                 }
@@ -2579,7 +2703,7 @@ impl RemoteStore for TelegramStore {
         let messages = client
             .get_messages_by_id(peer, &[id.message])
             .await
-            .map_err(|e| map_rpc(&e))?;
+            .map_err(|e| self.rpc_error(&e))?;
         let Some(message) = messages.into_iter().flatten().next() else {
             return Err(Error::NotFound(id.encode()));
         };
@@ -2638,6 +2762,16 @@ impl RemoteStore for TelegramStore {
             return Err(Error::Forbidden);
         }
 
+        // 超限的要传完最后一片才会被拒，几个 GB 就白传了
+        if size > MAX_UPLOAD {
+            let me = client.get_me().await.map_err(|e| self.rpc_error(&e))?;
+            let premium = matches!(&me.raw, tl::enums::User::User(u) if u.premium);
+            let limit = if premium { MAX_UPLOAD_PREMIUM } else { MAX_UPLOAD };
+            if size > limit {
+                return Err(Error::TooLarge(limit));
+            }
+        }
+
         let peer = self.peer_ref(chat).await?;
         let upload_size = usize::try_from(size)
             .map_err(|_| Error::Protocol(String::from("文件大小超出本平台可上传范围")))?;
@@ -2647,12 +2781,16 @@ impl RemoteStore for TelegramStore {
         let uploaded = client
             .upload_stream(&mut reader, upload_size, name.to_string())
             .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+            // 服务端的答复被库包在 IO 错误里，要拆出来才认得出限流与登录失效
+            .map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref()) {
+                Some(rpc) => self.rpc_error(rpc),
+                None => Error::Network(e.to_string()),
+            })?;
 
         let msg = client
             .send_message(peer, upload_message(uploaded, hint))
             .await
-            .map_err(|e| map_rpc(&e))?;
+            .map_err(|e| self.rpc_error(&e))?;
 
         let id = TelegramId {
             chat,
@@ -2669,6 +2807,7 @@ impl RemoteStore for TelegramStore {
                         CachedMedia {
                             location: loc,
                             size: media_size(&media),
+                            dc: None,
                         },
                     );
                 }
@@ -2711,7 +2850,7 @@ impl RemoteStore for TelegramStore {
         client
             .delete_messages(peer, &[tid.message])
             .await
-            .map_err(|e| map_rpc(&e))?;
+            .map_err(|e| self.rpc_error(&e))?;
         // 缓存里的下载位置要跟着失效，否则之后还能「读到」一个已经删掉的文件
         if let Ok(mut m) = self.media.lock() {
             m.remove(id);
@@ -2745,8 +2884,11 @@ impl RemoteStore for TelegramStore {
             // 0 长度不该发任何请求：白占一次限流配额
             return Ok(Vec::new());
         }
+        if self.cooldown().is_some() {
+            return Err(Error::RateLimited);
+        }
         let client = self.client()?;
-        let media = self.locate(&tid).await?;
+        let mut media = self.locate(&tid).await?;
         // 收敛到文件尾：越界的部分发出去也只会拿回 0 字节，白花配额
         let len = clamp_to_eof(offset, len, media.size);
         if len == 0 {
@@ -2759,33 +2901,22 @@ impl RemoteStore for TelegramStore {
         let mut buf = Vec::with_capacity(
             usize::try_from(plan.count.saturating_mul(self.chunk)).unwrap_or(0),
         );
+        let rpc = StoreRpc { store: self, client, id: &tid };
         for i in 0..plan.count {
             let at = plan.start.saturating_add(i.saturating_mul(self.chunk));
-            let req = tl::functions::upload::GetFile {
-                precise: false,
-                // 明确不支持 CDN 重定向：grammers 在那条分支上 panic，
-                // 而 omy-gui 禁 panic。要支持得自己实现 CDN 下载，本期不做
-                cdn_supported: false,
-                location: media.location.clone(),
-                offset: i64::try_from(at)
-                    .map_err(|_| Error::Protocol(String::from("偏移超出 i64")))?,
-                limit,
-            };
-            match client.invoke(&req).await {
-                Ok(tl::enums::upload::File::File(f)) => {
-                    let n = f.bytes.len();
-                    buf.extend_from_slice(&f.bytes);
-                    // 短片或空片 = 到文件尾了。实测越过尾部返回 0 字节而不报错，
-                    // 所以这是正常的结束信号，继续请求只会白发
-                    if n < usize::try_from(self.chunk).unwrap_or(usize::MAX) {
-                        break;
-                    }
-                }
-                Ok(tl::enums::upload::File::CdnRedirect(_)) => {
-                    return Err(Error::Unsupported(CDN_REDIRECT));
-                }
-                Err(e) => return Err(map_rpc(&e)),
+            let at = i64::try_from(at)
+                .map_err(|_| Error::Protocol(String::from("偏移超出 i64")))?;
+            let bytes = super::download::fetch_part(&rpc, &mut media, at, limit).await?;
+            buf.extend_from_slice(&bytes);
+            // 短片或空片 = 到文件尾了。实测越过尾部返回 0 字节而不报错，
+            // 所以这是正常的结束信号，继续请求只会白发
+            if bytes.len() < usize::try_from(self.chunk).unwrap_or(usize::MAX) {
+                break;
             }
+        }
+        // 记住文件在哪个数据中心，下一次读直接问对地方
+        if let Ok(mut m) = self.media.lock() {
+            m.insert(tid.encode(), media);
         }
 
         // 按计划裁剪：对齐让我们从更早的位置开始取，多出来的必须切掉
@@ -2815,6 +2946,38 @@ mod tests {
             avatar: None,
             protected: false,
         }
+    }
+
+    /// 服务端说要等多久，就在那之前不再请求。
+    ///
+    /// 不这样会怎样：一批任务里第一个被限流，后面几百个照样一个个去撞，全部失败，
+    /// 限制也越来越久。
+    #[tokio::test]
+    async fn a_flood_wait_pauses_reads_until_it_is_over() {
+        let rpc = |code: i32, message: &str| {
+            InvocationError::Rpc(
+                tl::types::RpcError { error_code: code, error_message: message.to_owned() }.into(),
+            )
+        };
+        let store = TelegramStore::new();
+        // 单个群的发言间隔、以及普通错误，都与下载无关
+        store.rpc_error(&rpc(420, "SLOWMODE_WAIT_300"));
+        store.rpc_error(&rpc(400, "LIMIT_INVALID"));
+        assert_eq!(store.cooldown(), None);
+        assert!(matches!(store.read_range("tg:1:2", 0, 9).await, Err(Error::Protocol(_))));
+
+        assert!(matches!(
+            store.rpc_error(&rpc(420, "FLOOD_PREMIUM_WAIT_300")),
+            Error::RateLimited
+        ));
+        store.rpc_error(&rpc(420, "FLOOD_WAIT_5"));
+        let left = store.cooldown().expect("在限制期内").as_secs();
+        assert!((290..=300).contains(&left), "短的等待不能盖掉长的：{left}");
+        assert!(matches!(store.read_range("tg:1:2", 0, 9).await, Err(Error::RateLimited)));
+
+        let store = TelegramStore::new();
+        store.rpc_error(&rpc(420, "FLOOD_WAIT_0"));
+        assert_eq!(store.cooldown(), None, "时间到了就该恢复");
     }
 
     /// 造一个只填了消息号的 MessageRow（其余字段与本测试无关）。
@@ -3201,7 +3364,7 @@ mod tests {
             .build()
             .expect("建运行时");
         assert!(matches!(
-            rt.block_on(s.rename("tg:1:2", "新名字")),
+            rt.block_on(s.rename("tg:1:2", "新名字", crate::store::OnExisting::Refuse)),
             Err(Error::Unsupported("rename"))
         ));
         assert!(matches!(

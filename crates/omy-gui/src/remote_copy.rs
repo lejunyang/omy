@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use omy_remote::source::Progress as _;
 use omy_remote::{Error as RemoteError, RemoteStore, UploadMediaHint};
 use tokio::io::AsyncWriteExt as _;
 
@@ -14,7 +14,7 @@ use crate::commands::{CmdError, CmdResult, Shared};
 use crate::place_cmds::{build_remote_source_with_cache, RemoteFileRef};
 use crate::place_files::RemoteCache;
 use crate::places::PlaceRegistry;
-use crate::transfers::{TaskHandle, TaskKind, TaskState, Transfers};
+use crate::transfers::{TaskHandle, TaskKind, TaskProgress, TaskState, Transfers};
 
 /// 每次从源端读取 8 MiB。一次请求可合并多个缓存块，减少高速链路上的调度与请求开销。
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
@@ -86,6 +86,10 @@ pub async fn remote_copy(
     if req.target_place_id != req.source.place_id {
         crate::telegram_cmds::ensure_connected(&reg, &req.target_place_id, &keks).await?;
     }
+    if let Some(source) = reg.get(&req.source.place_id)
+        && let Some(metadata) = source.store.stat(&req.source.path).await.map_err(remote_cmd_error)? {
+        req.source.size = metadata.size.ok_or_else(|| CmdError::code("remote_copy_invalid"))?;
+    }
     validate_request(&reg, &req).await?;
     let target = reg
         .get(&req.target_place_id)
@@ -144,7 +148,7 @@ pub fn retry_copy(
 }
 
 pub(crate) async fn validate_request(reg: &PlaceRegistry, req: &RemoteCopyRequest) -> CmdResult<()> {
-    if req.source.size == 0 || req.target_name.trim().is_empty() {
+    if req.target_name.trim().is_empty() {
         return Err(CmdError::code("remote_copy_invalid"));
     }
     let target = reg
@@ -167,14 +171,14 @@ pub(crate) async fn validate_request(reg: &PlaceRegistry, req: &RemoteCopyReques
     // 路径型目标不能静默覆盖同名对象。Telegram 允许同名消息，且列表分页无法
     // 证明“整个对话里不存在同名”，所以只对可预知 child_id 的存储做这项检查。
     if target.store.child_id(&req.target_dir, &req.target_name).is_some() {
-        let entries = target
-            .store
-            .list(&req.target_dir)
-            .await
-            .map_err(remote_cmd_error)?;
-        if entries.iter().any(|entry| entry.name == req.target_name) {
-            return Err(CmdError::code("target_exists"));
-        }
+        omy_remote::ensure_vacant(
+            target.store.as_ref(),
+            &req.target_dir,
+            &req.target_name,
+            omy_remote::OnExisting::Refuse,
+        )
+        .await
+        .map_err(remote_cmd_error)?;
     }
     Ok(())
 }
@@ -188,13 +192,25 @@ fn spawn_copy(
     handle: Arc<TaskHandle>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let result = execute_copy(&app, &reg, &cache, &xfer, &req, &handle).await;
+        let cooldown = || {
+            [&req.source.place_id, &req.target_place_id]
+                .into_iter()
+                .filter_map(|id| reg.get(id)?.store.cooldown())
+                .max()
+        };
+        let result = xfer
+            .through_limits(&app, &handle, cooldown, || async {
+                execute_copy(&app, &reg, &cache, &xfer, &req, &handle)
+                    .await
+                    .map_err(|code| CmdError::code(&code))
+            })
+            .await;
         if handle.is_canceled() {
             return;
         }
         match result {
             Ok(()) => xfer.finish(&app, handle.id(), TaskState::Done),
-            Err(code) => xfer.finish(&app, handle.id(), TaskState::failed(code)),
+            Err(e) => xfer.finish(&app, handle.id(), TaskState::failed(e.code)),
         }
     });
 }
@@ -214,7 +230,7 @@ pub(crate) async fn execute_copy(
         .store
         .effective_capabilities(&req.target_dir)
         .await
-        .map_err(|e| remote_code(&e).to_owned())?;
+        .map_err(|e| task_error(app, &e, &req.target_place_id))?;
     if !caps.write {
         return Err(String::from("remote_readonly"));
     }
@@ -227,22 +243,17 @@ pub(crate) async fn execute_copy(
     };
     let source = build_remote_source_with_cache(reg, cache_snapshot, &req.source)
         .await
-        .map_err(|e| e.code)?;
+        .map_err(|e| { crate::feishu_cmds::emit_permission(app, &e, &req.source.place_id); e.code })?;
     if req.mode == CopyMode::PermanentCache {
         // 首次永久缓存也会读网络，必须离开 async worker，且与后续上传一样响应暂停/取消。
-        tokio::task::block_in_place(|| source.pin_with_progress(&mut |done| {
-            handle.set_done(done);
-            xfer.tick(app, handle);
-            while handle.is_paused() && !handle.is_canceled() { std::thread::sleep(Duration::from_millis(100)); }
-            !handle.is_canceled()
-        })).map_err(|e| remote_code(&e).to_owned())?;
+        let mut progress = TaskProgress::new(app, xfer, handle);
+        tokio::task::block_in_place(|| source.pin_with_progress(&mut progress)).map_err(|e| task_error(app, &e, &req.source.place_id))?;
     }
 
     let (mut writer, reader) = tokio::io::duplex(PIPE_CAPACITY);
-    let total = req.source.size;
-    let producer_handle = Arc::clone(handle);
-    let app_for_progress = app.clone();
-    let xfer_for_progress = Arc::clone(xfer);
+    let total = source.total_size();
+    if total != req.source.size { return Err(String::from("remote_conflict")); }
+    let mut progress = TaskProgress::new(app, xfer, handle);
 
     // RemoteSource 在内部用 runtime Handle 驱动异步 provider，因此整段读取必须
     // 离开 async worker。写端进入有界 duplex；队列满时 write_all 阻塞，背压下载。
@@ -250,18 +261,13 @@ pub(crate) async fn execute_copy(
         let runtime = tokio::runtime::Handle::current();
         let mut offset = 0u64;
         while offset < total {
-            if producer_handle.is_canceled() {
+            // 先报进度再读：暂停、取消都在这里停住，不会多发一次请求
+            if !progress.advance(offset) {
                 return Err(String::from("remote_canceled"));
-            }
-            while producer_handle.is_paused() {
-                if producer_handle.is_canceled() {
-                    return Err(String::from("remote_canceled"));
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
             let want = (total - offset).min(COPY_CHUNK);
             let bytes = source
-                .read_raw_range(offset, want)
+                .read_raw_range_with(offset, want, &mut progress)
                 .map_err(|_| String::from("remote_network"))?;
             if bytes.is_empty() {
                 return Err(String::from("remote_copy_short_read"));
@@ -270,8 +276,9 @@ pub(crate) async fn execute_copy(
                 .block_on(writer.write_all(&bytes))
                 .map_err(|_| String::from("remote_copy_target_closed"))?;
             offset = offset.saturating_add(bytes.len() as u64);
-            producer_handle.set_done(offset);
-            xfer_for_progress.tick(&app_for_progress, &producer_handle);
+        }
+        if !progress.advance(total) {
+            return Err(String::from("remote_canceled"));
         }
         runtime
             .block_on(writer.shutdown())
@@ -288,6 +295,7 @@ pub(crate) async fn execute_copy(
         total,
         Box::new(reader),
         media_hint.as_ref(),
+        omy_remote::OnExisting::Refuse,
     )
     .await;
     let producer_result = producer
@@ -297,6 +305,7 @@ pub(crate) async fn execute_copy(
     let entry = match commit {
         Ok(entry) => entry,
         Err(ce) => {
+            if let Some(error) = crate::feishu_cmds::permission_error(&ce.inner) { crate::feishu_cmds::emit_permission(app, &error, &req.target_place_id); }
             // 写入/改名失败的临时对象已在 commit_upload 内尽力清理。
             return Err(if ce.residue {
                 String::from("remote_copy_residue")
@@ -316,19 +325,29 @@ pub(crate) async fn execute_copy(
     Ok(())
 }
 
+fn task_error(app: &tauri::AppHandle, e: &RemoteError, place_id: &str) -> String {
+    if let Some(error) = crate::feishu_cmds::permission_error(e) { crate::feishu_cmds::emit_permission(app, &error, place_id); }
+    remote_code(e).to_owned()
+}
 fn remote_cmd_error(e: RemoteError) -> CmdError {
-    CmdError::code(remote_code(&e))
+    crate::feishu_cmds::permission_error(&e).unwrap_or_else(|| CmdError::code(remote_code(&e)))
 }
 
-fn remote_code(e: &RemoteError) -> &'static str {
+pub(crate) fn remote_code(e: &RemoteError) -> &'static str {
     match e {
+        RemoteError::FeishuPermission(_) => "feishu_permission_required",
+        RemoteError::FeishuOAuth(_) => "feishu_oauth_failed",
+        RemoteError::FeishuPreflight(_) => "feishu_app_check_required",
         RemoteError::Unauthorized => "remote_unauthorized",
         RemoteError::Forbidden => "remote_forbidden",
         RemoteError::NotFound(_) => "remote_not_found",
         RemoteError::RateLimited => "remote_rate_limited",
         RemoteError::Unsupported(_) => "remote_unsupported",
         RemoteError::Network(_) => "remote_network",
+        RemoteError::AlreadyExists(_) => "target_exists",
+        RemoteError::TooLarge(_) => "remote_too_large",
         RemoteError::Conflict => "remote_conflict",
+        RemoteError::Uncertain(_) => "feishu_uncertain",
         RemoteError::Protocol(_) | RemoteError::Io(_) => "remote_failed",
     }
 }

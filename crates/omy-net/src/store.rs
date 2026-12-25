@@ -101,6 +101,38 @@ pub struct Store {
     devices: Vec<DeviceRecord>,
 }
 
+fn authorized(devices: &[DeviceRecord], public_key: &[u8]) -> bool {
+    devices.iter().any(|d| d.public_key == public_key && !d.is_expired())
+}
+
+/// 谁能访问共享。正在运行的共享服务与设备库共用同一份，改了立即生效。
+///
+/// 原来启动共享时拷一份设备库过去，之后吊销的设备照样能连，新配对的反而连不上。
+/// 只存公钥与到期时间这类公开信息，不含本机私钥，所以应用锁定、设备库关闭之后
+/// 共享仍可继续。
+#[derive(Debug, Default)]
+pub struct AccessList(std::sync::RwLock<Vec<DeviceRecord>>);
+
+impl AccessList {
+    /// 以当前的设备列表建立。
+    #[must_use]
+    pub fn new(devices: &[DeviceRecord]) -> Self {
+        Self(std::sync::RwLock::new(devices.to_vec()))
+    }
+
+    /// 换成新的设备列表。
+    pub fn replace(&self, devices: &[DeviceRecord]) {
+        let mut g = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = devices.to_vec();
+    }
+
+    /// 对方现在能不能访问。
+    #[must_use]
+    pub fn allows(&self, public_key: &[u8]) -> bool {
+        authorized(&self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner), public_key)
+    }
+}
+
 impl Store {
     /// 新建一份身份（首次运行时）。
     ///
@@ -197,12 +229,11 @@ impl Store {
 
     /// 判断对方是否为**当前有效**的已配对设备。
     ///
-    /// 这是服务端应当调用的唯一授权判断入口：同时检查"认识"与"没过期"。
-    /// 分成两步调用容易漏掉过期检查。
+    /// 同时检查"认识"与"没过期"，分成两步调用容易漏掉过期检查。共享服务用的是
+    /// [`AccessList`]，与这里是同一个判断。
     #[must_use]
     pub fn is_authorized(&self, public_key: &[u8]) -> bool {
-        self.find_by_public_key(public_key)
-            .is_some_and(|d| !d.is_expired())
+        authorized(&self.devices, public_key)
     }
 
     /// 吊销一台设备。
@@ -225,33 +256,6 @@ impl Store {
         let before = self.devices.len();
         self.devices.retain(|d| !d.is_expired_at(now));
         before.saturating_sub(self.devices.len())
-    }
-
-    /// 复制一份，用于交给服务端主循环。
-    ///
-    /// # 为什么不 `derive(Clone)`
-    ///
-    /// `Store` 含**静态私钥**。让它随手可 clone，等于邀请调用方到处
-    /// 复制私钥而不自知——每一份副本都是一处泄露面，而且 `Drop` 时
-    /// 各自擦除的时机也不受控。
-    ///
-    /// 但服务端主循环确实需要独立持有一份（它要在另一个任务里查授权，
-    /// 生命周期与调用方无关）。与其让调用方用 `from_parts` 手工拼一个
-    /// ——那样很容易漏掉设备列表，症状是「已配对的设备连不上」——
-    /// 不如给一个名字**明确说明用途**的方法。
-    ///
-    /// 名字里带 `for_serve` 是刻意的：看到调用点就知道这份副本要
-    /// 交给谁，而不是一个语义模糊的 `clone()`。
-    #[must_use]
-    pub fn duplicate_for_serve(&self) -> Self {
-        Self {
-            keypair: crate::channel::StaticKeypair::from_parts(
-                self.keypair.public.clone(),
-                self.keypair.private_bytes().to_vec(),
-            ),
-            device_name: self.device_name.clone(),
-            devices: self.devices.clone(),
-        }
     }
 
     /// 编码为明文字节（随后会被加密）。
@@ -962,36 +966,29 @@ mod tests {
         assert!(!new.exists(), "这里只决定路径，建库是首次打开时的事");
     }
 
-    /// 交给服务端的副本必须**完整**：身份和设备列表都要带上。    ///
-    /// 漏掉设备列表的话，服务端谁都不认识，所有已配对设备连上来都被
-    /// 判为未授权。症状是「配对明明成功了却连不上」，而日志只会说
-    /// `Unauthorized`——排查时很容易怀疑到握手或配对上去。
+    /// 授权名单要跟着设备库走，而且判断口径与它一致。
+    ///
+    /// 不这样会怎样：共享期间吊销的设备照样能读，新配对的设备却连不上。
     #[test]
-    fn duplicate_for_serve_is_complete() {
-        let mut s = Store::create("原始设备").expect("创建应成功");
+    fn access_list_follows_the_store() {
+        let mut s = Store::create("本机").expect("创建应成功");
         s.upsert(dev("甲", 1, 0));
-        s.upsert(dev("乙", 2, 99999));
+        s.upsert(dev("过期", 2, 1));
+        let access = AccessList::new(s.devices());
+        assert!(access.allows(&[1u8; 32]));
+        assert!(!access.allows(&[2u8; 32]), "过期的不算");
+        assert!(!access.allows(&[9u8; 32]), "陌生设备应拒绝");
 
-        let copy = s.duplicate_for_serve();
-
-        assert_eq!(copy.device_name(), "原始设备");
-        assert_eq!(copy.public_key(), s.public_key());
-        assert_eq!(
-            copy.keypair().private_bytes(),
-            s.keypair().private_bytes(),
-            "私钥必须一致，否则对方用已配对的公钥握不上手"
-        );
-        assert_eq!(copy.devices().len(), 2, "设备列表不能漏");
-        // 最关键的一条：副本必须能做出与原件相同的授权判断
-        assert!(
-            copy.is_authorized(&[1u8; 32]),
-            "副本必须认识原件认识的设备"
-        );
-        assert!(!copy.is_authorized(&[9u8; 32]), "陌生设备仍应拒绝");
+        s.revoke(&[1u8; 32]);
+        s.upsert(dev("乙", 3, 0));
+        access.replace(s.devices());
+        assert!(!access.allows(&[1u8; 32]), "吊销后立即失效");
+        assert!(access.allows(&[3u8; 32]), "新配对的立即可用");
     }
 
     #[test]
-    fn upsert_replaces_not_appends() {        let mut s = Store::create("x").expect("创建应成功");
+    fn upsert_replaces_not_appends() {
+        let mut s = Store::create("x").expect("创建应成功");
         s.upsert(dev("旧名字", 5, 100));
         s.upsert(dev("新名字", 5, 200));
         assert_eq!(s.devices().len(), 1, "同一公钥应覆盖而非追加");

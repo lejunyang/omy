@@ -79,7 +79,11 @@ pub const KEYS_SIDECAR: &str = ".omy-keys";
 pub const SIDECAR_MAGIC: &[u8; 8] = b"OMYDNAME";
 
 /// 边车格式版本。
-pub const SIDECAR_VERSION: u8 = 1;
+///
+/// 1 和 2 已停用（见 [`check_version`]）：那时包裹密钥只由密码和库盐决定，同一个
+/// 库里两个文件夹有同一个密码时，那个槽就是同一把密钥、零 nonce 包了两个不同的
+/// DK。能打开其中一个的人用手里的 DK 异或一下，就得到另一个的 DK。
+pub const SIDECAR_VERSION: u8 = 3;
 
 /// 目录密钥长度。
 pub const DK_LEN: usize = 32;
@@ -97,7 +101,7 @@ pub const SIDECAR_SLOTS: usize = 8;
 /// 槽位区总长。
 pub const SIDECAR_SLOT_AREA: usize = SIDECAR_SLOTS * WRAP_LEN;
 
-/// 边车文件总长：magic(8) + version(1) + flags(1) + reserved(2) + nonce(24)
+/// 边车文件总长：magic(8) + version(1) + flags(1) + reserved(2) + nonce(12)
 /// + 槽位区(384)。
 ///
 /// reserved 那几个字节是为了让 nonce 从 12 字节偏移开始——对齐不是强需求，
@@ -127,7 +131,7 @@ const INFO_SIDECAR_DIR: &[u8] = b"omy/v1/sidecar-slotdir";
 ///
 /// 与目录名密钥的 info 不同域：同一个 KEK 派生出的两个密钥不能相等，
 /// 否则一处的密文可以拿到另一处去试。
-const INFO_SIDECAR_WRAP: &[u8] = b"omy/v1/dirname-wrap";
+const INFO_SIDECAR_WRAP: &[u8] = b"omy/v2/dirname-wrap";
 
 /// 随机生成的目录密钥。
 ///
@@ -193,8 +197,12 @@ pub fn read_slot_directory(
     blob: &[u8],
     dk: &DirKey,
     vault_salt: &[u8; 16],
-    cipher: CipherId,
 ) -> Result<crate::slotdir::SlotDirectory> {
+    if blob.get(8) == Some(&SIDECAR_VERSION_PUBLIC) {
+        authenticate_public_sidecar(blob, dk)?;
+        let params = public_sidecar_params(blob)?;
+        return read_slot_directory(&base_region(blob)?, dk, &params.vault_salt);
+    }
     if !is_managed(blob) {
         return Err(Error::MalformedTlv {
             tlv_type: 0,
@@ -211,27 +219,23 @@ pub fn read_slot_directory(
         tlv_type: 0,
         reason: "managed sidecar truncated before slot directory",
     })?;
-    let key = dk.slotdir_key(vault_salt);
-    // 用 ZERO_NONCE：这个密钥只加密这一条消息，且 DK 每棵树各不相同
-    let plain = cipher
-        .decrypt(&key, &ZERO_NONCE, ct, &[])?
-        .ok_or(Error::MalformedTlv {
-            tlv_type: 0,
-            reason: "slot directory failed authentication",
-        })?;
+    let plain = crate::crypto::open_rewritable(&dk.slotdir_key(vault_salt), ct).ok_or(Error::MalformedTlv {
+        tlv_type: 0,
+        reason: "slot directory failed authentication",
+    })?;
     crate::slotdir::SlotDirectory::decode(&plain)
 }
 
 /// 把槽位目录加密后追加到边车末尾。
+///
+/// DK 不随改写而变，所以不能用零 nonce，见 [`crate::crypto::seal_rewritable`]。
 fn append_slot_directory(
     base: Vec<u8>,
     dir: &crate::slotdir::SlotDirectory,
     dk: &DirKey,
     vault_salt: &[u8; 16],
-    cipher: CipherId,
 ) -> Result<Vec<u8>> {
-    let key = dk.slotdir_key(vault_salt);
-    let ct = cipher.encrypt(&key, &ZERO_NONCE, &dir.encode(), &[])?;
+    let ct = crate::crypto::seal_rewritable(&dk.slotdir_key(vault_salt), &dir.encode())?;
     let mut out = base;
     // flags 位要在明文里置上，否则读取侧不会去找目录
     if let Some(f) = out.get_mut(9) {
@@ -242,17 +246,51 @@ fn append_slot_directory(
     Ok(out)
 }
 
-/// 把一把 KEK 派生成边车的包裹密钥。
+/// 第 `slot` 个槽的包裹密钥。
+///
+/// `nonce` 是边车头部那段随机值，每份边车各不相同；带上它和槽位下标，任何两个
+/// 槽都不会用到同一把密钥，与文件的 [`Kek::derive_slot_key`] 同一个道理。不带的
+/// 后果见 [`SIDECAR_VERSION`]。改写边车时这段值必须保留，否则没动过的槽全部失效。
 ///
 /// salt 用 `vault_salt` 而不是目录路径：路径会变（改名、移动），用它做
 /// salt 会让目录一改名边车就失效。
-fn wrap_key(kek: &Kek, vault_salt: &[u8; 16]) -> SecretKey {
-    kek.derive_dirname_key(vault_salt, INFO_SIDECAR_WRAP)
+fn wrap_key(kek: &Kek, vault_salt: &[u8; 16], nonce: &[u8; NONCE_LEN], slot: usize) -> SecretKey {
+    // 槽位固定 8 个，一个字节放得下
+    let info = [INFO_SIDECAR_WRAP, nonce, &[u8::try_from(slot).unwrap_or(u8::MAX)]].concat();
+    kek.derive_dirname_key(vault_salt, &info)
+}
+
+/// 头部那段随机值，参与派生包裹密钥。
+fn sidecar_nonce(blob: &[u8]) -> Result<[u8; NONCE_LEN]> {
+    blob.get(12..).and_then(|b| b.first_chunk()).copied().ok_or(Error::MalformedTlv {
+        tlv_type: 0,
+        reason: "dirname sidecar truncated before nonce",
+    })
+}
+
+/// 魔数对得上但版本不是这个构建认识的，就报错。
+///
+/// 要与「边车坏了」分开：坏了可以重建，而旧格式里的 DK 是好的，重建会把它盖掉，
+/// 目录名就再也解不开。
+///
+/// # Errors
+///
+/// 停用的旧格式返回 [`Error::OutdatedFolder`]，其余不认识的版本返回
+/// [`Error::MalformedTlv`]。
+pub fn check_version(blob: &[u8]) -> Result<()> {
+    if blob.get(..8) != Some(SIDECAR_MAGIC.as_slice()) {
+        return Ok(());
+    }
+    match blob.get(8) {
+        None | Some(&(SIDECAR_VERSION | SIDECAR_VERSION_PUBLIC)) => Ok(()),
+        Some(1 | 2) => Err(Error::OutdatedFolder),
+        Some(_) => Err(Error::MalformedTlv { tlv_type: 0, reason: "unsupported dirname sidecar version" }),
+    }
 }
 
 /// 构建边车内容。
 ///
-/// `keks` 中第 `i` 把钥匙占第 `i` 个槽，其余槽填随机字节。
+/// `keks` 中第 `i` 把钥匙占第 `i` 个槽，其余槽填随机字节。`nonce` 必须每次新生成。
 ///
 /// # Errors
 ///
@@ -271,6 +309,10 @@ pub fn build_sidecar(
             reason: "refusing to build a sidecar with zero keys; the directory name could never be decrypted",
         });
     }
+    build_sidecar_base(keks, dk, vault_salt, nonce, cipher)
+}
+
+fn build_sidecar_base(keks: &[Kek], dk: &DirKey, vault_salt: &[u8; 16], nonce: &[u8; NONCE_LEN], cipher: CipherId) -> Result<Vec<u8>> {
     if keks.len() > SIDECAR_SLOTS {
         return Err(Error::TooManySlots { got: keks.len(), max: SIDECAR_SLOTS });
     }
@@ -281,9 +323,9 @@ pub fn build_sidecar(
     w.bytes(&[0u8; 3]);
     w.bytes(nonce);
 
-    for kek in keks {
-        let wk = wrap_key(kek, vault_salt);
-        // 用 ZERO_NONCE：包裹密钥每把钥匙各不相同，且只用这一次，
+    for (i, kek) in keks.iter().enumerate() {
+        let wk = wrap_key(kek, vault_salt, nonce, i);
+        // 用 ZERO_NONCE：包裹密钥每个槽各不相同，且只用来包这一个 DK，
         // 与 slot 区同理——nonce 复用的风险来自同一密钥加密多条消息
         let wrapped = cipher.encrypt(&wk, &ZERO_NONCE, dk.as_key().as_bytes(), &[])?;
         debug_assert_eq!(wrapped.len(), WRAP_LEN, "包裹后必须是 48 字节");
@@ -303,7 +345,9 @@ pub fn build_sidecar(
 ///
 /// `keks[i]` 占第 `i` 个槽，`dir` 必须与之对应——目录说 slot 2 是恢复码，
 /// 那么 `keks[2]` 就得真是那把恢复码派生出来的 KEK。对不上的话用户会
-///照着目录去删错东西。
+/// 照着目录去删错东西。
+///
+/// `dk` 可以是已经在用的：改密码时重建边车走这里。
 ///
 /// # Errors
 ///
@@ -317,15 +361,14 @@ pub fn build_sidecar_managed(
     cipher: CipherId,
 ) -> Result<Vec<u8>> {
     let base = build_sidecar(keks, dk, vault_salt, nonce, cipher)?;
-    append_slot_directory(base, dir, dk, vault_salt, cipher)
+    append_slot_directory(base, dir, dk, vault_salt)
 }
 
 /// 按方案逐槽改写边车。方案与文件的 slot 区同一套，见
 /// [`crate::keyslot::rewrite_slots`]。
 ///
-/// `plans[i]` 严格对应第 `i` 个槽。边车的包裹密钥只依赖 `(KEK, vault_salt)`、
-/// 与下标无关，照理可以随意挪位置；仍然按下标来，是因为同一把钥匙在文件与
-/// 边车里必须占同一个槽，按下标删除时才不会删错。
+/// `plans[i]` 严格对应第 `i` 个槽：包裹密钥含下标，挪到别的位置就解不开；同一把
+/// 钥匙在文件与边车里也必须占同一个槽，按下标删除时才不会删错。
 ///
 /// `dir` 是改写后的槽位目录，可否认模式传 `None`。
 ///
@@ -339,9 +382,17 @@ pub fn rewrite_sidecar(
     dir: Option<&crate::slotdir::SlotDirectory>,
     dk: &DirKey,
     vault_salt: &[u8; 16],
-    nonce: &[u8; NONCE_LEN],
     cipher: CipherId,
 ) -> Result<Vec<u8>> {
+    check_version(old)?;
+    if old.get(8) == Some(&SIDECAR_VERSION_PUBLIC) {
+        // 公钥边车自描述盐与算法，槽位包裹是按它们算的；改完再把公钥授权接回去
+        authenticate_public_sidecar(old, dk)?;
+        let params = public_sidecar_params(old)?;
+        let base = base_region(old)?;
+        let out = rewrite_sidecar(&base, plans, dir, dk, &params.vault_salt, params.cipher)?;
+        return preserve_public_access(old, out, dk);
+    }
     if !is_sidecar(old) {
         return Err(Error::MalformedTlv { tlv_type: 0, reason: "not a dirname sidecar" });
     }
@@ -360,12 +411,14 @@ pub fn rewrite_sidecar(
         });
     }
 
+    // 留着的槽是按旧值算的，所以沿用。被替换的槽换了 KEK，密钥照样不会重复
+    let nonce = sidecar_nonce(old)?;
     let mut w = Writer::with_capacity(SIDECAR_LEN);
     w.bytes(SIDECAR_MAGIC);
     w.u8(SIDECAR_VERSION);
     // 可管理标志由 append_slot_directory 置位
     w.bytes(&[0u8; 3]);
-    w.bytes(nonce);
+    w.bytes(&nonce);
 
     let slots_start = 12 + NONCE_LEN;
     for (i, plan) in plans.iter().enumerate().take(SIDECAR_SLOTS) {
@@ -383,7 +436,7 @@ pub fn rewrite_sidecar(
                 }
             }
             SlotPlan::Write(kek) => {
-                let wk = wrap_key(kek, vault_salt);
+                let wk = wrap_key(kek, vault_salt, &nonce, i);
                 let wrapped = cipher.encrypt(&wk, &ZERO_NONCE, dk.as_key().as_bytes(), &[])?;
                 w.bytes(&wrapped);
             }
@@ -399,15 +452,23 @@ pub fn rewrite_sidecar(
     w.random(SIDECAR_SLOT_AREA.saturating_sub(written.saturating_mul(WRAP_LEN)));
 
     match dir {
-        Some(d) => append_slot_directory(w.into_vec(), d, dk, vault_salt, cipher),
+        Some(d) => append_slot_directory(w.into_vec(), d, dk, vault_salt),
         None => Ok(w.into_vec()),
     }
 }
 
 /// 这份字节是不是一份长度与魔数都对得上的边车。
 pub(crate) fn is_sidecar(blob: &[u8]) -> bool {
+    if has_public_access(blob) {
+        return public_base_len(blob).is_ok();
+    }
     (blob.len() == SIDECAR_LEN || blob.len() == SIDECAR_LEN_MANAGED)
         && blob.get(..8) == Some(SIDECAR_MAGIC.as_slice())
+}
+
+/// 边车是不是声明了公钥访问。只看明文版本号，不代表它完好。
+pub(crate) fn has_public_access(blob: &[u8]) -> bool {
+    blob.get(..8) == Some(SIDECAR_MAGIC.as_slice()) && blob.get(8) == Some(&SIDECAR_VERSION_PUBLIC)
 }
 
 /// `kek` 能不能解开第 `i` 个包裹。
@@ -418,9 +479,15 @@ pub(crate) fn opens_slot(
     vault_salt: &[u8; 16],
     cipher: CipherId,
 ) -> bool {
+    // 带公钥的边车自描述盐与算法，槽位的位置不变
+    let (vault_salt, cipher) = match public_sidecar_params(blob) {
+        Ok(p) => (p.vault_salt, p.cipher),
+        Err(_) => (*vault_salt, cipher),
+    };
     let from = 12usize.saturating_add(NONCE_LEN).saturating_add(i.saturating_mul(WRAP_LEN));
     let Some(slot) = blob.get(from..from.saturating_add(WRAP_LEN)) else { return false };
-    matches!(cipher.decrypt(&wrap_key(kek, vault_salt), &ZERO_NONCE, slot, &[]), Ok(Some(_)))
+    let Ok(nonce) = sidecar_nonce(blob) else { return false };
+    matches!(cipher.decrypt(&wrap_key(kek, &vault_salt, &nonce, i), &ZERO_NONCE, slot, &[]), Ok(Some(_)))
 }
 
 /// 从边车里解出目录密钥。
@@ -429,6 +496,7 @@ pub(crate) fn opens_slot(
 ///
 /// # Errors
 ///
+/// - [`Error::OutdatedFolder`]：旧版本加密的文件夹
 /// - [`Error::MalformedTlv`]：长度不对、magic 不匹配、版本不认识
 /// - [`Error::NoMatchingSlot`]：所有组合都失败
 ///
@@ -458,6 +526,14 @@ pub fn open_sidecar_at(
     vault_salt: &[u8; 16],
     cipher: CipherId,
 ) -> Result<(DirKey, [u8; NONCE_LEN], usize)> {
+    // 放在长度检查之前：旧格式的带公钥边车长度也不同，会被说成「长度不对」
+    check_version(blob)?;
+    if blob.get(8) == Some(&SIDECAR_VERSION_PUBLIC) {
+        let (dk, nonce) = open_sidecar_with_keys(blob, keks, &[], vault_salt, cipher)?;
+        let params = public_sidecar_params(blob)?;
+        let (_, _, slot) = open_sidecar_at(&base_region(blob)?, keks, &params.vault_salt, params.cipher)?;
+        return Ok((dk, nonce, slot));
+    }
     // 可管理模式的边车更长，两种都要接受
     if blob.len() != SIDECAR_LEN && blob.len() != SIDECAR_LEN_MANAGED {
         return Err(Error::MalformedTlv {
@@ -471,26 +547,13 @@ pub fn open_sidecar_at(
             reason: "dirname sidecar magic mismatch",
         });
     }
-    if blob.get(8) != Some(&SIDECAR_VERSION) {
-        return Err(Error::MalformedTlv {
-            tlv_type: 0,
-            reason: "unsupported dirname sidecar version",
-        });
-    }
 
-    let nonce_start = 12;
-    let slots_start = nonce_start + NONCE_LEN;
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(
-        blob.get(nonce_start..slots_start).ok_or(Error::MalformedTlv {
-            tlv_type: 0,
-            reason: "dirname sidecar truncated before nonce",
-        })?,
-    );
+    let slots_start = 12 + NONCE_LEN;
+    let nonce = sidecar_nonce(blob)?;
 
     for kek in keks {
-        let wk = wrap_key(kek, vault_salt);
         for i in 0..SIDECAR_SLOTS {
+            let wk = wrap_key(kek, vault_salt, &nonce, i);
             let from = slots_start.saturating_add(i.saturating_mul(WRAP_LEN));
             let to = from.saturating_add(WRAP_LEN);
             let Some(slot) = blob.get(from..to) else { continue };
@@ -509,6 +572,169 @@ pub fn open_sidecar_at(
         }
     }
     Err(Error::NoMatchingSlot)
+}
+
+/// 目录公钥访问边车版本；旧客户端必须拒绝而非忽略扩展后写回。
+pub const SIDECAR_VERSION_PUBLIC: u8 = 4;
+const PUBLIC_META_LEN: usize = 48;
+const PUBLIC_TRAILER_LEN: usize = PUBLIC_META_LEN + crate::asymmetric::ACCESS_LEN + 32;
+
+/// 公钥树的自描述参数，空树也能解锁，不再靠某个文件推断盐和算法。
+#[derive(Debug, Clone, Copy)]
+pub struct SidecarParams {
+    /// 公钥访问的对象标识。
+    pub context: [u8; 16],
+    /// 对称凭据所属的库盐。
+    pub vault_salt: [u8; 16],
+    /// 目录名与对称包裹使用的算法。
+    pub cipher: CipherId,
+    /// 密码派生参数。
+    pub argon2: crate::crypto::Argon2Params,
+}
+
+fn public_base_len(blob: &[u8]) -> Result<usize> {
+    if blob.get(..8) != Some(SIDECAR_MAGIC.as_slice()) || blob.get(8) != Some(&SIDECAR_VERSION_PUBLIC) {
+        return Err(Error::MalformedTlv { tlv_type: 0, reason: "not a public key directory sidecar" });
+    }
+    let flags = *blob.get(9).ok_or(Error::MalformedTlv { tlv_type: 0, reason: "truncated directory flags" })?;
+    if flags & !SIDECAR_FLAG_MANAGED != 0 { return Err(Error::MalformedTlv { tlv_type: 0, reason: "unknown directory flags" }); }
+    let base = if flags & SIDECAR_FLAG_MANAGED != 0 { SIDECAR_LEN_MANAGED } else { SIDECAR_LEN };
+    if blob.len() != base.saturating_add(PUBLIC_TRAILER_LEN) {
+        return Err(Error::MalformedTlv { tlv_type: 0, reason: "public directory sidecar has wrong length" });
+    }
+    Ok(base)
+}
+
+/// 读取未认证的参数，仅供派生候选密码；解锁后必须校验整个边车 MAC。
+pub fn public_sidecar_params(blob: &[u8]) -> Result<SidecarParams> {
+    let base = public_base_len(blob)?;
+    let mut c = crate::util::Cursor::new(blob.get(base..base.saturating_add(PUBLIC_META_LEN)).ok_or(Error::MalformedTlv { tlv_type: 0, reason: "truncated directory parameters" })?, "directory parameters");
+    let context = c.take_array()?;
+    let vault_salt = c.take_array()?;
+    let cipher = CipherId::from_u8(c.u8()?)?;
+    if c.take(3)?.iter().any(|b| *b != 0) { return Err(Error::MalformedTlv { tlv_type: 0, reason: "unknown directory parameters" }); }
+    let argon2 = crate::crypto::Argon2Params { m_kib: c.u32le()?, t: c.u32le()?, p: c.u32le()? };
+    argon2.check_limits()?;
+    Ok(SidecarParams { context, vault_salt, cipher, argon2 })
+}
+
+/// 去掉公钥扩展区，还原成不带公钥的边车。
+fn base_region(blob: &[u8]) -> Result<Vec<u8>> {
+    let base = public_base_len(blob)?;
+    let mut result = blob.get(..base).ok_or(Error::MalformedTlv { tlv_type: 0, reason: "truncated directory base" })?.to_vec();
+    if let Some(version) = result.get_mut(8) { *version = SIDECAR_VERSION; }
+    Ok(result)
+}
+
+fn public_access_value(blob: &[u8]) -> Result<&[u8]> {
+    let base = public_base_len(blob)?;
+    let at = base.saturating_add(PUBLIC_META_LEN);
+    let mut c = crate::util::Cursor::new(blob.get(at..at.saturating_add(crate::asymmetric::ACCESS_LEN)).ok_or(Error::MalformedTlv { tlv_type: 0, reason: "truncated directory key access" })?, "directory key access");
+    if c.u16le()? != crate::tlv::types::KEY_ACCESS || c.u16le()? != crate::tlv::tlv_flags::CRITICAL || c.u32le()? as usize != crate::asymmetric::ACCESS_VALUE_LEN {
+        return Err(Error::MalformedTlv { tlv_type: 0, reason: "invalid directory key access entry" });
+    }
+    c.take(crate::asymmetric::ACCESS_VALUE_LEN)
+}
+
+fn attach_public_access(mut base: Vec<u8>, dk: &DirKey, params: SidecarParams, keys: &[crate::asymmetric::PublicKey]) -> Result<Vec<u8>> {
+    if let Some(version) = base.get_mut(8) { *version = SIDECAR_VERSION_PUBLIC; }
+    let mut meta = Writer::with_capacity(PUBLIC_META_LEN);
+    meta.bytes(&params.context).bytes(&params.vault_salt).u8(params.cipher as u8).zeros(3)
+        .u32le(params.argon2.m_kib).u32le(params.argon2.t).u32le(params.argon2.p);
+    base.extend_from_slice(meta.as_slice());
+    let mut tlvs = crate::tlv::TlvSet::new();
+    tlvs.push(crate::tlv::TlvEntry::new(crate::tlv::types::KEY_ACCESS, crate::tlv::tlv_flags::CRITICAL,
+        crate::asymmetric::seal_access(keys, dk.as_key(), &params.context)?));
+    base.extend_from_slice(&tlvs.to_bytes());
+    let mac_key = crate::crypto::derive_from_secret(dk.as_key(), &params.context, b"omy/directory-header-mac/v2");
+    let mac = crate::crypto::header_mac(&mac_key, &base);
+    base.extend_from_slice(&mac);
+    Ok(base)
+}
+
+/// 构建支持公钥的树边车。没有公钥时不带扩展区，长度更短。
+#[allow(clippy::too_many_arguments)]
+pub fn build_sidecar_with_public_keys(
+    keks: &[Kek], dk: &DirKey, vault_salt: &[u8; 16], nonce: &[u8; NONCE_LEN], cipher: CipherId,
+    argon2: crate::crypto::Argon2Params, directory: Option<&crate::slotdir::SlotDirectory>, keys: &[crate::asymmetric::PublicKey],
+) -> Result<Vec<u8>> {
+    crate::asymmetric::validate_public_keys(keys)?;
+    // 公钥已能打开 DK，允许对称槽全随机；不会把私钥放进密码槽。
+    let mut base = if keys.is_empty() {
+        build_sidecar(keks, dk, vault_salt, nonce, cipher)?
+    } else {
+        build_sidecar_base(keks, dk, vault_salt, nonce, cipher)?
+    };
+    if let Some(dir) = directory { base = append_slot_directory(base, dir, dk, vault_salt)?; }
+    if keys.is_empty() { return Ok(base); }
+    attach_public_access(base, dk, SidecarParams { context: crate::util::random_16(), vault_salt: *vault_salt, cipher, argon2 }, keys)
+}
+
+/// 验证边车身份与全部字节，并从密码或私钥解出目录密钥。
+pub fn open_sidecar_with_keys(
+    blob: &[u8], keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], vault_salt: &[u8; 16], cipher: CipherId,
+) -> Result<(DirKey, [u8; NONCE_LEN])> {
+    if blob.get(8) != Some(&SIDECAR_VERSION_PUBLIC) { return open_sidecar_at(blob, keks, vault_salt, cipher).map(|(dk, nonce, _)| (dk, nonce)); }
+    let params = public_sidecar_params(blob)?;
+    let base = base_region(blob)?;
+    let access = public_access_value(blob)?;
+    crate::asymmetric::validate_access(access)?;
+    let (dk, nonce) = match open_sidecar_at(&base, keks, &params.vault_salt, params.cipher) {
+        Ok((dk, nonce, _)) => (dk, nonce),
+        Err(Error::NoMatchingSlot) => {
+            let (secret, _, _) = crate::asymmetric::open_access(access, private_keys, &params.context)?;
+            (DirKey(secret), sidecar_nonce(&base)?)
+        }
+        Err(error) => return Err(error),
+    };
+    authenticate_public_sidecar(blob, &dk)?;
+    Ok((dk, nonce))
+}
+
+fn authenticate_public_sidecar(blob: &[u8], dk: &DirKey) -> Result<()> {
+    let params = public_sidecar_params(blob)?;
+    let pos = blob.len().saturating_sub(32);
+    let covered = blob.get(..pos).ok_or(Error::HeaderMacMismatch)?;
+    let mut expected = [0u8; 32];
+    expected.copy_from_slice(blob.get(pos..).ok_or(Error::HeaderMacMismatch)?);
+    let mac_key = crate::crypto::derive_from_secret(dk.as_key(), &params.context, b"omy/directory-header-mac/v2");
+    if !crate::crypto::verify_header_mac(&mac_key, covered, &expected) { return Err(Error::HeaderMacMismatch); }
+    crate::asymmetric::public_keys(public_access_value(blob)?, dk.as_key(), &params.context)?;
+    Ok(())
+}
+
+/// 读取已经认证的公钥目录，不允许坏边车被写路径当作没有公钥。
+pub fn sidecar_public_keys(blob: &[u8], dk: &DirKey) -> Result<Vec<crate::asymmetric::PublicKey>> {
+    if blob.get(8) != Some(&SIDECAR_VERSION_PUBLIC) { return Ok(Vec::new()); }
+    authenticate_public_sidecar(blob, dk)?;
+    let params = public_sidecar_params(blob)?;
+    crate::asymmetric::public_keys(public_access_value(blob)?, dk.as_key(), &params.context)
+}
+
+/// 设置目录的公钥访问集合，保留原 DK、目录名字和全部对称包裹。
+/// 第一次启用时换成带扩展区的版本；之后即使移除全部公钥仍保留定长扩展。
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_sidecar_public_keys(
+    blob: &[u8], keks: &[Kek], private_keys: &[crate::asymmetric::PrivateKey], keys: &[crate::asymmetric::PublicKey],
+    vault_salt: &[u8; 16], cipher: CipherId, argon2: crate::crypto::Argon2Params,
+) -> Result<Vec<u8>> {
+    crate::asymmetric::validate_public_keys(keys)?;
+    let (dk, _) = open_sidecar_with_keys(blob, keks, private_keys, vault_salt, cipher)?;
+    if keys.is_empty() { open_sidecar_at(blob, keks, vault_salt, cipher)?; }
+    let (base, params) = if blob.get(8) == Some(&SIDECAR_VERSION_PUBLIC) {
+        (base_region(blob)?, public_sidecar_params(blob)?)
+    } else {
+        (blob.to_vec(), SidecarParams { context: crate::util::random_16(), vault_salt: *vault_salt, cipher, argon2 })
+    };
+    attach_public_access(base, &dk, params, keys)
+}
+
+/// 密码槽重建以后恢复公钥扩展；只有对象 DK 相同才允许原授权继续。
+pub fn preserve_public_access(old: &[u8], new_base: Vec<u8>, dk: &DirKey) -> Result<Vec<u8>> {
+    if old.get(8) != Some(&SIDECAR_VERSION_PUBLIC) { return Ok(new_base); }
+    let keys = sidecar_public_keys(old, dk)?;
+    let new_base = if new_base.get(8) == Some(&SIDECAR_VERSION_PUBLIC) { base_region(&new_base)? } else { new_base };
+    attach_public_access(new_base, dk, public_sidecar_params(old)?, &keys)
 }
 
 #[cfg(test)]
@@ -710,7 +936,7 @@ mod tests {
         let (got_dk, _, idx) =
             open_sidecar_at(&blob, &[owner], &salt, CipherId::ChaCha20Poly1305).expect("解开");
         assert_eq!(idx, 0, "命中的应当是 slot 0");
-        let got = read_slot_directory(&blob, &got_dk, &salt, CipherId::ChaCha20Poly1305)
+        let got = read_slot_directory(&blob, &got_dk, &salt)
             .expect("读目录");
         assert_eq!(got, dir, "目录内容对不上");
     }
@@ -735,7 +961,7 @@ mod tests {
 
         assert!(!is_managed(&blob));
         assert!(
-            read_slot_directory(&blob, &dk, &salt, CipherId::ChaCha20Poly1305).is_err(),
+            read_slot_directory(&blob, &dk, &salt).is_err(),
             "可否认模式不该给出目录"
         );
     }
@@ -814,7 +1040,6 @@ mod tests {
             Some(&after),
             &dk,
             &salt,
-            &nonce_of(4),
             CipherId::ChaCha20Poly1305,
         )
         .expect("改写");
@@ -831,6 +1056,50 @@ mod tests {
             open_sidecar(&out, &[mate], &salt, CipherId::ChaCha20Poly1305).is_err(),
             "被踢掉的协作者必须再也解不开"
         );
+
+        // 不这样会怎样：同一把密钥、同一个 nonce 加密了两份目录，手里有新旧两份
+        // 边车的人不用密码就能算出哪个槽变了
+        let xor = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x ^ y).collect::<Vec<u8>>();
+        let sealed = xor(blob.get(SIDECAR_LEN..).unwrap(), out.get(SIDECAR_LEN..).unwrap());
+        let plain = xor(&dir.encode(), &after.encode());
+        assert!(!sealed.windows(plain.len()).any(|w| w == plain));
+        assert_eq!(
+            read_slot_directory(&out, &dk, &salt).unwrap().encode(),
+            after.encode()
+        );
+    }
+
+    #[test]
+    fn one_folder_key_does_not_reveal_another() {
+        // 同一个库里的两个文件夹，owner 两边都能打开；协作者只能打开第一个，
+        // 所以他手里有第一个的 DK 和两份边车
+        let (salt, owner) = ([9u8; 16], kek("owner", &[9u8; 16]));
+        let cipher = CipherId::ChaCha20Poly1305;
+        let (mine, other) = (DirKey::generate(), DirKey::generate());
+        let keks = [owner.duplicate(), owner.duplicate()];
+        let a = build_sidecar(&keks, &mine, &salt, &nonce_of(1), cipher).expect("甲");
+        let b = build_sidecar(&keks, &other, &salt, &nonce_of(2), cipher).expect("乙");
+        let slot = |blob: &[u8], i: usize| blob.iter().copied().skip(12 + NONCE_LEN + i * WRAP_LEN).take(DK_LEN).collect::<Vec<u8>>();
+        let xor = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x ^ y).collect::<Vec<u8>>();
+
+        // 不这样会怎样：甲的槽异或甲的 DK 得到密钥流，再异或乙的槽就是乙的 DK
+        let stream = xor(&slot(&a, 0), mine.as_key().as_bytes());
+        assert_ne!(xor(&stream, &slot(&b, 0)), other.as_key().as_bytes());
+        // 不这样会怎样：两个槽密文一样，一眼看出里面是同一把钥匙
+        assert_ne!(slot(&a, 0), slot(&a, 1));
+    }
+
+    #[test]
+    fn folders_from_older_versions_get_their_own_error() {
+        let (salt, dk) = ([9u8; 16], DirKey::generate());
+        let mut blob = build_sidecar(&[kek("k", &salt)], &dk, &salt, &nonce_of(6), CipherId::ChaCha20Poly1305).expect("构建");
+        for (old, extra) in [(1u8, 0usize), (2, PUBLIC_TRAILER_LEN)] {
+            *blob.get_mut(8).unwrap() = old;
+            blob.resize(SIDECAR_LEN + extra, 0);
+            // 不这样会怎样：密码明明是对的，却提示密码不对或文件已损坏
+            let got = open_sidecar(&blob, &[kek("k", &salt)], &salt, CipherId::ChaCha20Poly1305);
+            assert!(matches!(got, Err(Error::OutdatedFolder)), "版本 {old}：{got:?}");
+        }
     }
 
     #[test]
@@ -859,7 +1128,6 @@ mod tests {
                 Some(&dir),
                 &dk,
                 &salt,
-                &nonce_of(5),
                 CipherId::ChaCha20Poly1305,
             )
             .is_err(),
@@ -892,7 +1160,6 @@ mod tests {
                 Some(&crate::slotdir::SlotDirectory::new()),
                 &dk,
                 &salt,
-                &nonce_of(6),
                 CipherId::ChaCha20Poly1305,
             )
             .is_err(),
@@ -937,7 +1204,6 @@ mod tests {
             Some(&after),
             &dk,
             &salt,
-            &nonce_of(8),
             CipherId::ChaCha20Poly1305,
         )
         .expect("改写");
@@ -978,7 +1244,7 @@ mod tests {
         .expect("构建");
 
         assert!(
-            read_slot_directory(&blob, &outsider, &salt, CipherId::ChaCha20Poly1305).is_err(),
+            read_slot_directory(&blob, &outsider, &salt).is_err(),
             "用别的 DK 不该读出目录"
         );
     }

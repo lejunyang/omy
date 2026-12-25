@@ -531,6 +531,7 @@ fn pm_error(error: omy_password_manager::Error) -> CmdError {
         PmError::Locked => CmdError::code("password_manager_locked"),
         PmError::NotAssociated => CmdError::code("password_manager_not_associated"),
         PmError::UserCancelled => CmdError::code("user_cancelled"),
+        PmError::TimedOut => CmdError::code("password_manager_timeout"),
         PmError::NotFound => CmdError::code("password_manager_not_found"),
         PmError::Unsupported(_) => CmdError::with(
             "password_manager_unsupported",

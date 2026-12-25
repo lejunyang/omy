@@ -185,7 +185,7 @@ pub struct VaultHex {
     p: u32,
 }
 
-#[tauri::command]
+#[tauri::command(async)] // 要跑好几次 Argon2，放在主线程会卡住整个窗口
 pub fn virtual_encrypt(
     vreg: tauri::State<'_, Arc<VirtualRegistry>>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
@@ -195,20 +195,22 @@ pub fn virtual_encrypt(
     if req.password.is_empty() {
         return Err(CmdError::code("virtual_bad_name"));
     }
-    // 合并：前端显式传入的（当前目录/远程实时探测）+ 全局已见 vault 表，
+    let ticket = state.ticket();
+    // 合并：前端显式传入的（当前目录/远程实时探测）+ 全局 vault 表，
     // 按 salt 去重。这样无论文件在哪一层、什么时候见过，都能被同密码解锁。
     let mut vaults = parse_vaults(&req.vaults)?;
-    vaults.extend(vault_reg.list());
+    // 这份清单会写进位置的落盘记录，所以全局表只取解开过的那些
+    vaults.extend(vault_reg.verified());
     dedup_vaults(&mut vaults);
     vreg.encrypt(&req.place_id, req.password.as_bytes(), vaults, |password, kdf, vaults| {
-        install_password_keks(&state, password, kdf, vaults);
+        install_password_keks(&ticket, password, kdf, vaults);
     })
     .map(|()| true)
     .map_err(crypto_err)
 }
 
 /// 用密码解锁一个加密虚拟位置，解开后可浏览、编辑。
-#[tauri::command]
+#[tauri::command(async)] // 理由同 virtual_encrypt
 pub fn virtual_unlock(
     vreg: tauri::State<'_, Arc<VirtualRegistry>>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
@@ -216,10 +218,11 @@ pub fn virtual_unlock(
     place_id: String,
     password: String,
 ) -> CmdResult<bool> {
+    let ticket = state.ticket();
     // 解锁时以全局表为准（加密后新见过的 vault 也能纳入），与位置记录合并去重。
     vreg.unlock_with_extra(&place_id, password.as_bytes(), &vault_reg.list(),
         |password, kdf, vaults| {
-            install_password_keks(&state, password, kdf, vaults);
+            install_password_keks(&ticket, password, kdf, vaults);
         })
     .map(|()| true)
     .map_err(crypto_err)
@@ -274,31 +277,23 @@ fn parse_vaults(vs: &[VaultHex]) -> CmdResult<Vec<crate::vault_reg::VaultMateria
  * 本地/远程文件自动解锁，并计入 credential_count。SessionKeys 按 (salt,kind,label)
  * 指纹去重，不会重复计数；派生失败的单个 vault 跳过，不影响其它。 */
 fn install_password_keks(
-    state: &tauri::State<'_, crate::commands::Shared>,
+    ticket: &crate::state::SessionTicket,
     password: &[u8],
     self_kdf: &crate::virtual_place::KdfMaterial,
     vaults: &[crate::vault_reg::VaultMaterial],
 ) {
-    state.with_session(|sess| {
-        // 1) 位置自己那把（负责解开收藏信封）
-        if let Ok(kek) = omy_core::crypto::Kek::from_password(password, &self_kdf.salt,
-                omy_core::crypto::Argon2Params {
-                    m_kib: self_kdf.m_kib, t: self_kdf.t, p: self_kdf.p,
-                }) {
-            sess.add_kek("远程位置密码", omy_core::session::CredentialKind::Vault,
-                         &self_kdf.salt, kek);
+    let mut keys = omy_core::session::SessionKeys::new();
+    // 第一把是位置自己的（负责解开收藏信封），其余是每个本地/远程 vault 的
+    let own = crate::vault_reg::VaultMaterial {
+        salt: self_kdf.salt, m_kib: self_kdf.m_kib, t: self_kdf.t, p: self_kdf.p,
+    };
+    for v in std::iter::once(&own).chain(vaults) {
+        let params = omy_core::crypto::Argon2Params { m_kib: v.m_kib, t: v.t, p: v.p };
+        if let Ok(kek) = omy_core::crypto::Kek::from_password(password, &v.salt, params) {
+            keys.add_kek("远程位置密码", omy_core::session::CredentialKind::Vault, &v.salt, kek);
         }
-        // 2) 同一密码在每个本地/远程 vault salt 下重派生
-        for v in vaults {
-            let params = omy_core::crypto::Argon2Params {
-                m_kib: v.m_kib, t: v.t, p: v.p,
-            };
-            if let Ok(kek) = omy_core::crypto::Kek::from_password(password, &v.salt, params) {
-                sess.add_kek("远程位置密码", omy_core::session::CredentialKind::Vault,
-                             &v.salt, kek);
-            }
-        }
-    });
+    }
+    ticket.with_session(|s| s.absorb(&keys));
 }
 
 /// 把虚拟位置加密错误映射成结构化错误码（前端据此区分「密码错」与其它失败）。
@@ -698,8 +693,8 @@ mod tests {
         let vreg = VirtualRegistry::new_in_memory();
         let dest = vreg.create(String::from("目标"));
         let reg = PlaceRegistry::new();
-        reg.add_telegram_with_id(String::from("p1"), String::from("测试源"), omy_remote::telegram::TelegramStore::with_conversations(Vec::new()), None, Some(123));
-        let req = || AddRefReq { place_id: dest.clone(), folder: String::new(), source_place_id: String::from("p1"), dir_id: String::from("tg:1"), file_id: String::from("tg:1:7"), snapshot_name: String::from("a.mp4"), snapshot_size: Some(42), source_media_tab: Some(String::from("media")) };
+        let source = reg.add_telegram(String::from("测试源"), omy_remote::telegram::TelegramStore::with_conversations(Vec::new()), None, Some(123)).expect("登记");
+        let req = || AddRefReq { place_id: dest.clone(), folder: String::new(), source_place_id: source.clone(), dir_id: String::from("tg:1"), file_id: String::from("tg:1:7"), snapshot_name: String::from("a.mp4"), snapshot_size: Some(42), source_media_tab: Some(String::from("media")) };
         let first = add_ref_with_id(&vreg, &reg, req(), String::from("vr-retry"));
         let second = add_ref_with_id(&vreg, &reg, req(), String::from("vr-retry"));
         assert_eq!(first.ok(), second.ok(), "重试必须沿用相同引用标识，不能创建另一条");

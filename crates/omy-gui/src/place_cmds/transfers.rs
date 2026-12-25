@@ -74,6 +74,8 @@ pub struct TelegramCacheAllRequest {
 pub(super) struct BatchChild {
     task_id: u64,
     req: RemoteFileRef,
+    /// 这一批什么时候开始的。缓存放不下时只淘汰比它更早的，不动自己人。
+    batch: std::time::SystemTime,
 }
 
 /// 批量缓存任务的运行态。队列与重试参数只驻留内存；进程重启后用户可重新发起，
@@ -83,9 +85,29 @@ pub struct CacheBatchStore {
     queue: Mutex<VecDeque<BatchChild>>,
     reqs: Mutex<HashMap<u64, BatchChild>>,
     running: std::sync::atomic::AtomicUsize,
+    /// 正在下载的几个文件一共还要多少字节。算剩余空间时要减掉，否则几个大文件
+    /// 同时开始，每个都觉得放得下。
+    reserved: Mutex<u64>,
 }
 
 impl CacheBatchStore {
+    /// 给一个文件留出 `bytes`，放不下时返回 `false`。成功的要用
+    /// [`Self::release`] 还回来。
+    fn reserve(&self, cache: &omy_remote::cache::BlockCache, bytes: u64, batch: std::time::SystemTime) -> bool {
+        let Ok(mut reserved) = self.reserved.lock() else { return false };
+        let ok = cache.make_room(reserved.saturating_add(bytes), batch);
+        if ok {
+            *reserved = reserved.saturating_add(bytes);
+        }
+        ok
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Ok(mut reserved) = self.reserved.lock() {
+            *reserved = reserved.saturating_sub(bytes);
+        }
+    }
+
     fn remember(&self, child: BatchChild) {
         if let Ok(mut reqs) = self.reqs.lock() {
             reqs.insert(child.task_id, child.clone());
@@ -168,6 +190,7 @@ pub async fn telegram_cache_all(
     let xfer_for_scan = Arc::clone(&xfer);
     let batches_for_scan = Arc::clone(&batches);
     let app_for_scan = app.clone();
+    let batch = std::time::SystemTime::now();
     tauri::async_runtime::spawn(async move {
         let Some(telegram) = store_for_scan.as_telegram() else {
             xfer_for_scan.finish(
@@ -203,27 +226,16 @@ pub async fn telegram_cache_all(
                 batches_for_scan.remember(BatchChild {
                     task_id: child.id(),
                     req: file_req,
+                    batch,
                 });
                 true
             })
             .await;
-        if let Err(error) = scan {
-            xfer_for_scan.finish(
-                &app_for_scan,
-                parent_id,
-                crate::transfers::TaskState::failed(to_cmd_err(&error).code),
-            );
-            return;
-        }
-        // 扫描结束后若一个候选都没有，总任务直接完成；否则由子任务汇总驱动。
-        if xfer_for_scan.child_ids(parent_id).is_empty() {
-            xfer_for_scan.finish(
-                &app_for_scan,
-                parent_id,
-                crate::transfers::TaskState::Done,
-            );
-        } else {
-            xfer_for_scan.finish_group_scan(&app_for_scan, parent_id);
+        // 没列完时，已经找到的照样下。原来直接把总任务记成失败就返回，找到的那些
+        // 永远停在「等待中」，取消和重试都碰不到它们
+        match scan {
+            Ok(_) => xfer_for_scan.finish_group_scan(&app_for_scan, parent_id),
+            Err(_) => xfer_for_scan.interrupt_group_scan(&app_for_scan, parent_id),
         }
         pump_cache_batches(
             app_for_scan,
@@ -278,7 +290,7 @@ pub(super) fn pump_cache_batches(
         let xfer2 = Arc::clone(&xfer);
         let batches2 = Arc::clone(&batches);
         tauri::async_runtime::spawn(async move {
-            run_cache_child(&app2, &reg2, &cache2, &xfer2, &child).await;
+            run_cache_child(&app2, &reg2, &cache2, &xfer2, &batches2, &child).await;
             batches2
                 .running
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -292,12 +304,21 @@ pub(super) async fn run_cache_child(
     reg: &PlaceRegistry,
     cache: &RemoteCache,
     xfer: &Arc<crate::transfers::Transfers>,
+    batches: &CacheBatchStore,
     child: &BatchChild,
 ) {
     use crate::transfers::TaskState;
 
-    let source = match build_remote_source(reg, cache, &child.req).await {
+    // 句柄没了说明刚被取消，不能再把它改成「失败」
+    let Some(handle) = xfer.handle(child.task_id) else { return };
+    // 建来源要先读一次文件头，限流期间同样会被拒
+    let cooldown = || reg.get(&child.req.place_id)?.store.cooldown();
+    let source = match xfer
+        .through_limits(app, &handle, cooldown, || build_remote_source(reg, cache, &child.req))
+        .await
+    {
         Ok(source) => source,
+        Err(_) if handle.is_canceled() => return,
         Err(error) => {
             xfer.finish(app, child.task_id, TaskState::failed(error.code));
             return;
@@ -307,24 +328,16 @@ pub(super) async fn run_cache_child(
         xfer.mark_skipped(app, child.task_id);
         return;
     }
-    let Some(handle) = xfer.handle(child.task_id) else {
-        xfer.finish(app, child.task_id, TaskState::failed("remote_failed"));
+    let need = source.missing_bytes();
+    if cache.snapshot().is_some_and(|c| !batches.reserve(&c, need, child.batch)) {
+        xfer.finish(app, child.task_id, TaskState::failed("remote_cache_full"));
         return;
-    };
-    let h = Arc::clone(&handle);
-    let app2 = app.clone();
-    let xfer2 = Arc::clone(xfer);
-    let result = tokio::task::block_in_place(|| {
-        source.prefetch_all_with_progress(&mut |done| {
-            h.set_done(done);
-            xfer2.tick(&app2, &h);
-            while h.is_paused() && !h.is_canceled() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            !h.is_canceled()
-        })
-    });
-    if h.is_canceled() {
+    }
+    let mut progress = crate::transfers::TaskProgress::new(app, xfer, &handle);
+    let result =
+        tokio::task::block_in_place(|| source.prefetch_all_with_progress(&mut progress));
+    batches.release(need);
+    if handle.is_canceled() {
         return;
     }
     match result {

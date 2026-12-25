@@ -154,7 +154,7 @@ export async function confirmTgEncrypt({ password, kdf_profile }) {
     state.tgEncryptFor = null;
     return true;
   } catch (e) {
-    setNotice(i18n.te(api.errCode(e), 'errors.tg_encrypt_failed'));
+    setNotice(i18n.te(api.errCode(e), i18n.te('tg_encrypt_failed')));
     return false;
   } finally {
     state.tgEncryptBusy = false;
@@ -180,11 +180,11 @@ export async function decryptTelegramPlace(id) {
         return true;
       } catch (e2) {
         // 失败走错误条：setNotice 是成功样式且 4 秒自动消失，用户可能根本没看到
-        state.error = i18n.te(api.errCode(e2), 'errors.tg_decrypt_failed');
+        state.error = i18n.te(api.errCode(e2), i18n.te('tg_decrypt_failed'));
         return false;
       }
     }
-    state.error = i18n.te(api.errCode(e), 'errors.tg_decrypt_failed');
+    state.error = i18n.te(api.errCode(e), i18n.te('tg_decrypt_failed'));
     return false;
   }
 }
@@ -228,15 +228,26 @@ export async function confirmTgUnlock(password) {
     // 密码错后端返回 tg_unlock_wrong；其余错误给通用提示
     state.tgUnlockError = api.errCode(e) === 'tg_unlock_wrong'
       ? i18n.t('rplace.unlock_wrong')
-      : i18n.te(api.errCode(e), 'errors.remote_failed');
+      : i18n.te(api.errCode(e), i18n.te('remote_failed'));
     return false;
   } finally {
     state.tgUnlockBusy = false;
   }
 }
 
+const feishuTrails = new Map<string, { id: string; name: string }[]>();
+export function resetRemoteTrail(place: string) { feishuTrails.delete(place); }
+
 /** 进入远程子目录。 */
 export async function enterRemoteDir(id: string, name?: string) {
+  if (state.remotePlaces.find((p) => p.id === state.remotePlace)?.kind === 'feishu') {
+    if (!id) feishuTrails.delete(state.remotePlace);
+    else if (id !== state.remoteDir) {
+      const trail = feishuTrails.get(state.remotePlace) || [];
+      trail.push({ id: state.remoteDir, name: state.remoteDirName });
+      feishuTrails.set(state.remotePlace, trail);
+    }
+  }
   state.remoteDir = id;
   state.remoteSelected = [];
   state.remoteMessageSelected = [];
@@ -261,6 +272,17 @@ export async function remoteGoUp() {
   const cur = state.remoteDir.replace(/\/+$/, '');
   if (!cur) {
     leaveRemotePlace();
+    return;
+  }
+  if (state.remotePlaces.find((p) => p.id === state.remotePlace)?.kind === 'feishu') {
+    const trail = feishuTrails.get(state.remotePlace) || [];
+    const previous = trail.pop();
+    // ID 是不透明 token，不能按斜杠切父目录；返回时不再推入一条新历史。
+    state.remoteDir = previous?.id || '';
+    state.remoteDirName = previous?.name || '';
+    state.remoteSelected = [];
+    state.remoteMessageSelected = [];
+    await reloadRemoteDir();
     return;
   }
   // 上一级怎么算，取决于 provider 的 id 形状——不能一律按 '/' 切。

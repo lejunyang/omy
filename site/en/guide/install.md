@@ -44,6 +44,24 @@ Service provider such as GNOME Keyring; missing services produce an explicit err
 
 The Linux and macOS (Intel) artifacts are compiled and packaged in CI but have not been exercised on real machines; Windows, Android, and macOS (Apple Silicon) have been tested.
 
+### Check the download
+
+Releases after 0.0.1 include `SHA256SUMS.txt` with the SHA-256 of every file. Put it in the same folder as the download and check:
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+# macOS: compare the result with the matching line in the file
+shasum -a 256 omy-*.tar.gz
+```
+
+```powershell
+# Windows: compare the result with the matching line in the file (letter case does not matter)
+Get-FileHash .\omy-*.zip -Algorithm SHA256
+```
+
+A match means the download is intact and is the same file as on the release page.
+
 Put the `omy` executable (`omy.exe` on Windows) anywhere on your `PATH`, then check it:
 
 ```bash
@@ -105,7 +123,7 @@ Without FFmpeg, encryption, decryption, sharding and sharing all work normally; 
 
 - Video thumbnails (image thumbnails need no FFmpeg — they go through the pure-Rust image crate)
 - Media metadata probing and playback tiering
-- P2 remux playback (rewrapping containers such as MKV into fMP4 for the player)
+- Converting videos before encryption (to MP4, or compressing them)
 
 ### Using your own FFmpeg
 
@@ -135,7 +153,7 @@ ARM64 devices or `android-x64.apk` for x86_64 devices and emulators. Each archiv
 contains one ABI; there are no 32-bit or universal APKs. Published APKs are
 unsigned: sign the APK yourself and allow installation from unknown sources.
 
-Note that Android has no FFmpeg, so video thumbnails and remux playback are unavailable, and there is no trash either — the `trash` crate provides no implementation on that platform, so "move to trash" is greyed out and only permanent deletion is available, after a confirmation.
+Note that Android has no FFmpeg, so video thumbnails and converting videos before encryption are unavailable, and there is no trash either — the `trash` crate provides no implementation on that platform, so "move to trash" is greyed out and only permanent deletion is available, after a confirmation.
 
 ## Next
 
