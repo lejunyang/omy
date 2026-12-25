@@ -329,6 +329,23 @@ impl Action {
         matches!(self, Self::Reencrypt)
     }
 
+    /// 改写之后哪些钥匙应当能打开。单文件、文件夹、重试三处共用。
+    ///
+    /// 文件夹那边曾经自己写了一份，`add` 时只留下新密码：界面说「两个密码都能
+    /// 打开」，当前密码却作废了。旧密码还装在会话里，所以当场看不出来，重启
+    /// 之后才发现。
+    ///
+    /// 解锁集合与保留集合是两回事：change 的保留集合里只有新密码，拿它去解
+    /// 原文件必然失败。分开传，不要图省事复用第一个。
+    fn keep(self, current: &Kek, next: Option<Kek>) -> Vec<Kek> {
+        match (self, next) {
+            (Self::Add, Some(n)) => vec![current.duplicate(), n],
+            // 轮换时给了新密码就换掉，没给就沿用当前密码
+            (Self::Change | Self::Reencrypt, Some(n)) => vec![n],
+            (Self::Remove, _) | (_, None) => vec![current.duplicate()],
+        }
+    }
+
     /// 未被 `keep` 覆盖的那些槽怎么处理。
     ///
     /// 只有 `remove` 是清场。`add` / `change` 用户想动的只是自己这一个密码，
@@ -442,21 +459,8 @@ fn run(
 
     let current = derive(&req.current, &header.vault_salt, params)?;
 
-    // 解锁集合与保留集合是两回事：change 的保留集合里只有新密码，
-    // 拿它去解原文件必然失败。分开传，不要图省事复用第一个
-    let keep = match action {
-        Action::Add => vec![current.duplicate(), derive(&req.next, &header.vault_salt, params)?],
-        Action::Change => vec![derive(&req.next, &header.vault_salt, params)?],
-        Action::Remove => vec![current.duplicate()],
-        // 给了新密码就换掉，没给就沿用当前密码
-        Action::Reencrypt => {
-            if req.next.is_empty() {
-                vec![current.duplicate()]
-            } else {
-                vec![derive(&req.next, &header.vault_salt, params)?]
-            }
-        }
-    };
+    let next = derive_optional(&req.next, &header.vault_salt, params)?;
+    let keep = action.keep(&current, next);
 
     // 两条路径只差这一步：slot 改写只动头部，轮换要把载荷读一遍再写一遍。
     // 前后的检查（自证可打开、原子写回、装入会话）完全共用——分开写的话，
@@ -545,14 +549,6 @@ fn run(
 
 /// 给一棵树形加密的目录换密码，或轮换它的文件密钥。
 ///
-/// # 为什么不支持 add / remove
-///
-/// 目录名由**第一个** KEK 派生，`encrypt_tree` / `decrypt_tree` 都只认
-/// `keks[0]`，所以一棵树同时只能有一个「能浏览」的密码。实测过：给树
-/// add 第二个密码后，新密码能打开每一个文件却解不开目录名，解密报
-/// content hash mismatch——用户会以为文件损坏。与其给出一个半残的密码，
-/// 不如明确拒绝。
-///
 /// # reencrypt 与 change 的差别
 ///
 /// change 只重建每个文件 384 字节的 slot 区，秒级完成。reencrypt 还会换掉
@@ -563,7 +559,6 @@ fn run(
 /// # Errors
 ///
 /// - `not_a_tree`：目录里找不到任何 `.omy` 文件
-/// - `tree_only_change`：对目录用了 change / reencrypt 以外的操作
 /// - `wrong_password` / `corrupted` / `io_error`：同单文件
 /// - `tree_partial`：部分文件改写失败，参数里带上是**哪些**（旧密码对
 ///   它们仍然有效）
@@ -631,32 +626,13 @@ fn run_tree(
     // 这时 keep 就是当前密码本身
     let rotate = action.rewrites_payload();
     let changing_password = !req.next.is_empty();
-    let next = if changing_password {
-        derive(&req.next, &header.vault_salt, params)?
-    } else {
-        current.duplicate()
-    };
+    let next = derive_optional(&req.next, &header.vault_salt, params)?;
 
     // 只有轮换才发进度：change 是秒级的，发事件纯属噪音
     let mut tick = progress_tree(app);
-    // 与单文件同一个判据，避免「单文件保住了恢复码、目录里没保住」
-    // 叫 rekey_params 而不是 params：这个作用域里已经有一个 Argon2Params
-    // 也叫 params，重名会把它遮蔽掉
-    let rekey_params = omy_core::tree::RekeyParams {
-        vault_salt: &header.vault_salt,
-        cipher: header.cipher_id,
-        rotate,
-        others: action.other_slots(),
-        newcomer: omy_core::slotdir::SlotKind::Vault,
-    };
-    let rep = omy_core::tree::rekey_tree_with_progress(
-        path,
-        &[current],
-        &[next],
-        rekey_params,
-        if rotate { Some(&mut tick) } else { None },
-    )
-    .map_err(map_core_err)?;
+    let progress: Option<omy_core::tree::RekeyProgressFn<'_>> =
+        if rotate { Some(&mut tick) } else { None };
+    let rep = rewrite_tree(path, &header, &current, next, action, progress)?;
 
     // 部分失败必须报错而不是静默返回成功：用户以为全改完了，等哪天用新
     // 密码打不开另一半时早就忘了旧密码。旧密码对失败的那些文件仍然有效。
@@ -715,11 +691,42 @@ fn run_tree(
     })
 }
 
+/// 对整棵树执行一次改写。与事件、会话无关，可以单独测试。
+fn rewrite_tree(
+    path: &Path,
+    header: &omy_core::header::FixedHeader,
+    current: &Kek,
+    next: Option<Kek>,
+    action: Action,
+    progress: Option<omy_core::tree::RekeyProgressFn<'_>>,
+) -> CmdResult<omy_core::tree::RekeyReport> {
+    omy_core::tree::rekey_tree_with_progress(
+        path,
+        &[current.duplicate()],
+        &action.keep(current, next),
+        omy_core::tree::RekeyParams {
+            vault_salt: &header.vault_salt,
+            cipher: header.cipher_id,
+            rotate: action.rewrites_payload(),
+            // 与单文件同一个判据，避免「单文件保住了恢复码、目录里没保住」
+            others: action.other_slots(),
+            newcomer: omy_core::slotdir::SlotKind::Vault,
+        },
+        progress,
+    )
+    .map_err(map_core_err)
+}
+
 /// 重试的入参。
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetryRequest {
     /// 上次失败的那些文件，取自 `tree_partial` 错误里的 `paths`。
     pub paths: Vec<String>,
+    /// 上次做的是什么操作，取值同 [`KeyRequest::action`]。
+    ///
+    /// 必须带上：同样是「当前密码 + 新密码」，添加要两个都留下，修改则要作废
+    /// 当前密码。猜错的话，补上的这几个文件会与其余文件的密码不一样。
+    pub action: String,
     /// 用于打开这些文件的密码。
     ///
     /// 失败的文件**没有被改写**，所以这里要填**原来的**密码，而不是新密码。
@@ -771,6 +778,7 @@ fn run_retry(
     if req.paths.is_empty() {
         return Err(CmdError::code("nothing_to_retry"));
     }
+    let action = Action::parse(&req.action).ok_or_else(|| CmdError::code("bad_action"))?;
     let root = std::path::PathBuf::from(&req.root);
     // 参数来自 vault 里任意一个文件，与 run_tree 同一套做法
     let sample =
@@ -790,27 +798,15 @@ fn run_retry(
     omy_core::file::open(&probe, &[current.duplicate()]).map_err(map_core_err)?;
 
     let changing = !req.next.is_empty();
-    let next = if changing {
-        derive(&req.next, &header.vault_salt, params)?
-    } else {
-        current.duplicate()
-    };
+    let next = derive_optional(&req.next, &header.vault_salt, params)?;
 
     let mut tick = progress_tree(app);
     let rep = omy_core::tree::retry_files(
         &files,
-        &[current],
-        &[next],
+        &[current.duplicate()],
+        &action.keep(&current, next),
         req.rotate,
-        // Carry：重试上下文里没有 action，但能走到这里的只有 change 与
-        // reencrypt——remove 不改写载荷、不会产生需要重试的部分失败。
-        // 这两个本来就该 Carry，所以固定值是对的而不是凑合。
-        //
-        // 真正的风险是将来有人给 remove 也加上重试路径却忘了改这里，
-        // 那会让「只保留当前密码」在重试的那些文件上失效。RetryRequest
-        // 里带上 action 才是长久之计，但那要改前后端接口，等有第三个
-        // 调用方时再做
-        omy_core::keyslot::OtherSlots::Carry,
+        action.other_slots(),
         if req.rotate { Some(&mut tick) } else { None },
     )
     .map_err(map_core_err)?;
@@ -894,6 +890,15 @@ fn progress_tree(app: &tauri::AppHandle) -> impl FnMut(&str, usize, usize, u64, 
             },
         );
     }
+}
+
+/// 留空表示没有给这个密码。
+fn derive_optional(
+    password: &str,
+    salt: &[u8; 16],
+    params: Argon2Params,
+) -> CmdResult<Option<Kek>> {
+    if password.is_empty() { Ok(None) } else { derive(password, salt, params).map(Some) }
 }
 
 fn derive(password: &str, salt: &[u8; 16], params: Argon2Params) -> CmdResult<Kek> {
@@ -1330,6 +1335,50 @@ mod tests {
         assert_eq!(Action::parse("delete"), None);
         assert_eq!(Action::parse(""), None);
         assert_eq!(Action::parse("ADD"), None, "大小写不同应视为未知");
+    }
+
+    /// 给加密文件夹「添加密码」之后，两个密码都要能打开。
+    ///
+    /// 不这样会怎样：界面说「当前密码与新密码都能打开」，实际只留下了新密码。
+    /// 当前密码还装在会话里，所以操作完一切正常，重启应用后才发现打不开。
+    #[test]
+    fn adding_a_password_to_a_folder_keeps_the_current_one() {
+        let root = std::env::temp_dir().join(format!("omy-key-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::write(root.join("src/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("src/sub/b.txt"), b"b").unwrap();
+        let salt = [5u8; 16];
+        let of = |pw: &str| {
+            Kek::from_password(pw.as_bytes(), &salt, Argon2Params::INTERACTIVE).unwrap()
+        };
+        let current = of("current");
+        let opts = omy_core::file::EncryptOptions::default();
+        let enc = omy_core::tree::encrypt_tree(
+            &root.join("src"), &root, &[current.duplicate()], &salt, &opts, None,
+        )
+        .unwrap()
+        .root;
+        let sample = omy_core::tree::find_any_file(&enc).unwrap();
+        let header =
+            omy_core::file::peek_header(&omy_core::scan::read_header_area(&sample).unwrap())
+                .unwrap();
+
+        let opens = |k: &Kek| {
+            omy_core::tree::tree_slots(&enc, &[k.duplicate()], &salt, header.cipher_id).is_ok()
+                && omy_core::file::open(&std::fs::read(&sample).unwrap(), &[k.duplicate()]).is_ok()
+        };
+        let rep =
+            rewrite_tree(&enc, &header, &current, Some(of("added")), Action::Add, None).unwrap();
+        assert!(rep.is_complete(), "{:?}", rep.failed);
+        assert!(opens(&current), "当前密码必须还能用");
+        assert!(opens(&of("added")), "新密码也要能用");
+
+        // 反面：修改就该作废当前密码，否则把 keep 写成永远两个都留也能过上面的断言
+        rewrite_tree(&enc, &header, &current, Some(of("changed")), Action::Change, None).unwrap();
+        assert!(!opens(&current), "修改之后旧密码要作废");
+        assert!(opens(&of("changed")) && opens(&of("added")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

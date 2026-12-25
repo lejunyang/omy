@@ -364,7 +364,15 @@ export async function manageKey(req) {
     // 没被改写，还是旧密码
     state.retry =
       paths.length > 0
-        ? { paths, current: req.current, next: req.next || '', rotate: rewrites, root: state.cwd }
+        ? {
+            paths,
+            // 添加与修改给的参数一样，保留哪些密码却不同，重试时要说清是哪一种
+            action: req.action,
+            current: req.current,
+            next: req.next || '',
+            rotate: rewrites,
+            root: state.cwd,
+          }
         : null;
     // 刷新必须在设置错误**之前**：reload -> navigate 里有
     // `state.error = ''`，反过来会把刚设好的错误和清单一起冲掉，界面上
