@@ -44,6 +44,7 @@
 //! UI 必须说"这份文件从此与旧密码无关"，不能说"彻底作废旧密码"。
 
 use crate::commands::{CmdError, CmdResult, Shared};
+use crate::state::SessionTicket;
 use crate::encrypt::{ENCRYPT_PROGRESS_EVENT, EncryptProgress};
 use omy_core::crypto::{Argon2Params, Kek};
 use serde::{Deserialize, Serialize};
@@ -132,10 +133,10 @@ pub async fn manage_key(
         return Err(CmdError::code("same_password"));
     }
 
-    let handle: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
     // 两次 Argon2 各几百毫秒，轮换还要重写整个载荷，
     // 必须离开异步执行器，否则 UI 卡住
-    tauri::async_runtime::spawn_blocking(move || run(&handle, &app, &req, action))
+    tauri::async_runtime::spawn_blocking(move || run(&ticket, &app, &req, action))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
@@ -438,7 +439,7 @@ fn managed_rewrite(
         .map_err(map_core_err)
 }
 fn run(
-    state: &Shared,
+    ticket: &SessionTicket,
     app: &tauri::AppHandle,
     req: &KeyRequest,
     action: Action,
@@ -447,7 +448,7 @@ fn run(
     // 目录走树形分支。不先判断的话 fs::read 会失败并报 io_error，
     // 用户只看到「读写失败」，看不出这是目录
     if path.is_dir() {
-        return run_tree(app, state, path, req, action);
+        return run_tree(app, ticket, path, req, action);
     }
     let data = std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
@@ -526,7 +527,7 @@ fn run(
     } else {
         &req.next
     };
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         // 必须是累加而不是替换。换成替换会修出一个更糟的缺陷：
         // 一个库里十个文件都用密码 A，用户把其中**一个**改成 B，
         // 替换语义会把会话里的 A 顶掉，于是另外九个文件当场全部锁上——
@@ -564,7 +565,7 @@ fn run(
 ///   它们仍然有效）
 fn run_tree(
     app: &tauri::AppHandle,
-    state: &Shared,
+    ticket: &SessionTicket,
     path: &Path,
     req: &KeyRequest,
     action: Action,
@@ -664,7 +665,7 @@ fn run_tree(
     }
 
     if changing_password {
-        state.with_session(|s| {
+        ticket.with_session(|s| {
             // 同样是累加：这个目录下的树换了密码，不代表同一个 vault 里
             // 别处的文件也换了。旧密码留在会话里对它们仍然有用。
             //
@@ -771,15 +772,15 @@ pub async fn retry_key_files(
     state: tauri::State<'_, Shared>,
     req: RetryRequest,
 ) -> CmdResult<KeyOutcome> {
-    let handle = std::sync::Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || run_retry(&app, &handle, &req))
+    let ticket = state.ticket();
+    tauri::async_runtime::spawn_blocking(move || run_retry(&app, &ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
 fn run_retry(
     app: &tauri::AppHandle,
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RetryRequest,
 ) -> CmdResult<KeyOutcome> {
     if req.paths.is_empty() {
@@ -834,7 +835,7 @@ fn run_retry(
     }
 
     if changing {
-        state.with_session(|s| {
+        ticket.with_session(|s| {
             // 累加。重试场景下尤其不能替换：这次补的是**上次失败的那些**
             // 文件，同一棵树里已经改好的那些用的也是新密码，但别处还有
             // 用旧密码的文件——把旧密码顶掉会让它们凭空锁上
@@ -988,17 +989,17 @@ pub async fn generate_recovery(
     if req.current.is_empty() {
         return Err(CmdError::code("password_required"));
     }
-    let handle: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
     // Argon2 要几百毫秒，必须离开异步执行器，否则 UI 卡住
-    tauri::async_runtime::spawn_blocking(move || run_recovery(&handle, &req))
+    tauri::async_runtime::spawn_blocking(move || run_recovery(&ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
-fn run_recovery(state: &Shared, req: &RecoveryRequest) -> CmdResult<RecoveryOutcome> {
+fn run_recovery(ticket: &SessionTicket, req: &RecoveryRequest) -> CmdResult<RecoveryOutcome> {
     let path = Path::new(&req.path);
     if path.is_dir() {
-        return run_recovery_tree(state, req, path);
+        return run_recovery_tree(ticket, req, path);
     }
     let data = std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
@@ -1057,7 +1058,7 @@ fn run_recovery(state: &Shared, req: &RecoveryRequest) -> CmdResult<RecoveryOutc
         .map_err(|_| CmdError::code("io_error"))?;
 
     // 当前密码仍然有效，装回会话：用户刚输过它，不该再被问一次
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.current, params);
     });
 
@@ -1115,16 +1116,16 @@ pub async fn restore_with_recovery(
     if req.next.is_empty() {
         return Err(CmdError::code("new_password_required"));
     }
-    let handle: Shared = std::sync::Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || run_restore(&handle, &req))
+    let ticket = state.ticket();
+    tauri::async_runtime::spawn_blocking(move || run_restore(&ticket, &req))
         .await
         .map_err(|_| CmdError::code("internal"))?
 }
 
-fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome> {
+fn run_restore(ticket: &SessionTicket, req: &RestoreRequest) -> CmdResult<RestoreOutcome> {
     let path = Path::new(&req.path);
     if path.is_dir() {
-        return run_restore_tree(state, req, path);
+        return run_restore_tree(ticket, req, path);
     }
     let data = std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CmdError::code("file_not_found"),
@@ -1199,7 +1200,7 @@ fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome
         .map_err(|_| CmdError::code("io_error"))?;
 
     // 装入新密码：用户刚设完，列表该立刻显形
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.next, params);
     });
 
@@ -1215,7 +1216,7 @@ fn run_restore(state: &Shared, req: &RestoreRequest) -> CmdResult<RestoreOutcome
 /// 共用一份而不是每个文件各一份：恢复码的用途是「密码忘了，把东西拿
 /// 回来」，每个文件各一份意味着要抄 N 张纸、丢一张少一个文件，与用途相悖。
 fn run_recovery_tree(
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RecoveryRequest,
     path: &Path,
 ) -> CmdResult<RecoveryOutcome> {
@@ -1258,7 +1259,7 @@ fn run_recovery_tree(
         ));
     }
 
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.current, params);
     });
 
@@ -1272,7 +1273,7 @@ fn run_recovery_tree(
 
 /// 用恢复码重设整棵树的密码。
 fn run_restore_tree(
-    state: &Shared,
+    ticket: &SessionTicket,
     req: &RestoreRequest,
     path: &Path,
 ) -> CmdResult<RestoreOutcome> {
@@ -1311,7 +1312,7 @@ fn run_restore_tree(
         ));
     }
 
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         let _ = s.add_password("main", &header.vault_salt, &req.next, params);
     });
 

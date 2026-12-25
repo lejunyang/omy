@@ -157,44 +157,51 @@ pub async fn unlock(
         ));
     }
 
-    let handle: Shared = Arc::clone(&state);
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        handle.with_session(|s| {
-            let mut ok = 0usize;
-            let mut added = false;
-            for (salt, params) in &parsed {
-                // 每个 vault 各派生一次：同一个密码在不同 salt 下是不同的
-                // KEK，必须各占一条（这与「多个密码」是两件事，见
-                // `vault_params_of` 的文档）。
-                //
-                // label 不再需要手工加 #i 后缀去避让——add_password 自己
-                // 会在重名时让开，而身份判断走的是指纹
-                // 派生失败（Argon2 参数非法）只影响这一个 vault，
-                // 其它的照常试——目录里混着多个库时不该一个坏头部
-                // 就让整次解锁失败
-                if let Ok(is_new) = s.add_password(&label, salt, &password, *params) {
-                    ok = ok.saturating_add(1);
-                    added |= is_new;
-                }
-            }
-            (ok, s.len(), added)
-        })
+    let ticket = state.ticket();
+    tauri::async_runtime::spawn_blocking(move || {
+        derive_and_adopt(&ticket, &label, &password, &parsed).map(|(r, _)| r)
     })
     .await
-    .map_err(|_| CmdError::code("internal"))?;
+    .map_err(|_| CmdError::code("internal"))?
+}
 
-    match outcome {
-        // 派生成功不代表密码对——KEK 是否正确要等真去解文件才知道。
-        // 这里只要有一个 vault 派生成功就返回，由扫描结果告诉用户
-        // 到底解开了几个文件
-        Some((ok, total, added)) if ok > 0 => Ok(UnlockResult {
-            credentials: total,
-            vaults_unlocked: ok,
-            added,
-        }),
-        Some(_) => Err(CmdError::code("wrong_password")),
-        None => Err(CmdError::code("internal")),
+/// 为每个 vault 派生密钥并装进会话，返回结果与「只含这个密码」的一份密钥。
+///
+/// 派生在会话锁之外进行：混着几个库的目录要跑好几次 Argon2，占着锁的话
+/// 这几秒里用户按「锁定」也没有反应。
+fn derive_and_adopt(
+    ticket: &crate::state::SessionTicket,
+    label: &str,
+    password: &str,
+    vaults: &[([u8; 16], omy_core::crypto::Argon2Params)],
+) -> CmdResult<(UnlockResult, omy_core::session::SessionKeys)> {
+    let mut keys = omy_core::session::SessionKeys::new();
+    let mut ok = 0usize;
+    for (salt, params) in vaults {
+        // 每个 vault 各派生一次：同一个密码在不同 salt 下是不同的
+        // KEK，必须各占一条（这与「多个密码」是两件事，见
+        // `vault_params_of` 的文档）。
+        //
+        // 派生失败（Argon2 参数非法）只影响这一个 vault，
+        // 其它的照常试——目录里混着多个库时不该一个坏头部
+        // 就让整次解锁失败
+        if keys.add_password(label, salt, password, *params).is_ok() {
+            ok = ok.saturating_add(1);
+        }
     }
+    // 派生成功不代表密码对——KEK 是否正确要等真去解文件才知道。
+    // 这里只要有一个 vault 派生成功就返回，由扫描结果告诉用户
+    // 到底解开了几个文件
+    if ok == 0 {
+        return Err(CmdError::code("wrong_password"));
+    }
+    let (credentials, added) = ticket
+        .with_session(|s| {
+            let added = s.absorb(&keys);
+            (s.len(), added)
+        })
+        .ok_or_else(|| CmdError::code("locked_meanwhile"))?;
+    Ok((UnlockResult { credentials, vaults_unlocked: ok, added }, keys))
 }
 
 /// 探测一个目录，取出它包含的所有 vault 的解锁参数。
@@ -224,28 +231,7 @@ pub fn vault_params_of(dir: String) -> CmdResult<Vec<VaultParams>> {
 
     let mut seen: Vec<VaultParams> = Vec::new();
     for e in entries.flatten() {
-        let p = e.path();
-        // 树形加密的目录要往里取一个样本文件。
-        //
-        // 早先这里是 `if !p.is_file() { continue }`，于是站在密文树的
-        // **父目录**输密码会报 no_omy_file_found——「这个目录里没有加密
-        // 文件」，可用户明明看到一个带锁的加密文件夹就在眼前。而这恰好是
-        // 最常见的位置：刚加密完，站在原地看产物。
-        //
-        // 只对**看起来是密文目录**的做这件事，不对所有目录递归：
-        // 否则浏览一个有几万个文件的普通目录时，每次解锁都要深度遍历。
-        let sample = if p.is_dir() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !omy_core::dirname::looks_encrypted(&name) {
-                continue;
-            }
-            match omy_core::tree::find_any_file(&p) {
-                Some(s) => s,
-                None => continue,
-            }
-        } else {
-            p
-        };
+        let Some(sample) = sample_of(&e) else { continue };
         let Ok(bytes) = read_prefix(&sample, 4096) else {
             continue;
         };
@@ -516,6 +502,7 @@ pub async fn scan_directory(
     }
 
     let handle: Shared = Arc::clone(&state);
+    let ticket = state.ticket();
     let root2 = root.clone();
     let vault_registry: Arc<crate::vault_reg::VaultRegistry> = Arc::clone(&vault_reg);
 
@@ -524,8 +511,8 @@ pub async fn scan_directory(
             recursive,
             ..ScanOptions::default()
         };
-        let result = handle.with_session(|s| scan_dir(&root2, s, &opts))?;
-        let result = result.ok()?;
+        // 用副本在锁外扫：大目录要扫好几秒，占着锁的话锁定和预览都得等
+        let result = scan_dir(&root2, &handle.snapshot(), &opts).ok()?;
 
         // 供「同密码跨 vault 自动解锁」。这是全局表最主要的来源。
         register_hits(&vault_registry, &result.hits);
@@ -561,7 +548,10 @@ pub async fn scan_directory(
     .ok_or_else(|| CmdError::code("scan_failed"))?;
 
     state.add_root(root);
-    state.set_files(entries.clone());
+    // 扫描期间锁定过的话，这份结果里是解出来的真名，既不能存也不能交给界面
+    if !ticket.set_files(entries.clone()) {
+        return Err(CmdError::code("locked_meanwhile"));
+    }
     Ok(entries)
 }
 
@@ -922,56 +912,81 @@ pub async fn unlock_directory(
         return Err(CmdError::code("empty_password"));
     }
 
-    let vaults = vault_params_of(dir.clone())?;
-    if vaults.is_empty() {
-        return Err(CmdError::code("no_vault_found"));
-    }
-    // label 只是显示名，不再承担「这是哪个密码」的判断。
-    //
-    // 它曾经是会话缓存键 (vault_salt, kind, label) 的一部分，于是同一个
-    // 密码配不同 label 会被算成两条凭据；当时的对策是统一写死成 "main"，
-    // 代价是第二个**不同**的密码会被静默挤掉。现在身份判断走 KEK 指纹
-    // （见 core 的 `add_password`），两个方向都对了，这里给个固定名字
-    // 纯粹是因为 GUI 没有界面让用户命名。
-    let label = String::from("main");
-    // 先 clone 出验证阶段要移动进 blocking 的句柄，再把 State 交给 unlock：
-    // Tauri 的 State<T> 不是 Copy，unlock 按值取走它，之后就不能再借用了。
-    let handle: Shared = Arc::clone(&state);
+    let ticket = state.ticket();
     let registry: Arc<crate::vault_reg::VaultRegistry> = Arc::clone(&vault_reg);
-    let result = unlock(state, label.clone(),
-        password.clone(), vaults).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let vaults: Vec<_> = vault_params_of(dir.clone())?
+            .iter()
+            .filter_map(|v| {
+                let params = omy_core::crypto::Argon2Params { m_kib: v.m_kib, t: v.t, p: v.p };
+                Some((parse_salt(&v.salt)?, params))
+            })
+            .collect();
+        // label 只是显示名，不承担「这是哪个密码」的判断：身份判断走 KEK 指纹
+        // （见 core 的 `add_password`）。GUI 没有界面让用户命名，给个固定的即可。
+        let label = "main";
+        let (result, mut keys) = derive_and_adopt(&ticket, label, &password, &vaults)?;
 
-    // 验证密码**真能解开本目录某个文件**之后，才把同一密码派发到全局所有
-    // 已见 vault（含 Telegram 加密位置、其它本地/远程库）。Argon2 对任意
-    // 密码都能「派生成功」，不验证就撒会把错密码装进每个 salt——虽解不开、
-    // 但污染凭据并白跑 KDF。这里用刚装入会话的 KEK 重扫一次目录取证。
-    let dir_path = PathBuf::from(&dir);
-    let pw = password.clone();
-    let verified = tauri::async_runtime::spawn_blocking(move || {
-        handle.with_session(|sess| {
-            let opts = ScanOptions { recursive: true, ..ScanOptions::default() };
-            match scan_dir(&dir_path, sess, &opts) {
-                Ok(r) => {
-                    let good = r.hits.iter().any(|h| h.unlock.is_unlocked());
-                    register_hits(&registry, &r.hits);
-                    if good {
-                        registry.install_everywhere(sess, pw.as_bytes(), &label);
-                    }
-                    good
+        // 验证密码**真能解开本目录某个文件**之后，才把同一密码派发到全局所有
+        // 已见 vault（含 Telegram 加密位置、其它本地/远程库）。Argon2 对任意
+        // 密码都能「派生成功」，不验证就撒会把错密码装进每个 salt——虽解不开、
+        // 但污染凭据并白跑 KDF。没验证通过不判错：前端重扫会反映真实情况。
+        let root = PathBuf::from(&dir);
+        if opens_something_in(&root, &keys, &registry) {
+            registry.install_everywhere(&mut keys, password.as_bytes(), label);
+            ticket.with_session(|s| s.absorb(&keys));
+            // 子目录里可能还有用同一个密码、但各有自己盐值的库。找出它们要扫完
+            // 整棵树，大目录要很久，所以放到后台：用户不必等它才看到当前目录解锁。
+            std::thread::spawn(move || {
+                let opts = ScanOptions { recursive: true, ..ScanOptions::default() };
+                let nobody = omy_core::session::SessionKeys::new();
+                let Ok(found) = scan_dir(&root, &nobody, &opts) else { return };
+                register_hits(&registry, &found.hits);
+                if ticket.is_current() {
+                    registry.install_everywhere(&mut keys, password.as_bytes(), label);
+                    ticket.with_session(|s| s.absorb(&keys));
                 }
-                Err(_) => false,
-            }
-        })
+            });
+        }
+        Ok(result)
     })
     .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
+    .map_err(|_| CmdError::code("internal"))?
+}
 
-    // 没验证通过（目录里文件读不到等）不因此判错——unlock 已成功，前端重扫
-    // 会反映真实解锁情况；只是这次不把密码扩散到其它 vault。
-    let _ = verified;
-    Ok(result)
+/// `keys` 能不能打开 `dir` 里的某个加密文件，或某个加密文件夹里的文件。
+/// 只看这一层，找到一个就停。
+fn opens_something_in(
+    dir: &Path,
+    keys: &omy_core::session::SessionKeys,
+    reg: &crate::vault_reg::VaultRegistry,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().filter_map(|e| sample_of(&e)).any(|sample| {
+        let hit = omy_core::scan::probe_file(&sample, keys).ok().flatten();
+        hit.filter(|h| h.unlock.is_unlocked())
+            .inspect(|h| reg.register_verified(&[crate::vault_reg::VaultMaterial::of(&h.header)]))
+            .is_some()
+    })
+}
+
+/// 目录里某一项用来判断密码的样本：文件就是它自己，加密文件夹则往里取一个。
+///
+/// 早先这里只认文件，于是站在密文树的**父目录**输密码会报
+/// no_omy_file_found——「这个目录里没有加密文件」，可用户明明看到一个带锁的
+/// 加密文件夹就在眼前。而这恰好是最常见的位置：刚加密完，站在原地看产物。
+///
+/// 只对**看起来是密文目录**的做这件事，不对所有目录递归：
+/// 否则浏览一个有几万个文件的普通目录时，每次解锁都要深度遍历。
+fn sample_of(e: &std::fs::DirEntry) -> Option<PathBuf> {
+    let p = e.path();
+    if !p.is_dir() {
+        return Some(p);
+    }
+    if !omy_core::dirname::looks_encrypted(&e.file_name().to_string_lossy()) {
+        return None;
+    }
+    omy_core::tree::find_any_file(&p)
 }
 
 /// 单个加密文件的探测结果。

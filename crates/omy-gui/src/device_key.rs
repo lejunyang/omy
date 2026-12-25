@@ -110,7 +110,7 @@ pub async fn device_key_unlock(
 ) -> CmdResult<crate::commands::UnlockResult> {
     let salts = salts_of_dir(&dir)?;
 
-    let handle: Shared = Arc::clone(&state);
+    let ticket = state.ticket();
     // 生物识别确认会阻塞等用户，绝不能占着异步执行器——那会让整个界面僵住
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let p = omy_secret::device_protector(DEVICE_SERVICE)
@@ -149,10 +149,10 @@ pub async fn device_key_unlock(
             keks.push((*salt, omy_core::devicekey::kek_from_secret(&secret, salt)));
         }
 
-        // with_session 返回 Option：锁中毒时为 None。
-        // 那时如实报 internal，不能假装装入成功——界面会显示已解锁
+        // 返回 None 说明等用户确认期间应用锁定过（或锁中毒）。
+        // 那时如实报没有解锁，不能假装装入成功——界面会显示已解锁
         // 而实际会话是空的
-        handle
+        ticket
             .with_session(|s| {
                 // 累加而非替换：手动输入的密码不该因为按了指纹而消失
                 let mut added = 0usize;
@@ -168,7 +168,7 @@ pub async fn device_key_unlock(
                 }
                 (s.len(), added > 0)
             })
-            .ok_or_else(|| CmdError::code("internal"))
+            .ok_or_else(|| CmdError::code("locked_meanwhile"))
     })
     .await
     .map_err(|_| CmdError::code("internal"))??;

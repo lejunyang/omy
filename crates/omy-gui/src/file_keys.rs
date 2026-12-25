@@ -57,7 +57,7 @@ pub async fn file_key_manage(
     external_edits: State<'_, std::sync::Arc<crate::external_edit::ExternalEdits>>,
     feishu_login: State<'_, crate::feishu_cmds::SharedLogin>,
 ) -> CmdResult<Option<KeyInfo>> {
-    let shared: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
     // 所有锁定都走现有完整后端收尾，含外部编辑明文授权。不能靠 Vue
     // 记得先调 lock，否则直接 IPC 调用就能留下活着的云盘／预览句柄。
     if req.action == "lock" || req.action == "remove" {
@@ -83,7 +83,7 @@ pub async fn file_key_manage(
             "unlock" => {
                 let protector = omy_secret::file_keys::protector().map_err(|_| CmdError::code("file_key_protection_failed"))?;
                 let private = book.unlock(&req.id, &*protector).map_err(error)?;
-                shared.with_session(|s| s.add_private_key(&req.id, private)).ok_or_else(|| CmdError::code("internal"))?
+                ticket.with_session(|s| s.add_private_key(&req.id, private)).ok_or_else(|| CmdError::code("locked_meanwhile"))?
                     .map_err(|_| CmdError::code("file_key_invalid"))?;
                 Ok(None)
             }

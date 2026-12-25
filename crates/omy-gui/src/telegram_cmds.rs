@@ -1041,7 +1041,7 @@ pub fn telegram_place_decrypt(
 ///
 /// 密码为空返回 `tg_unlock_empty_pw`；密码与已解锁 KEK 都开不了返回
 /// `tg_unlock_wrong`；不是加密格式 / 没存过返回 `tg_unlock_not_encrypted`。
-#[tauri::command]
+#[tauri::command(async)] // 要跑好几次 Argon2，放在主线程会卡住整个窗口
 pub fn telegram_place_unlock(
     state: tauri::State<'_, crate::commands::Shared>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
@@ -1051,6 +1051,7 @@ pub fn telegram_place_unlock(
     if password.is_empty() {
         return Err(CmdError::code("tg_unlock_empty_pw"));
     }
+    let ticket = state.ticket();
     let session_keks = crate::place_keys::session_keks(&state);
     let app = config_app_id();
     // 先验证密码能解出 session（也确认它确实是加密格式）
@@ -1063,27 +1064,16 @@ pub fn telegram_place_unlock(
     // 并把该位置 vault 登记进全局表，再用已证实正确的密码为表里**所有** vault
     // 重派生 KEK——于是同密码的本地 .omy、其它远程/虚拟位置一并自动解锁。
     // 这里密码已通过 place_secret 开槽验证，不是仅凭 Argon2 派生成功。
-    state.with_session(|sess| {
-        if let Ok(Some((kek, salt))) = tgsession::place_password_kek(&place_id, password.as_bytes())
-        {
-            sess.add_kek(
-                "远程位置密码",
-                omy_core::session::CredentialKind::Vault,
-                &salt,
-                kek,
-            );
-        }
-        if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
-            let material = crate::vault_reg::VaultMaterial {
-                salt: v.salt,
-                m_kib: v.m_kib,
-                t: v.t,
-                p: v.p,
-            };
-            vault_reg.register_verified(&[material]);
-            vault_reg.install_everywhere(sess, password.as_bytes(), "远程位置密码");
-        }
-    });
+    let mut keys = omy_core::session::SessionKeys::new();
+    if let Ok(Some((kek, salt))) = tgsession::place_password_kek(&place_id, password.as_bytes()) {
+        keys.add_kek("远程位置密码", omy_core::session::CredentialKind::Vault, &salt, kek);
+    }
+    if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
+        let material = crate::vault_reg::VaultMaterial { salt: v.salt, m_kib: v.m_kib, t: v.t, p: v.p };
+        vault_reg.register_verified(&[material]);
+        vault_reg.install_everywhere(&mut keys, password.as_bytes(), "远程位置密码");
+    }
+    ticket.with_session(|s| s.absorb(&keys)).ok_or_else(|| CmdError::code("locked_meanwhile"))?;
     Ok(true)
 }
 

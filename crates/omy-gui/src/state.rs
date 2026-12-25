@@ -146,6 +146,57 @@ impl FileEntry {
     }
 }
 
+/// 用给定的密钥打开目录边车，见 [`AppState::open_directory`]。
+pub fn open_directory_with(keys: &SessionKeys, blob: &[u8], fallback: Option<&omy_core::header::FixedHeader>) -> omy_core::Result<(omy_core::dirsidecar::DirKey, omy_core::crypto::CipherId)> {
+    let (salt, cipher) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
+        let params = omy_core::dirsidecar::public_sidecar_params(blob)?;
+        (params.vault_salt, params.cipher)
+    } else {
+        let header = fallback.ok_or(omy_core::Error::NoMatchingSlot)?;
+        (header.vault_salt, header.cipher_id)
+    };
+    let keks: Vec<omy_core::crypto::Kek> = keys.all_for(&salt).into_iter().map(|c| c.kek).collect();
+    let private: Vec<omy_core::asymmetric::PrivateKey> = keys.private_keys().into_iter().map(|(_, k)| k).collect();
+    let (dk, _) = omy_core::dirsidecar::open_sidecar_with_keys(blob, &keks, &private, &salt, cipher)?;
+    Ok((dk, cipher))
+}
+
+/// 某个锁定周期的凭条：任务开始时领一张，结束时凭它写回会话。
+///
+/// 加密、改密码、扫描这些任务可能跑很久，期间会话可能被锁定。没有这道核对的话，
+/// 任务一结束就把密码装回会话、把真实文件名填回列表，等于应用自己解了锁——
+/// 而自动锁定防的正是「人已经走开了」。
+pub struct SessionTicket {
+    state: std::sync::Arc<AppState>,
+    epoch: u64,
+}
+
+impl SessionTicket {
+    /// 领取之后有没有锁定过。锁定后又重新解锁也算过期：那是新的一轮，
+    /// 上一轮的任务无权往里装东西。
+    pub fn is_current(&self) -> bool {
+        self.state.epoch() == self.epoch
+    }
+
+    /// 期间没有锁定过才在会话上执行操作，否则返回 `None`。
+    ///
+    /// 核对与写入在同一把锁里完成，先核对再另外拿锁会留下一个空档。
+    pub fn with_session<T>(&self, f: impl FnOnce(&mut SessionKeys) -> T) -> Option<T> {
+        let mut g = self.state.inner.lock().ok()?;
+        (g.epoch == self.epoch).then(|| f(&mut g.session))
+    }
+
+    /// 期间没有锁定过才替换文件列表，返回是否替换了。
+    pub fn set_files(&self, entries: Vec<FileEntry>) -> bool {
+        let Ok(mut g) = self.state.inner.lock() else { return false };
+        if g.epoch != self.epoch {
+            return false;
+        }
+        g.set_files(entries);
+        true
+    }
+}
+
 /// 全局应用状态。
 pub struct AppState {
     inner: Mutex<Inner>,
@@ -171,6 +222,8 @@ pub struct AppState {
 struct Inner {
     /// 已解锁的凭据。锁定时整体清空。
     session: SessionKeys,
+    /// 锁定过多少次，见 [`SessionTicket`]。
+    epoch: u64,
     /// 当前列出的文件，按 id 索引。
     files: HashMap<String, FileEntry>,
     /// 显示顺序（`HashMap` 无序，前端要稳定顺序）。
@@ -181,6 +234,13 @@ struct Inner {
     lang: String,
 }
 
+impl Inner {
+    fn set_files(&mut self, entries: Vec<FileEntry>) {
+        self.order = entries.iter().map(|e| e.id.clone()).collect();
+        self.files = entries.into_iter().map(|e| (e.id.clone(), e)).collect();
+    }
+}
+
 impl AppState {
     /// 创建空状态（锁定态）。
     #[must_use]
@@ -188,6 +248,7 @@ impl AppState {
         Self {
             inner: Mutex::new(Inner {
                 session: SessionKeys::new(),
+                epoch: 0,
                 files: HashMap::new(),
                 order: Vec::new(),
                 roots: Vec::new(),
@@ -216,39 +277,42 @@ impl AppState {
         self.inner.lock().ok().map(|mut g| f(&mut g.session))
     }
 
-    /// 用当前会话打开完整头部。私钥与密码均在锁内复制、锁外做认证，
+    /// 当前会话的一份副本。锁中毒时为空会话，效果等同未解锁。
+    ///
+    /// 解密、扫描、Argon2 都可能很慢，拿副本在锁外做，既不会卡住别的预览请求，
+    /// 也不会让用户按下「锁定」之后还要等它做完。
+    pub fn snapshot(&self) -> SessionKeys {
+        self.with_session(|s| s.duplicate()).unwrap_or_default()
+    }
+
+    /// 领一张当前锁定周期的凭条，见 [`SessionTicket`]。
+    pub fn ticket(self: &std::sync::Arc<Self>) -> SessionTicket {
+        SessionTicket { state: std::sync::Arc::clone(self), epoch: self.epoch() }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.inner.lock().map(|g| g.epoch).unwrap_or_default()
+    }
+
+    /// 用当前会话打开完整头部。私钥与密码都由会话统一处理，
     /// 预览、还原、远程与缩略图共用入口，不能各自忘记某一种凭据。
     pub fn open_file(&self, data: &[u8]) -> omy_core::Result<omy_core::file::OpenedFile> {
-        let header = omy_core::file::peek_header(data)?;
-        let (keks, private) = self.with_session(|s| {
-            let keks: Vec<omy_core::crypto::Kek> = s.all_for(&header.vault_salt).into_iter().map(|c| c.kek).collect();
-            let private: Vec<omy_core::asymmetric::PrivateKey> = s.private_keys().into_iter().map(|(_, k)| k).collect();
-            (keks, private)
-        }).ok_or(omy_core::Error::NoMatchingSlot)?;
-        let opened = omy_core::file::open_with_keys(data, &keks, &private)?;
+        self.open_file_with(&self.snapshot(), data)
+    }
+
+    /// 同 [`Self::open_file`]，但用任务开始时取好的 `keys`，中途锁定不影响它。
+    pub fn open_file_with(&self, keys: &SessionKeys, data: &[u8]) -> omy_core::Result<omy_core::file::OpenedFile> {
+        let opened = keys.open_file(data)?;
         // 只有密码真的打开过，这个库的参数才可信；用私钥打开说明不了密码的事
         if opened.kek_index.is_some() {
-            self.vaults.register_verified(&[crate::vault_reg::VaultMaterial::of(&header)]);
+            self.vaults.register_verified(&[crate::vault_reg::VaultMaterial::of(&opened.header)]);
         }
         Ok(opened)
     }
 
     /// 读取目录名使用的随机 DK；v2 自描述边车让空目录也可用私钥打开。
     pub fn open_directory(&self, blob: &[u8], fallback: Option<&omy_core::header::FixedHeader>) -> omy_core::Result<(omy_core::dirsidecar::DirKey, omy_core::crypto::CipherId)> {
-        let (salt, cipher) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
-            let params = omy_core::dirsidecar::public_sidecar_params(blob)?;
-            (params.vault_salt, params.cipher)
-        } else {
-            let header = fallback.ok_or(omy_core::Error::NoMatchingSlot)?;
-            (header.vault_salt, header.cipher_id)
-        };
-        let (keks, private) = self.with_session(|s| {
-            let keks: Vec<omy_core::crypto::Kek> = s.all_for(&salt).into_iter().map(|c| c.kek).collect();
-            let private: Vec<omy_core::asymmetric::PrivateKey> = s.private_keys().into_iter().map(|(_, k)| k).collect();
-            (keks, private)
-        }).ok_or(omy_core::Error::NoMatchingSlot)?;
-        let (dk, _) = omy_core::dirsidecar::open_sidecar_with_keys(blob, &keks, &private, &salt, cipher)?;
-        Ok((dk, cipher))
+        open_directory_with(&self.snapshot(), blob, fallback)
     }
 
     /// 是否有任何已解锁的凭据。
@@ -264,11 +328,12 @@ impl AppState {
         self.inner.lock().map(|g| g.session.len()).unwrap_or(0)
     }
 
-    /// 替换文件列表。
+    /// 替换文件列表。只给测试用：扫描要跑一阵子，正式代码一律走
+    /// [`SessionTicket::set_files`]，避免锁定之后又把真名填回来。
+    #[cfg(test)]
     pub fn set_files(&self, entries: Vec<FileEntry>) {
         if let Ok(mut g) = self.inner.lock() {
-            g.order = entries.iter().map(|e| e.id.clone()).collect();
-            g.files = entries.into_iter().map(|e| (e.id.clone(), e)).collect();
+            g.set_files(entries);
         }
     }
 
@@ -318,6 +383,7 @@ impl AppState {
     pub fn lock(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.session.lock();
+            g.epoch = g.epoch.wrapping_add(1);
             g.files.clear();
             g.order.clear();
         }
@@ -439,6 +505,30 @@ mod tests {
         assert!(s.files().is_empty(), "锁定后文件列表必须清空");
         assert!(s.file("a").is_none(), "锁定后不能再按 id 取到条目");
         assert!(!s.is_unlocked());
+    }
+
+    #[test]
+    fn work_started_before_a_lock_cannot_unlock_the_app_again() {
+        let s = std::sync::Arc::new(AppState::new());
+        let salt: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(7) ^ 0x3D);
+        let weak = omy_core::crypto::Argon2Params::TEST_WEAK;
+        let ticket = s.ticket();
+        assert_eq!(ticket.with_session(|k| k.add_password("main", &salt, "a", weak).is_ok()), Some(true));
+        // 批量任务开始时取好的密钥
+        let keys = s.snapshot();
+
+        s.lock();
+
+        // 不这样会怎样：加密大文件期间自动锁定，任务一结束应用又自己解锁了
+        assert!(ticket.with_session(|k| k.add_password("main", &salt, "a", weak).is_ok()).is_none());
+        assert!(!s.is_unlocked());
+        // 锁定后又由用户重新解锁，上一轮的任务同样无权写回
+        s.with_session(|k| k.add_password("main", &salt, "b", weak).expect("kdf"));
+        assert!(!ticket.is_current());
+        assert!(!ticket.set_files(Vec::new()));
+        // 已经开始的批量还原要能做完：副本不随锁定清空，
+        // 否则第一个文件之后全部报「未解锁」
+        assert_eq!(keys.all_for(&salt).len(), 1);
     }
 
     /// 锁定必须让容器内文件的 token 一起失效。

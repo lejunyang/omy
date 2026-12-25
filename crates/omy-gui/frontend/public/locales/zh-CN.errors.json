@@ -54,6 +54,8 @@
   "read_failed": "无法读取，可能没有权限或文件正被占用",
   "write_failed": "无法写入，可能没有权限或磁盘已满",
   "io_error": "无法读取该文件夹，可能没有权限",
+  "encrypted_file_rename": "加密文件的真实名字存在文件里面，暂时不能改名",
+  "locked_meanwhile": "操作期间应用已锁定，请重新解锁后再试",
   "no_omy_file_found": "此文件夹中没有找到 omy 加密文件",
   "file_not_found": "找不到这个文件，它可能已被移动或删除",
   "scan_failed": "扫描失败",

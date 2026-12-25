@@ -156,21 +156,29 @@ impl VaultRegistry {
     /// 否则会把一个错误密码撒到每个 salt 上——错密码虽解不开任何东西、也会被
     /// 指纹去重，但白跑 N 次 Argon2 且污染凭据列表。
     ///
-    /// 每个 salt 都现派生（KEK 与 salt 绑定，跨 salt 不通用）；`add_kek` 按
-    /// (salt, 指纹) 去重，同一密码重复调用不会产生多条。派生失败的单个 vault
-    /// 跳过，不影响其它。
+    /// 每个 salt 都现派生（KEK 与 salt 绑定，跨 salt 不通用）。派生失败的单个
+    /// vault 跳过，不影响其它。
+    ///
+    /// `keys` 不要直接传应用的会话：派生很慢，会一直占着会话锁。传一份只装着
+    /// **这个密码**的临时会话，做完再 [`SessionKeys::absorb`] 进去——也因此已经
+    /// 有密钥的 salt 可以直接跳过，不必再派生一遍。
+    ///
+    /// [`SessionKeys::absorb`]: omy_core::session::SessionKeys::absorb
     pub fn install_everywhere(
         &self,
-        session: &mut omy_core::session::SessionKeys,
+        keys: &mut omy_core::session::SessionKeys,
         password: &[u8],
         label: &str,
     ) {
         use omy_core::crypto::Kek;
         use omy_core::session::CredentialKind;
         for v in self.list() {
+            if !keys.all_for(&v.salt).is_empty() {
+                continue;
+            }
             let params = omy_core::crypto::Argon2Params { m_kib: v.m_kib, t: v.t, p: v.p };
             if let Ok(kek) = Kek::from_password(password, &v.salt, params) {
-                session.add_kek(label, CredentialKind::Vault, &v.salt, kek);
+                keys.add_kek(label, CredentialKind::Vault, &v.salt, kek);
             }
         }
     }

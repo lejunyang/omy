@@ -54,6 +54,8 @@
   "read_failed": "Cannot read it — no permission, or the file is in use",
   "write_failed": "Cannot write — no permission, or the disk is full",
   "io_error": "Cannot read this folder, possibly no permission",
+  "encrypted_file_rename": "The real name of an encrypted file is stored inside it; renaming is not supported yet",
+  "locked_meanwhile": "The app was locked in the meantime. Unlock it and try again",
   "no_omy_file_found": "No omy encrypted files found in this folder",
   "file_not_found": "File not found; it may have been moved or deleted",
   "scan_failed": "Scan failed",

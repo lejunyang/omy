@@ -183,6 +183,26 @@ impl SessionKeys {
         self.private_keys.values().map(|(label, key)| (label.clone(), key.duplicate())).collect()
     }
 
+    /// 复制出一份独立的会话，供批量任务使用。
+    ///
+    /// 命名沿用 [`Kek::duplicate`]，便于审计时搜出所有密钥复制点。副本不受
+    /// 之后的 [`Self::lock`] 影响，所以只能给**用户已经发起**的任务用，任务结束
+    /// 就析构清零；不要长期持有，那等于绕过锁定。
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        Self {
+            cache: self.cache.iter().map(|(k, v)| (k.clone(), v.duplicate())).collect(),
+            private_keys: self
+                .private_keys
+                .iter()
+                .map(|(public, (label, key))| (*public, (label.clone(), key.duplicate())))
+                .collect(),
+            last_activity: self.last_activity,
+            idle_timeout: self.idle_timeout,
+            kdf_runs: self.kdf_runs,
+        }
+    }
+
     /// 会话统一打开入口。载荷不需要读入内存，data 可以只包含完整头部。
     pub fn open_file(&self, data: &[u8]) -> Result<crate::file::OpenedFile> {
         let header = crate::file::peek_header(data)?;
@@ -378,6 +398,18 @@ impl SessionKeys {
         let key = CacheKey { vault_salt: *vault_salt, kind, label };
         self.cache.insert(key, kek);
         true
+    }
+
+    /// 把另一份会话里的密码与设备密钥并进来，语义同 [`Self::add_kek`]。
+    ///
+    /// Argon2 每次几百毫秒，先在一份独立的会话里派生好再并入，宿主就不必在派生
+    /// 期间占着会话锁。返回有没有新增凭据。
+    pub fn absorb(&mut self, other: &Self) -> bool {
+        let mut added = false;
+        for (k, kek) in &other.cache {
+            added |= self.add_kek(&k.label, k.kind, &k.vault_salt, kek.duplicate());
+        }
+        added
     }
 
     /// 造一个在该 `(vault_salt, kind)` 下尚未被占用的显示名。

@@ -268,6 +268,7 @@ pub async fn encrypt_paths(
     }
 
     let handle: Shared = std::sync::Arc::clone(&state);
+    let ticket = state.ticket();
 
     // Argon2 派生 + 大文件读写都是重活，必须离开异步执行器
     tauri::async_runtime::spawn_blocking(move || {
@@ -275,7 +276,7 @@ pub async fn encrypt_paths(
         // 加密成功后把凭据装进会话。用产出文件的 vault_salt 而不是
         // 重新猜——run_encrypt 内部可能沿用了目录里已有的 salt
         if let Some(first) = out.items.first() {
-            adopt_credential(&handle, &first.output, &req);
+            adopt_credential(&ticket, &first.output, &req);
         }
         if let Some(code) = discard_used_conversion(&handle.converted, &req, &out) {
             out.failed.push(code);
@@ -311,7 +312,7 @@ fn validate_public_keys(req: &EncryptRequest) -> CmdResult<Vec<omy_core::asymmet
     Ok(keys)
 }
 
-fn adopt_credential(state: &Shared, sample: &str, req: &EncryptRequest) {
+fn adopt_credential(ticket: &crate::state::SessionTicket, sample: &str, req: &EncryptRequest) {
     if req.password.is_empty() { return; }
     // 树形模式的产物是**目录**，读它的「前 256 字节」只会失败，
     // 于是这个函数静默返回，用户刚加密完的树立刻显示成锁定——
@@ -337,8 +338,11 @@ fn adopt_credential(state: &Shared, sample: &str, req: &EncryptRequest) {
     //
     // 后者是关键：用户可能正用密码 A 浏览，然后用密码 B 加密一批新文件。
     // 若这里是替换语义，加密完成的一瞬间 A 的那些文件会集体锁上。
+    //
+    // 凭条过期（加密期间锁定过）时什么都不装：否则大文件一加密完，
+    // 已经锁上的应用就自己解锁了。
     let label = "main";
-    state.with_session(|s| {
+    ticket.with_session(|s| {
         // 失败不影响加密结果本身：文件已经写好了，
         // 装不进会话只是列表里还显示成锁定，用户再输一次密码即可
         let _ = s.add_password(
