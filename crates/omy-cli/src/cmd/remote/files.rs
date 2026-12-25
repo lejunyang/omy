@@ -478,7 +478,8 @@ pub fn download(ctx: &Ctx, a: &DownloadArgs) -> Result<()> {
         .size
         .ok_or_else(|| anyhow!("远程文件 {id} 大小未知"))?;
 
-    let mut out = std::fs::File::create(&a.local)
+    // 先写临时文件，收全了才换过去：`--force` 时中途断线，原来的文件还在
+    let mut out = omy_core::fsatomic::AtomicWriter::create(&a.local)
         .with_context(|| format!("创建本地文件 {} 失败", a.local.display()))?;
     let mut written = 0u64;
     while written < total {
@@ -489,13 +490,14 @@ pub fn download(ctx: &Ctx, a: &DownloadArgs) -> Result<()> {
         if buf.is_empty() {
             break;
         }
-        std::io::Write::write_all(&mut out, &buf)
+        out.write_all(&buf)
             .with_context(|| format!("写入本地文件 {} 失败", a.local.display()))?;
         written = written.saturating_add(buf.len() as u64);
     }
     if written != total {
         bail!("远程文件 {id} 下载不完整：{written}/{total} 字节");
     }
+    out.commit().with_context(|| format!("写入本地文件 {} 失败", a.local.display()))?;
     ctx.out.result(
         &format!("已下载 {} → {}（{}）", id, a.local.display(), human_bytes(written)),
         &json!({ "remote": id, "local": a.local, "bytes": written }),
