@@ -28,9 +28,8 @@ pub async fn remote_connect(
 
 /// 断开当前远端连接。
 #[tauri::command]
-pub async fn remote_disconnect(remote: State<'_, SharedRemote>) -> CmdResult<()> {
-    remote.disconnect().await;
-    Ok(())
+pub fn remote_disconnect(remote: State<'_, SharedRemote>) {
+    remote.disconnect();
 }
 
 /// 拉取远端文件列表。
