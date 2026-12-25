@@ -122,7 +122,7 @@ pub async fn remote_place_vaults(
             })
         })
         .collect();
-    vault_reg.register_all(&materials);
+    vault_reg.register_seen(&materials);
     Ok(out)
 }
 

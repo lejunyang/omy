@@ -124,7 +124,7 @@ pub fn run() {
         applog::warn("virtual", &format!("载入虚拟远程位置失败：{e}"));
     }
     // 全局已见 vault 登记表：用于「同密码跨 vault 自动解锁」。
-    let vaults: Arc<vault_reg::VaultRegistry> = Arc::new(vault_reg::VaultRegistry::new());
+    let vaults: Arc<vault_reg::VaultRegistry> = Arc::clone(&shared.vaults);
     #[cfg(not(target_os = "android"))]
     if let Err(e) = vaults.load() {
         applog::warn("virtual", &format!("载入 vault 登记表失败：{e}"));
@@ -135,7 +135,7 @@ pub fn run() {
     // 否则该 salt 只在显式解锁该位置时才进表，用户先在别处（本地文件/Telegram）
     // 用同密码解锁时，全局表没有这个 salt，无法为它派生 KEK，虚拟位置就不会免密
     // 自动解锁（实测「先解本地，Telegram 开了、虚拟位置仍锁」）。
-    vaults.register_all(&virtual_registry.encrypted_vault_materials());
+    vaults.register_verified(&virtual_registry.encrypted_vault_materials());
     #[cfg(not(target_os = "android"))]
     restore_saved_places(&place_registry, &vaults);
     // 远程播放：全局密文块缓存（只存密文、按上限 LRU）与打开文件句柄表。
@@ -559,7 +559,7 @@ fn restore_saved_places(
     // 冷启动就登记 Telegram vault 材料，让同密码跨位置自动解锁仍然生效。
     for tid in place_registry.telegram_ids() {
         if let Ok(Some(v)) = omy_remote::telegram::session::place_vault(&tid) {
-            vaults.register_all(&[vault_reg::VaultMaterial {
+            vaults.register_verified(&[vault_reg::VaultMaterial {
                 salt: v.salt,
                 m_kib: v.m_kib,
                 t: v.t,

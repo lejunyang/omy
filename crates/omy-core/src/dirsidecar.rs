@@ -587,6 +587,7 @@ pub fn public_sidecar_params(blob: &[u8]) -> Result<SidecarParams> {
     let cipher = CipherId::from_u8(c.u8()?)?;
     if c.take(3)?.iter().any(|b| *b != 0) { return Err(Error::MalformedTlv { tlv_type: 0, reason: "unknown directory parameters" }); }
     let argon2 = crate::crypto::Argon2Params { m_kib: c.u32le()?, t: c.u32le()?, p: c.u32le()? };
+    argon2.check_limits()?;
     Ok(SidecarParams { context, vault_salt, cipher, argon2 })
 }
 

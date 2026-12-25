@@ -143,16 +143,29 @@ impl Kek {
     ///
     /// # Errors
     ///
-    /// Argon2 参数非法（如内存成本过小）时返回 [`Error::KeyDerivation`]。
+    /// Argon2 参数非法、超出解析上界，或内存不够时返回 [`Error::KeyDerivation`]。
     pub fn from_password(password: &[u8], vault_salt: &[u8], params: Argon2Params) -> Result<Self> {
         use argon2::{Algorithm, Argon2, Version};
 
+        params.check_limits().map_err(|_| Error::KeyDerivation {
+            reason: "Argon2 parameters exceed the supported range",
+        })?;
         let p = argon2::Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
             .map_err(|_| Error::KeyDerivation { reason: "invalid Argon2 parameters" })?;
         let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
 
+        // 自己分配工作内存：`hash_password_into` 内部用 `vec!`，分配失败会直接
+        // abort 整个进程。合法的高强度档要 1 GiB，32 位手机上确实可能给不出来，
+        // 那时应当报错，而不是让应用消失
+        let need = a2.params().block_count();
+        let mut blocks: Vec<argon2::Block> = Vec::new();
+        blocks
+            .try_reserve_exact(need)
+            .map_err(|_| Error::KeyDerivation { reason: "not enough memory for Argon2" })?;
+        blocks.resize(need, argon2::Block::default());
+
         let mut out = [0u8; KEY_LEN];
-        a2.hash_password_into(password, vault_salt, &mut out)
+        a2.hash_password_into_with_memory(password, vault_salt, &mut out, &mut blocks)
             .map_err(|_| Error::KeyDerivation { reason: "Argon2 hashing failed" })?;
         Ok(Self(SecretKey::from_bytes(out)))
     }
@@ -313,6 +326,25 @@ impl Argon2Params {
     ///
     /// 仅用于复现测试向量，**生产环境禁用**。
     pub const TEST_WEAK: Self = Self { m_kib: 64, t: 1, p: 1 };
+
+    /// 参数来自不可信的文件时，确认它没有超出解析上界。
+    ///
+    /// # Errors
+    ///
+    /// 超出 [`crate::header::parse_limits`] 时返回 [`Error::MalformedHeader`]。
+    pub fn check_limits(self) -> Result<()> {
+        use crate::header::parse_limits as lim;
+        let work = u64::from(self.m_kib).saturating_mul(u64::from(self.t));
+        if self.m_kib > lim::MAX_ARGON2_M_KIB
+            || work > lim::MAX_ARGON2_WORK
+            || self.p > lim::MAX_ARGON2_P
+        {
+            return Err(Error::MalformedHeader {
+                reason: "Argon2 parameters exceed the parse limit",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for Argon2Params {

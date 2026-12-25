@@ -13,6 +13,13 @@
 //! - `vault_params_of` 探测目录；
 //! - 既有加密虚拟位置落盘里记录的 vault 材料（升级/迁移用）。
 //!
+//! # 见过的与解开过的分开放
+//!
+//! 文件头在解锁前没有认证，目录里混进一个伪造文件就能往表里塞任意 salt 与
+//! 参数。所以只有**真的解开过**的库才写进 `vaults.json`；仅仅见过的留在内存、
+//! 限量，重启即忘。它们仍参与本次会话的派发——「先看到、后解锁」的文件照样
+//! 能被别处输入的同一个密码打开。
+//!
 //! 只存 salt 与 KDF 参数——它们**不是秘密**（.omy 文件头里本就明文带着），
 //! 不存任何密码或密钥。真正的 KEK 仍只在会话里、用用户当次输入的密码现派生。
 //!
@@ -30,16 +37,30 @@ use std::sync::Mutex;
 /// 是为了让既有 `crate::vault_reg::VaultMaterial` 路径继续可用。
 pub use omy_remote::virtuals::VaultMaterial;
 
+/// 内存里最多记多少个「只见过、没解开过」的库。
+///
+/// 每一个都会在解锁时多跑一次 Argon2。正常用户只有几个库，几十个以上基本只会
+/// 来自伪造文件——不限量的话，一个塞满伪造文件的目录能让解锁跑上几十分钟。
+const MAX_SEEN: usize = 32;
+
+#[derive(Default)]
+struct Tables {
+    /// 解开过的、或来自本应用自己落盘记录的库。会持久化。
+    verified: BTreeMap<String, VaultMaterial>,
+    /// 只在文件头里见过的库。只在内存。
+    seen: BTreeMap<String, VaultMaterial>,
+}
+
 /// 全局 vault 登记表。键为 salt 十六进制（值里也含 salt，键只用于去重）。
 pub struct VaultRegistry {
-    inner: Mutex<BTreeMap<String, VaultMaterial>>,
+    inner: Mutex<Tables>,
     /// true 时不落盘（单测用，避免污染真实数据目录）。
     in_memory: bool,
 }
 
 impl Default for VaultRegistry {
     fn default() -> Self {
-        Self { inner: Mutex::new(BTreeMap::new()), in_memory: false }
+        Self { inner: Mutex::new(Tables::default()), in_memory: false }
     }
 }
 
@@ -53,7 +74,7 @@ impl VaultRegistry {
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn new_in_memory() -> Self {
-        Self { inner: Mutex::new(BTreeMap::new()), in_memory: true }
+        Self { inner: Mutex::new(Tables::default()), in_memory: true }
     }
 
     /// 落盘路径：数据目录下 `vaults.json`。取不到数据目录或内存模式返回 None。
@@ -76,32 +97,57 @@ impl VaultRegistry {
         // 兼容两种历史形态：[VaultMaterial] 或 {salt: {...}}；这里统一按数组读。
         let list: Vec<VaultMaterial> = serde_json::from_str(&text).unwrap_or_default();
         if let Ok(mut m) = self.inner.lock() {
-            for v in list {
-                m.insert(v.salt_hex(), v);
+            // 旧版本会把没验证过的参数也写进来，超出上界的在这里丢掉，
+            // 否则每次解锁都要为它白跑一遍（甚至耗尽内存）
+            for v in list.into_iter().filter(usable) {
+                m.verified.insert(v.salt_hex(), v);
             }
         }
         Ok(())
     }
 
-    /// 登记一批 vault 材料（按 salt 去重）。有新增才落盘。
-    pub fn register_all(&self, vaults: &[VaultMaterial]) {
+    /// 登记只在文件头里见过、还没解开过的库。不落盘，超过 [`MAX_SEEN`] 的忽略。
+    pub fn register_seen(&self, vaults: &[VaultMaterial]) {
+        let Ok(mut m) = self.inner.lock() else { return };
+        for v in vaults.iter().filter(|v| usable(v)) {
+            let key = v.salt_hex();
+            if m.seen.len() < MAX_SEEN && !m.verified.contains_key(&key) {
+                m.seen.entry(key).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    /// 登记可信的库：已经用密码解开过其中的文件，或来自本应用自己的落盘记录。
+    /// 有新增才落盘。
+    pub fn register_verified(&self, vaults: &[VaultMaterial]) {
         let changed = {
             let Ok(mut m) = self.inner.lock() else { return };
-            let before = m.len();
-            for v in vaults {
-                m.entry(v.salt_hex()).or_insert_with(|| v.clone());
+            let before = m.verified.len();
+            for v in vaults.iter().filter(|v| usable(v)) {
+                let key = v.salt_hex();
+                m.seen.remove(&key);
+                m.verified.entry(key).or_insert_with(|| v.clone());
             }
-            m.len() != before
+            m.verified.len() != before
         };
         if changed {
             let _ = self.save();
         }
     }
 
-    /// 当前全部 vault 材料（顺序稳定，按 salt 排序）。
+    /// 当前全部 vault 材料：可信的在前，只见过的在后，各自按 salt 排序。
     #[must_use]
     pub fn list(&self) -> Vec<VaultMaterial> {
-        self.inner.lock().map(|m| m.values().cloned().collect()).unwrap_or_default()
+        self.inner
+            .lock()
+            .map(|m| m.verified.values().chain(m.seen.values()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 只列可信的库。要写进磁盘的地方用这个。
+    #[must_use]
+    pub fn verified(&self) -> Vec<VaultMaterial> {
+        self.inner.lock().map(|m| m.verified.values().cloned().collect()).unwrap_or_default()
     }
 
     /// 用一个**已证实正确**的密码，为表里**所有** vault 各派生一把 KEK 装入会话。
@@ -134,7 +180,7 @@ impl VaultRegistry {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let list = self.list();
+        let list = self.verified();
         let text = serde_json::to_string_pretty(&list)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         omy_core::fsatomic::write_atomic(&path, text.as_bytes())
@@ -142,6 +188,10 @@ impl VaultRegistry {
     }
 }
 
+/// 参数在解析上界之内。超出的派生注定失败，登记它没有意义。
+fn usable(v: &VaultMaterial) -> bool {
+    omy_core::crypto::Argon2Params { m_kib: v.m_kib, t: v.t, p: v.p }.check_limits().is_ok()
+}
 
 #[cfg(test)]
 mod tests {
@@ -162,7 +212,7 @@ mod tests {
     #[test]
     fn register_all_dedups_by_salt() {
         let reg = VaultRegistry::new_in_memory();
-        reg.register_all(&[v(1, 100), v(1, 200), v(2, 100)]);
+        reg.register_verified(&[v(1, 100), v(1, 200), v(2, 100)]);
         let all = reg.list();
         // 同 salt 只保留第一份——去重失败会变成 3 条，重复 Argon2 派生浪费几百毫秒
         assert_eq!(all.len(), 2);
@@ -173,8 +223,8 @@ mod tests {
     #[test]
     fn register_again_is_idempotent_and_sorted() {
         let reg = VaultRegistry::new_in_memory();
-        reg.register_all(&[v(3, 1), v(1, 1)]);
-        reg.register_all(&[v(2, 1), v(1, 1)]);
+        reg.register_verified(&[v(3, 1), v(1, 1)]);
+        reg.register_verified(&[v(2, 1), v(1, 1)]);
         let salts: Vec<[u8; 16]> = reg.list().iter().map(|x| x.salt).collect();
         // BTreeMap 按 salt_hex 排序，顺序稳定（落盘/遍历结果可预测）
         assert_eq!(salts, vec![[1u8; 16], [2u8; 16], [3u8; 16]]);
@@ -183,10 +233,35 @@ mod tests {
     #[test]
     fn in_memory_registry_writes_nothing() {
         let reg = VaultRegistry::new_in_memory();
-        reg.register_all(&[v(9, 1)]);
+        reg.register_verified(&[v(9, 1)]);
         // 不应 panic、不应找到任何落盘路径
         assert!(reg.store_path().is_none());
         assert_eq!(reg.list().len(), 1);
+    }
+
+    #[test]
+    fn only_verified_vaults_reach_the_disk() {
+        // 伪造文件的 salt 若被写进 vaults.json，之后每次解锁都要为它多跑一遍
+        // Argon2，而且永远没有机会清掉。
+        let reg = VaultRegistry::new_in_memory();
+        reg.register_seen(&[v(1, 64), v(2, 64)]);
+        assert!(reg.verified().is_empty(), "没解开过的库不能落盘");
+        assert_eq!(reg.list().len(), 2, "但本次会话解锁时仍要一起尝试");
+
+        reg.register_verified(&[v(1, 64)]);
+        assert_eq!(reg.verified(), vec![v(1, 64)], "解开过之后才落盘");
+        assert_eq!(reg.list().len(), 2, "升为可信后不能在表里出现两次");
+    }
+
+    #[test]
+    fn forged_vaults_are_bounded() {
+        let reg = VaultRegistry::new_in_memory();
+        reg.register_seen(&[v(1, u32::MAX)]);
+        reg.register_verified(&[v(2, u32::MAX)]);
+        assert!(reg.list().is_empty(), "超出上界的参数派生必然失败，不该登记");
+        let many: Vec<_> = (0..200).map(|i| v(i, 64)).collect();
+        reg.register_seen(&many);
+        assert_eq!(reg.list().len(), MAX_SEEN, "一整个目录的伪造文件不能让解锁跑几百次 Argon2");
     }
 
     // 核心回归：一个已证实正确的密码，经全局表为每个 salt 重派生后，能解开
@@ -225,7 +300,7 @@ mod tests {
 
         // 用户只在 A（本地）解锁：会话原本只有 saltA 的 KEK
         let reg = VaultRegistry::new_in_memory();
-        reg.register_all(&[
+        reg.register_verified(&[
             VaultMaterial { salt: salt_a, m_kib: weak.m_kib, t: weak.t, p: weak.p },
             VaultMaterial { salt: salt_b, m_kib: weak.m_kib, t: weak.t, p: weak.p },
         ]);
@@ -262,7 +337,7 @@ mod tests {
         .expect("encrypt");
 
         let reg = VaultRegistry::new_in_memory();
-        reg.register_all(&[VaultMaterial { salt, m_kib: weak.m_kib, t: weak.t, p: weak.p }]);
+        reg.register_verified(&[VaultMaterial { salt, m_kib: weak.m_kib, t: weak.t, p: weak.p }]);
         let mut sess = SessionKeys::new();
         reg.install_everywhere(&mut sess, b"wrong", "main");
         assert!(file::open(&enc.bytes, &sess.all_keks()).is_err());

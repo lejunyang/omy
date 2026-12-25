@@ -361,6 +361,10 @@ const MAX_INDEX_ENTRIES: u32 = 16 * 1024 * 1024;
 const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
 const MIN_CHUNK_SIZE: u32 = 4096;
 const MAX_FOLDER_ENTRIES: usize = 10_000_000;
+// 派生 KEK 之前无法验证 MAC，KDF 参数同样是不可信输入
+const MAX_ARGON2_M_KIB: u32 = 2 * 1024 * 1024;   // 2 GiB
+const MAX_ARGON2_WORK: u64 = 16 * 1024 * 1024;   // m_kib × t
+const MAX_ARGON2_P: u32 = 64;
 
 // 所有偏移计算
 let end = offset.checked_add(len).ok_or(Error::Overflow)?;

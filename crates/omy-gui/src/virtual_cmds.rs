@@ -195,10 +195,11 @@ pub fn virtual_encrypt(
     if req.password.is_empty() {
         return Err(CmdError::code("virtual_bad_name"));
     }
-    // 合并：前端显式传入的（当前目录/远程实时探测）+ 全局已见 vault 表，
+    // 合并：前端显式传入的（当前目录/远程实时探测）+ 全局 vault 表，
     // 按 salt 去重。这样无论文件在哪一层、什么时候见过，都能被同密码解锁。
     let mut vaults = parse_vaults(&req.vaults)?;
-    vaults.extend(vault_reg.list());
+    // 这份清单会写进位置的落盘记录，所以全局表只取解开过的那些
+    vaults.extend(vault_reg.verified());
     dedup_vaults(&mut vaults);
     vreg.encrypt(&req.place_id, req.password.as_bytes(), vaults, |password, kdf, vaults| {
         install_password_keks(&state, password, kdf, vaults);

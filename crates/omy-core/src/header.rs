@@ -102,6 +102,18 @@ pub mod parse_limits {
     /// 这是**唯一**需要卡住的分块边界：过大的 `chunk_size` 会让单块解密
     /// 一次性分配巨额内存。
     pub const MAX_PARSE_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+    /// Argon2 内存成本上限：2 GiB，是本应用最高档（SENSITIVE）的两倍。
+    ///
+    /// 参数在验证 MAC **之前**就要用——不派生出 KEK 就没有 MAC 密钥。所以谁都能
+    /// 伪造它，只能靠上界拦住：没有这条时，一个声明 4 TiB 的文件混进目录，用户
+    /// 一输密码应用就因分配失败直接退出。
+    pub const MAX_ARGON2_M_KIB: u32 = 2 * 1024 * 1024;
+    /// Argon2 总工作量（内存 KiB × 迭代次数）上限，是最高档的四倍。
+    ///
+    /// 只限内存不够：小内存配上几十亿次迭代，会让解锁永远不返回。
+    pub const MAX_ARGON2_WORK: u64 = 16 * 1024 * 1024;
+    /// Argon2 并行度上限。
+    pub const MAX_ARGON2_P: u32 = 64;
     /// 容器模式目录条目数上限。
     pub const MAX_FOLDER_ENTRIES: usize = 10_000_000;
 }
@@ -328,6 +340,8 @@ impl FixedHeader {
                 reason: "chunk_size exceeds the 64 MiB parse limit",
             });
         }
+
+        self.argon2_params().check_limits()?;
 
         // header_len 必须严格等于 96 + 384 + tlv_len + 32
         let expect_len = TLV_AREA_OFFSET

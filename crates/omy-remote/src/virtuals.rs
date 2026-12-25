@@ -57,6 +57,12 @@ pub struct VaultMaterial {
 }
 
 impl VaultMaterial {
+    /// 取文件头里记录的派生材料。
+    #[must_use]
+    pub const fn of(h: &omy_core::header::FixedHeader) -> Self {
+        Self { salt: h.vault_salt, m_kib: h.argon2_m_kib, t: h.argon2_t, p: h.argon2_p }
+    }
+
     /// salt 的十六进制，作去重/持久化键。
     #[must_use]
     pub fn salt_hex(&self) -> String {

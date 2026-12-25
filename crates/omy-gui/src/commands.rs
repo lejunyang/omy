@@ -527,16 +527,8 @@ pub async fn scan_directory(
         let result = handle.with_session(|s| scan_dir(&root2, s, &opts))?;
         let result = result.ok()?;
 
-        // 登记本目录见过的全部 vault 材料（锁定文件的头也是明文的），
         // 供「同密码跨 vault 自动解锁」。这是全局表最主要的来源。
-        vault_registry.register_all(
-            &result.hits.iter().map(|h| crate::vault_reg::VaultMaterial {
-                salt: h.header.vault_salt,
-                m_kib: h.header.argon2_m_kib,
-                t: h.header.argon2_t,
-                p: h.header.argon2_p,
-            }).collect::<Vec<_>>(),
-        );
+        register_hits(&vault_registry, &result.hits);
         let mut out = Vec::with_capacity(result.hits.len());
         for (i, hit) in result.hits.iter().enumerate() {
             // id 用序号 + 路径短哈希：既稳定又不泄露路径。
@@ -571,6 +563,18 @@ pub async fn scan_directory(
     state.add_root(root);
     state.set_files(entries.clone());
     Ok(entries)
+}
+
+/// 把扫描到的库登记进全局表：解开了的记为可信，锁着的只在本次会话里记着。
+fn register_hits(reg: &crate::vault_reg::VaultRegistry, hits: &[omy_core::scan::ScanHit]) {
+    let (open, locked): (Vec<_>, Vec<_>) = hits.iter().partition(|h| h.unlock.is_unlocked());
+    let materials = |hits: Vec<&omy_core::scan::ScanHit>| {
+        hits.into_iter()
+            .map(|h| crate::vault_reg::VaultMaterial::of(&h.header))
+            .collect::<Vec<_>>()
+    };
+    reg.register_verified(&materials(open));
+    reg.register_seen(&materials(locked));
 }
 
 /// 路径的短哈希，用于生成稳定 id。
@@ -922,23 +926,6 @@ pub async fn unlock_directory(
     if vaults.is_empty() {
         return Err(CmdError::code("no_vault_found"));
     }
-    // 本目录的 vault 顺手登记进全局表（与 scan_directory 同一口径），
-    // 确保即便这次之后再去解锁别处，这个 salt 也在表里。
-    {
-        let materials: Vec<crate::vault_reg::VaultMaterial> = vaults
-            .iter()
-            .filter_map(|v| {
-                parse_salt(&v.salt).map(|salt| crate::vault_reg::VaultMaterial {
-                    salt,
-                    m_kib: v.m_kib,
-                    t: v.t,
-                    p: v.p,
-                })
-            })
-            .collect();
-        vault_reg.register_all(&materials);
-    }
-
     // label 只是显示名，不再承担「这是哪个密码」的判断。
     //
     // 它曾经是会话缓存键 (vault_salt, kind, label) 的一部分，于是同一个
@@ -966,6 +953,7 @@ pub async fn unlock_directory(
             match scan_dir(&dir_path, sess, &opts) {
                 Ok(r) => {
                     let good = r.hits.iter().any(|h| h.unlock.is_unlocked());
+                    register_hits(&registry, &r.hits);
                     if good {
                         registry.install_everywhere(sess, pw.as_bytes(), &label);
                     }

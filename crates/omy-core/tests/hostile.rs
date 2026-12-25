@@ -88,6 +88,50 @@ fn tlv_len_over_limit_is_rejected() {
 }
 
 // ============================================================
+// Argon2 参数攻击
+// ============================================================
+
+#[test]
+fn absurd_kdf_params_are_rejected_before_deriving() {
+    // 派生 KEK 之前没有 MAC 密钥，所以 KDF 参数可以随意伪造。照着声明的
+    // 4 TiB 去分配，应用会在用户输密码的那一刻直接退出。
+    const M: usize = 56;
+    const T: usize = 60;
+    const P: usize = 64;
+    for (offset, value, why) in [
+        (M, u32::MAX, "内存"),
+        (M, parse_limits::MAX_ARGON2_M_KIB + 1, "刚超过内存上限"),
+        (T, u32::MAX, "迭代次数：小内存配几十亿次同样永远算不完"),
+        (P, parse_limits::MAX_ARGON2_P + 1, "并行度"),
+    ] {
+        let mut f = baseline();
+        put_u32(&mut f, offset, value);
+        assert!(
+            matches!(FixedHeader::parse(&f), Err(Error::MalformedHeader { .. })),
+            "必须在派生之前拒绝：{why}"
+        );
+    }
+
+    // 参数也会从 vaults.json、收藏夹等别处来，派生入口自己也要挡住
+    let huge = Argon2Params { m_kib: u32::MAX, t: 1, p: 1 };
+    assert!(Kek::from_password(b"pw", &[1u8; 16], huge).is_err(), "派生入口必须报错而不是分配 4 TiB");
+}
+
+#[test]
+fn every_shipped_kdf_profile_stays_within_the_limits() {
+    // 上界若误伤自家的最高档，用那一档加密的文件就再也打不开了。
+    for p in [
+        Argon2Params::MOBILE,
+        Argon2Params::INTERACTIVE,
+        Argon2Params::MODERATE,
+        Argon2Params::SENSITIVE,
+        Argon2Params::TEST_WEAK,
+    ] {
+        assert!(p.check_limits().is_ok(), "{p:?}");
+    }
+}
+
+// ============================================================
 // chunk_size 攻击
 // ============================================================
 

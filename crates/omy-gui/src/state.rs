@@ -163,6 +163,8 @@ pub struct AppState {
     pub citem: crate::citem::ContainerRegistry,
     /// 视频转换留在用户目录里的明文中间文件，见 [`crate::video::ConvertedFiles`]。
     pub converted: crate::video::ConvertedFiles,
+    /// 见过的库，见 [`crate::vault_reg::VaultRegistry`]。
+    pub vaults: std::sync::Arc<crate::vault_reg::VaultRegistry>,
 }
 
 /// 受锁保护的内部状态。
@@ -194,6 +196,12 @@ impl AppState {
             plain: crate::plain::PlainRegistry::new(),
             citem: crate::citem::ContainerRegistry::new(),
             converted: crate::video::ConvertedFiles::default(),
+            // 单测里解锁文件不能往真实数据目录写
+            vaults: std::sync::Arc::new(if cfg!(test) {
+                crate::vault_reg::VaultRegistry::new_in_memory()
+            } else {
+                crate::vault_reg::VaultRegistry::new()
+            }),
         }
     }
 
@@ -217,7 +225,12 @@ impl AppState {
             let private: Vec<omy_core::asymmetric::PrivateKey> = s.private_keys().into_iter().map(|(_, k)| k).collect();
             (keks, private)
         }).ok_or(omy_core::Error::NoMatchingSlot)?;
-        omy_core::file::open_with_keys(data, &keks, &private)
+        let opened = omy_core::file::open_with_keys(data, &keks, &private)?;
+        // 只有密码真的打开过，这个库的参数才可信；用私钥打开说明不了密码的事
+        if opened.kek_index.is_some() {
+            self.vaults.register_verified(&[crate::vault_reg::VaultMaterial::of(&header)]);
+        }
+        Ok(opened)
     }
 
     /// 读取目录名使用的随机 DK；v2 自描述边车让空目录也可用私钥打开。

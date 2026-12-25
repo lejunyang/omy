@@ -992,7 +992,7 @@ pub fn telegram_place_encrypt(
     // 加密刚落盘，pw_kdf 已可读出：登记进全局 vault 表，让这个位置密码与
     // 其它同密码的库互通。
     if let Ok(Some(v)) = tgsession::place_vault(&place_id) {
-        vault_reg.register_all(&[crate::vault_reg::VaultMaterial {
+        vault_reg.register_verified(&[crate::vault_reg::VaultMaterial {
             salt: v.salt, m_kib: v.m_kib, t: v.t, p: v.p,
         }]);
     }
@@ -1080,7 +1080,7 @@ pub fn telegram_place_unlock(
                 t: v.t,
                 p: v.p,
             };
-            vault_reg.register_all(&[material]);
+            vault_reg.register_verified(&[material]);
             vault_reg.install_everywhere(sess, password.as_bytes(), "远程位置密码");
         }
     });
