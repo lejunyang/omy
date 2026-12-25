@@ -571,3 +571,37 @@ fn failed_removal_stays_listed_so_it_can_be_retried() {
     assert_eq!(opens_everything(&root, &mate), (false, false));
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn rotating_the_outer_tree_keeps_a_nested_tree_readable() {
+    // 加密文件夹里又放着一个单独加密的文件夹。它有自己的目录密钥，轮换外层时
+    // 若换成外层的，内层的目录名就永远解不开了——文件内容还在，名字没了。
+    let work = tmp("nested");
+    let src = work.join("src");
+    make_src(&src);
+    let cipher = CipherId::ChaCha20Poly1305;
+    let k = || kek("pw");
+    let outer = encrypt_tree(&src, &work.join("enc"), &[k()], &SALT, &opts(None), None).expect("外层").root;
+    let inner_src = work.join("内层");
+    make_src(&inner_src);
+    encrypt_tree(&inner_src, &outer, &[k()], &SALT, &opts(None), None).expect("内层");
+
+    let params = omy_core::tree::RekeyParams {
+        vault_salt: &SALT,
+        cipher,
+        rotate: true,
+        others: OtherSlots::Carry,
+        newcomer: SlotKind::Vault,
+    };
+    let rep = omy_core::tree::rekey_tree_with_progress(&outer, &[k()], &[kek("new")], params, None).expect("轮换");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+
+    let inner = std::fs::read_dir(&outer)
+        .expect("读")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .find_map(|p| omy_core::tree::decrypt_tree(&p, &work.join("inner-out"), &[kek("new")], &SALT, cipher, None).ok().filter(|r| r.root.ends_with("内层")))
+        .expect("内层的目录名必须仍能用新密码解开");
+    assert_eq!(inner.files, 2);
+}

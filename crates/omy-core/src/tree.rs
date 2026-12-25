@@ -321,11 +321,7 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
     let blob = match old {
         // 轮换换掉了每个文件的 FEK，能打开它们的只剩 keep，槽位也从 0 重排，
         // 边车跟着重建。边车丢了或坏了时同样只能重建
-        None => fresh_sidecar(ctx)?,
-        // 密码操作不改变公钥授权，两种入口分别管理
-        Some(old) if ctx.rotate => {
-            sc::preserve_public_access(&old, fresh_sidecar(ctx)?, ctx.dk)?
-        }
+        None => fresh_sidecar(ctx, ctx.dk)?,
         Some(old) => {
             let open = |k: &Kek| {
                 sc::open_sidecar_at(&old, &[k.duplicate()], ctx.vault_salt, ctx.cipher).ok()
@@ -337,6 +333,14 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
                 .find_map(|k| open(k).map(|(dk, _, _)| (Some(k), dk)))
                 .or_else(|| ctx.keep.iter().find_map(|k| open(k).map(|(dk, _, _)| (None, dk))))
                 .ok_or(Error::NoMatchingSlot)?;
+            if ctx.rotate {
+                // 用这个目录**自己的** DK。树里可能套着另一棵单独加密的树，它的
+                // 目录名是用它自己的 DK 加密的；换成外层的，那些名字就永远
+                // 解不开了。公钥授权与密码无关，原样保留
+                let fresh = fresh_sidecar(ctx, &dk)?;
+                let blob = sc::preserve_public_access(&old, fresh, &dk)?;
+                return crate::fsatomic::write_atomic(&path, &blob);
+            }
             let directory = if sc::is_managed(&old) {
                 Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt, ctx.cipher)?)
             } else {
@@ -369,11 +373,11 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
 ///
 /// 模式跟着整棵树走：可管理的树不能因此静默退回可否认模式，用户只会在下次
 /// 想精确删某个协作者时发现能力没了。
-fn fresh_sidecar(ctx: &RekeyCtx<'_>) -> Result<Vec<u8>> {
+fn fresh_sidecar(ctx: &RekeyCtx<'_>, dk: &crate::dirsidecar::DirKey) -> Result<Vec<u8>> {
     let nonce = random_nonce();
     if !ctx.managed {
         return crate::dirsidecar::build_sidecar(
-            ctx.keep, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+            ctx.keep, dk, ctx.vault_salt, &nonce, ctx.cipher,
         );
     }
     let mut dir = crate::slotdir::SlotDirectory::new();
@@ -381,7 +385,7 @@ fn fresh_sidecar(ctx: &RekeyCtx<'_>) -> Result<Vec<u8>> {
         dir.set(i, crate::slotdir::SlotEntry::of(crate::slotdir::SlotKind::Vault))?;
     }
     crate::dirsidecar::build_sidecar_managed(
-        ctx.keep, &dir, ctx.dk, ctx.vault_salt, &nonce, ctx.cipher,
+        ctx.keep, &dir, dk, ctx.vault_salt, &nonce, ctx.cipher,
     )
 }
 
