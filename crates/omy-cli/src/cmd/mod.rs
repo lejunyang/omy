@@ -14,6 +14,7 @@ pub mod file_keys;
 pub mod info;
 pub mod key;
 pub mod list;
+pub(crate) mod outputs;
 pub mod remote;
 pub mod scan;
 pub mod shard;

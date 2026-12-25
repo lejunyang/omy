@@ -107,9 +107,16 @@ omy decrypt [OPTIONS] <FILES>...
 |---|---|
 | `-o, --output <PATH>` | Output path (single input only) |
 | `--output-dir <DIR>` | Batch output directory |
+| `--force` | Overwrite an existing file or folder. The default is to fail |
 | `--stdout` | Write to standard output. Conflicts with `-o` / `--output-dir` |
-| `--verify-only` | Check without writing |
-| `--ignore-missing-shards` | Emit the available part when shards are missing |
+| `--verify-only` | Check without writing. No plaintext reaches the disk |
+| `--ignore-missing-shards` | Emit the available part when shards are missing, with zeros where nothing could be read |
+
+If the file you name exists, that file is what gets decrypted. Shards are only merged when it does not exist, or when you name a shard such as `xxx.omy.000`.
+
+Even with `--force`, two inputs of one command may not write to the same place. Decrypting onto an existing folder replaces files of the same name and leaves the rest.
+
+If some files in a folder are damaged, the others are still restored, the damaged ones are listed (`failed` or `skipped` in `--json`), and the exit code is 4.
 
 ## info
 

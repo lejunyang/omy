@@ -107,9 +107,16 @@ omy decrypt [OPTIONS] <FILES>...
 |---|---|
 | `-o, --output <PATH>` | 输出路径（单个输入时有效） |
 | `--output-dir <DIR>` | 批量输出目录 |
+| `--force` | 覆盖已存在的文件或文件夹，默认报错 |
 | `--stdout` | 输出到标准输出。与 `-o` / `--output-dir` 冲突 |
-| `--verify-only` | 只校验不写出 |
-| `--ignore-missing-shards` | 缺片时输出可用部分 |
+| `--verify-only` | 只校验不写出，明文不落盘 |
+| `--ignore-missing-shards` | 缺片时输出可用部分，读不出来的地方填零 |
+
+指定的文件在，就只解那个文件；不在，或者给的是 `xxx.omy.000` 这样的分片，才去合并同名分片。
+
+加了 `--force` 也不会让同一次命令里的两个输入写到同一个位置。解到已有文件夹上时，同名文件被替换，其余的留着。
+
+文件夹里有个别文件损坏时，其余的照常还原，坏的逐个列出（`--json` 里是 `failed` 或 `skipped`），退出码为 4。
 
 ## info
 

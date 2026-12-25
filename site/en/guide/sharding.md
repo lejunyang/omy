@@ -59,6 +59,10 @@ Pass any single shard; omy finds the rest of the group itself. When shards are m
 omy shard merge shards/big.omy.000
 ```
 
+This fails if the target file already exists. Add `--force` to overwrite it.
+
+If shards from an earlier split are still lying around (say, 10 shards first and 5 later), the complete set is picked and the extra ones are ignored with a warning. Decrypting shards works the same way.
+
 ## Degraded decryption
 
 Sharding is not only about size limits — **missing shards remain usable**:
@@ -67,7 +71,9 @@ Sharding is not only about size limits — **missing shards remain usable**:
 omy decrypt --ignore-missing-shards partial.omy.000
 ```
 
-Because each chunk is encrypted independently, a missing shard only affects the chunks it covered. For video, a gap in the middle typically means a skipped section with everything before and after still playing.
+Because each chunk is encrypted independently, a missing shard only affects the chunks it covered. The unreadable parts are filled with zeros so that everything after them stays in place, and the command lists which ranges were lost. For video, a gap in the middle typically means a skipped section with everything before and after still playing.
+
+Losing the first shard is fine too, as long as the split kept redundant headers (the default). Without this option a missing shard is an error (exit code 6) and no partial file is left behind.
 
 Contrast this with encrypted archives, where a single corrupt spot often makes the whole thing unopenable.
 

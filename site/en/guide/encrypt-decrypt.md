@@ -126,6 +126,10 @@ omy decrypt --stdout file.omy | vlc -   # pipe to a player, nothing on disk
 omy decrypt --verify-only file.omy      # check only, write nothing
 ```
 
+If a file or folder of that name already exists, the command fails. Add `--force` to overwrite it.
+
+If some files in a folder are damaged, the others are still restored and the damaged ones are listed. Keep the encrypted copy in that case. The command line and the app both work this way.
+
 For a slice of the content, `cat` takes byte ranges:
 
 ```bash

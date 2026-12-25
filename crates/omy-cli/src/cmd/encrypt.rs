@@ -407,9 +407,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
     let mut total_in = 0u64;
     let mut total_out = 0u64;
 
-    // 本次已经写出的密文（真实路径）。大小写不敏感的文件系统上 `A.jpg` 与
-    // `a.jpg` 是同一个输出，光比字面路径查不出来
-    let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut outputs = super::outputs::Outputs::new(a.force);
 
     for job in &jobs {
         let p = job.input.as_path();
@@ -472,17 +470,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
 
         let out_path = job.output.clone();
         // 临写之前再查一次：规划之后到现在可能过了很久
-        if let Ok(real) = out_path.canonicalize() {
-            if written.contains(&real) {
-                bail!(
-                    "{} 刚由本次命令写出，再写会覆盖前一个输入的密文；请分开加密到不同目录",
-                    out_path.display()
-                );
-            }
-            if !a.force {
-                return Err(output_exists(&out_path));
-            }
-        }
+        outputs.claim(p, &out_path)?;
 
         // 媒体准备：探测并产出 media_meta / moov_cache / thumbnail。
         //
@@ -573,9 +561,7 @@ pub fn run(ctx: &Ctx<'_>, a: &Args) -> Result<()> {
             }
         };
         writer.commit()?;
-        if let Ok(real) = out_path.canonicalize() {
-            written.insert(real);
-        }
+        outputs.done(&out_path);
         // 必须在打印结果之前清掉，否则进度条残留会和成功信息挤在一行
         bar.finish();
 
@@ -920,16 +906,12 @@ fn plan_outputs(a: &Args, original: OriginalAction) -> Result<Vec<Job>> {
                 );
             }
             if !a.force && output.exists() {
-                return Err(output_exists(&output));
+                return Err(super::outputs::output_exists(&output));
             }
         }
         jobs.push(Job { input, output });
     }
     Ok(jobs)
-}
-
-fn output_exists(p: &Path) -> anyhow::Error {
-    anyhow::anyhow!("{} 已存在；确认要覆盖请加 --force", p.display())
 }
 
 /// 把没有名字的输入（`.`、`..`、`photos/..`）换成真实路径，其余原样返回。
