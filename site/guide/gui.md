@@ -125,4 +125,6 @@ cargo run --release -p omy-gui
 
 Android：安装 [Releases](https://github.com/lejunyang/omy/releases) 里的 APK。
 
+打开后提示「系统的网页组件 WebView 太旧了」时，请在应用商店更新「Android System WebView」和 Chrome，再重新打开 omy。界面由系统的 WebView 显示，长期没更新过的旧手机或模拟器上可能读不懂（例如 Android 11 模拟器自带的 83 版）。
+
 从源码构建的完整步骤见[从源码构建](/guide/building)。

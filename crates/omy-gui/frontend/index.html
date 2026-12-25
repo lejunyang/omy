@@ -10,11 +10,14 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
     <title>omy</title>
+    <!-- 必须排在 app.js 前面，否则接不到它的错误。构建时 app.js 会被挪到 head 末尾 -->
+    <script src="/boot-check.js"></script>
   </head>
   <body>
     <!-- 内容全部由 Vue 渲染。
          这里不放任何静态文案：那样会在语言加载完成前
-         闪一下错误语言的文字。 -->
+         闪一下错误语言的文字。
+         唯一的例外是启动失败，由 boot-check.js 说明原因 -->
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

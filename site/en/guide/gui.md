@@ -125,4 +125,6 @@ cargo run --release -p omy-gui
 
 Android: install the APK from [Releases](https://github.com/lejunyang/omy/releases).
 
+If omy says "The system WebView is too old", update "Android System WebView" and Chrome in your app store, then reopen omy. The interface is drawn by the system WebView, and a phone or emulator that has not been updated for a long time may not be able to read it (for example version 83, which ships with the Android 11 emulator).
+
 Full build steps are in [Building from source](/en/guide/building).
