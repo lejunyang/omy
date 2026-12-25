@@ -11,6 +11,17 @@ import { encryptable, reload, restorable } from './local';
 
 /* ---------------- 加密与解锁 ---------------- */
 
+/** 把没能加密进去的条目写成一句话；没有则返回空串。只列前几个，其余给数量。 */
+function skippedText(items: { skipped: { path: string; reason: string }[] }[]): string {
+  const all = items.flatMap((it) => it.skipped);
+  if (!all.length) return '';
+  const names = all
+    .slice(0, 3)
+    .map((s) => i18n.t('notice.skipped_item', { path: s.path, reason: i18n.te(s.reason, s.reason) }))
+    .join(i18n.t('notice.skipped_sep'));
+  return i18n.tn('notice.encrypt_skipped', all.length, { names });
+}
+
 /** 加密选中的路径。 */
 export async function encryptSelected(opts) {
   const paths = encryptable.value.map((e) => e.path);
@@ -42,6 +53,7 @@ export async function encryptSelected(opts) {
     state.credentials = await api.credentialCount().catch(() => state.credentials);
     await reload();
 
+    const skipped = skippedText(summary.items);
     if (summary.failed.length) {
       // 部分失败要说清楚哪些失败了，不能只报个数字。
       // 用户需要知道是哪个文件出了问题才能处理
@@ -51,6 +63,11 @@ export async function encryptSelected(opts) {
         failed: summary.failed.length,
         reason: i18n.te(first[1], first[1]),
       });
+      if (skipped) state.error += ` ${skipped}`;
+    } else if (skipped) {
+      // 用不会自动消失的错误条而不是提示条：用户可能正准备自己去删原文件夹，
+      // 几秒后消失的提示等于没说
+      state.error = skipped;
     } else {
       setNotice(i18n.tn('notice.encrypted', summary.items.length));
     }

@@ -91,6 +91,10 @@
     "unlocked_one": "Unlocked {{count}} file",
     "unlocked_other": "Unlocked {{count}} files",
     "encrypt_partial": "{{ok}} succeeded, {{failed}} failed: {{reason}}",
+    "encrypt_skipped_one": "{{count}} item was not encrypted; please handle it separately: {{names}}",
+    "encrypt_skipped_other": "{{count}} items were not encrypted; please handle them separately: {{names}}",
+    "skipped_item": "{{path}} ({{reason}})",
+    "skipped_sep": ", ",
     "restored_one": "Restored 1 item to {{path}}",
     "restored_other": "Restored {{count}} items to {{path}}",
     "restore_partial": "{{ok}} restored, {{failed}} failed: {{reason}}"

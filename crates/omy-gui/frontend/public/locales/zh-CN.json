@@ -91,6 +91,10 @@
     "unlocked_one": "解锁了 {{count}} 个文件",
     "unlocked_other": "解锁了 {{count}} 个文件",
     "encrypt_partial": "成功 {{ok}} 个，失败 {{failed}} 个：{{reason}}",
+    "encrypt_skipped_one": "有 {{count}} 项没有加密进去，请另外处理：{{names}}",
+    "encrypt_skipped_other": "有 {{count}} 项没有加密进去，请另外处理：{{names}}",
+    "skipped_item": "{{path}}（{{reason}}）",
+    "skipped_sep": "、",
     "restored_one": "已还原 1 项到 {{path}}",
     "restored_other": "已还原 {{count}} 项到 {{path}}",
     "restore_partial": "{{ok}} 项已还原，{{failed}} 项失败：{{reason}}"

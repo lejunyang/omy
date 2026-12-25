@@ -358,6 +358,20 @@ pub fn run_with_timeout(
     args: &[OsString],
     timeout: Option<std::time::Duration>,
 ) -> Result<Output> {
+    run_cancellable(tool, args, timeout, None)
+}
+
+/// 同 [`run_with_timeout`]，另外在 `cancel` 变为真时强杀子进程。
+///
+/// # Errors
+///
+/// 同 [`run_with_timeout`]；被取消时返回 [`MediaError::Cancelled`]。
+pub fn run_cancellable(
+    tool: Tool,
+    args: &[OsString],
+    timeout: Option<std::time::Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Output> {
     let exe = tool_path(tool).ok_or_else(|| unavailable(tool))?;
     let limit = timeout.unwrap_or(DEFAULT_TIMEOUT);
 
@@ -375,6 +389,11 @@ pub fn run_with_timeout(
         match child.try_wait()? {
             Some(_status) => break,
             None => {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(MediaError::Cancelled);
+                }
                 if start.elapsed() >= limit {
                     // 超时必须强杀，否则子进程会一直占着 CPU
                     let _ = child.kill();

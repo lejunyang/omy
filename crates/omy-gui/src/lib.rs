@@ -488,6 +488,7 @@ pub fn run() {
     let run_state = Arc::clone(&shared);
     app.run(move |app_handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            run_state.converted.discard_all_and_wait();
             let cfg = omy_config::Config::load().unwrap_or_default();
             if cfg.remote.clear_cache_on_exit {
                 let freed = exit_cache.clear();
