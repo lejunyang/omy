@@ -24,6 +24,7 @@ import { playing } from '../autolock';
 import OmyVideoPlayer from './OmyVideoPlayer.vue';
 import OmyAudioPlayer from './OmyAudioPlayer.vue';
 import * as i18n from '../i18n';
+import { readHead } from '../preview-text';
 import {
   fileUrl,
   remoteFileUrl,
@@ -187,6 +188,8 @@ function onKey(ev: KeyboardEvent) {
 }
 
 const text = ref('');
+/** 文本太长只显示了开头时的说明。 */
+const textNote = ref('');
 const mediaError = ref('');
 
 const src = computed(() => {
@@ -200,9 +203,14 @@ const kind = computed(() => props.file.kind || 'other');
 /** 文本内容取回后渲染。 */
 async function loadText() {
   try {
-    const r = await fetch(src.value);
-    if (!r.ok) throw new Error(String(r.status));
-    text.value = await r.text();
+    const { bytes, total } = await readHead(src.value);
+    text.value = new TextDecoder().decode(bytes);
+    if (total > bytes.length) {
+      textNote.value = i18n.t('playback.text_truncated', {
+        shown: i18n.formatSize(bytes.length),
+        total: i18n.formatSize(total),
+      });
+    }
   } catch {
     text.value = i18n.te('preview_failed');
   }
@@ -301,7 +309,10 @@ onBeforeUnmount(() => {
       />
 
       <!-- {{ }} 是 textContent 语义，文件内容不会被当成 HTML 解析 -->
-      <pre v-else-if="kind === 'text'" id="pv">{{ text }}</pre>
+      <div v-else-if="kind === 'text'" class="pv-text">
+        <p v-if="textNote" class="pv-note">{{ textNote }}</p>
+        <pre id="pv">{{ text }}</pre>
+      </div>
 
       <!-- 应用内看不了的类型：给一条出路，而不是一句「不支持」就完事。
            PDF、压缩包、Office 文档都会走到这里（文档 §8 的既定设计） -->

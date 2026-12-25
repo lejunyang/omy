@@ -219,9 +219,27 @@ enum Unranged {
     /// Range，老实返回整个文件的话，双击一个 4 GB 的视频会把 4 GB 读进内存
     /// （远端还要真的从网线上拉过来）；播放器拿到 206 会继续要后面的区间。
     Capped,
-    /// 返回完整的 200。文本预览等 `fetch` 消费者要完整内容，截断它们就是缺数据。
+    /// 返回完整的 200。`<img>` 与 `fetch` 拿到 206 不会继续要后面的，
+    /// 截断它们就是图片少半张、文本缺一截，而且没有任何报错。
     Whole,
 }
+
+impl Unranged {
+    /// 只有播放器会接着要后面的区间，其余都得一次给全。
+    ///
+    /// 七种来源共用这一个判断：以前各写各的，只有一半的来源分了这两种情况。
+    fn for_mime(mime: &str) -> Self {
+        if mime.starts_with("audio/") || mime.starts_with("video/") {
+            Self::Capped
+        } else {
+            Self::Whole
+        }
+    }
+}
+
+/// 一次给全的上限。再大的图片 WebView 也显示不了，而整份读进内存会把应用撑爆，
+/// 宁可明确失败，也不给半张。文本由前端分段来取，不受它限制。
+const MAX_WHOLE: u64 = 256 * 1024 * 1024;
 
 /// 把 Range 头解析成本次要返回的区间；`None` 表示不可满足，调用方回 416。
 ///
@@ -237,9 +255,17 @@ fn resolve_span(range: Option<&str>, total: u64, unranged: Unranged) -> Option<S
             let (s, e) = parse_range(h, total)?;
             (s, e.min(s.saturating_add(MAX_SPAN).saturating_sub(1)), true)
         }
+        // 空文件的正文就是空的。按「末尾 - 开头 + 1」算会多要一个字节，在文件夹包里
+        // 那正好是下一个文件的第一个字符
+        None if total == 0 => {
+            return Some(Span { start: 0, end_inclusive: 0, length: 0, partial: false });
+        }
         None => (0u64, total.saturating_sub(1), false),
     };
     let length = end_inclusive.saturating_sub(start).saturating_add(1);
+    if !partial && unranged == Unranged::Whole && length > MAX_WHOLE {
+        return None;
+    }
     if !partial && unranged == Unranged::Capped && length > MAX_SPAN {
         return Some(Span {
             start: 0,
@@ -262,6 +288,31 @@ fn read_up_to<R: std::io::Read>(r: R, len: u64) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     r.take(len).read_to_end(&mut data)?;
     Ok(data)
+}
+
+/// 拼出一次区间响应。七种来源共用，头部写法不会再有差别。
+fn respond(mime: &str, span: Span, total: u64, data: Vec<u8>) -> Response<Vec<u8>> {
+    // 文件可能在读的过程中被截短，按实际读到的长度回报，不然声明的区间与正文
+    // 对不上，播放器会认为连接断了
+    let end = span
+        .start
+        .saturating_add(data.len() as u64)
+        .saturating_sub(1)
+        .min(span.end_inclusive);
+    let mut b = with_common_headers(
+        Response::builder()
+            .header(header::CONTENT_TYPE, mime)
+            // 必须声明，否则部分 WebView 根本不发 Range 请求
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, data.len().to_string()),
+    );
+    b = if span.partial {
+        b.status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {}-{end}/{total}", span.start))
+    } else {
+        b.status(StatusCode::OK)
+    };
+    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 /// 取请求里的 Range 头（不是合法 UTF-8 时当作没有）。
@@ -393,10 +444,15 @@ fn serve_plain(
     };
     let total = md.len();
 
-    let Some(span) = resolve_span(range_of(request), total, Unranged::Capped) else {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (_, mime) = crate::mime::by_extension(&name);
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     if f.seek(SeekFrom::Start(start)).is_err() {
         return bare(StatusCode::INTERNAL_SERVER_ERROR);
@@ -404,38 +460,8 @@ fn serve_plain(
     let Ok(data) = read_up_to(&mut f, length) else {
         return bare(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let n = data.len();
 
-    // 文件可能在读的过程中被截短，如实按实际读到的长度回报，
-    // 不然 Content-Length 与正文对不上，播放器会认为连接断了
-    let end_inclusive = start
-        .saturating_add(n as u64)
-        .saturating_sub(1)
-        .min(end_inclusive);
-
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (_, mime) = crate::mime::by_extension(&name);
-
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(&mime, span, total, data)
 }
 
 /// 返回容器（加密文件夹）内**单个**文件的正文，支持 Range。
@@ -499,10 +525,10 @@ fn serve_container_item(
         return bare(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let Some(span) = resolve_span(range_of(request), total, Unranged::Capped) else {
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&item.mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     // 与独立文件共用核心随机读取，压缩索引错误必须传播，不能默默当未压缩读。
     let payload_start = item.offset.saturating_add(start);
@@ -511,23 +537,7 @@ fn serve_container_item(
         Err(_) => return bare(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, item.mime.clone())
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(&item.mime, span, total, data)
 }
 
 /// 打开文件并取得密钥。
@@ -553,38 +563,17 @@ fn serve_file(
     };
 
     let total = opened.header.plaintext_size;
-    let is_media = entry.mime.as_deref().is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/"));
-    let Some(span) = resolve_span(range_of(request), total, if is_media { Unranged::Capped } else { Unranged::Whole }) else {
+    let mime = entry.mime.as_deref().unwrap_or("application/octet-stream");
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
     let data = match read_source_range(&source, &opened, start, length) {
         Ok(d) => d,
         Err(_) => return bare(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    let mime = entry.mime.clone().unwrap_or_else(|| {
-        String::from("application/octet-stream")
-    });
-
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, mime)
-            // 必须声明，否则部分 WebView 根本不发 Range 请求
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(mime, span, total, data)
 }
 
 /// 按魔数判断图片的 MIME 类型。
@@ -678,18 +667,11 @@ fn serve_remote_file(
     };
 
     let total = opened.header.plaintext_size;
-    // 媒体的无 Range 首请求同样截断：局域网远端要真的把字节从对方拉过来，
-    // 不截断时点开一个大视频，第一个请求就把整部片子拉进内存。
-    // 文本等 fetch 消费者仍要完整的 200，与本地加密文件同一策略
-    let is_media = f
-        .mime
-        .as_deref()
-        .is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/"));
-    let policy = if is_media { Unranged::Capped } else { Unranged::Whole };
-    let Some(span) = resolve_span(range_of(request), total, policy) else {
+    let mime = f.mime.as_deref().unwrap_or("application/octet-stream");
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     let cindex = opened.compression_index().unwrap_or_default();
     let cindex = if cindex.is_empty() {
@@ -727,28 +709,7 @@ fn serve_remote_file(
         Err(_) => return bare(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    let mime = f
-        .mime
-        .clone()
-        .unwrap_or_else(|| String::from("application/octet-stream"));
-
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(mime, span, total, data)
 }
 
 /// 返回远端文件的缩略图。
@@ -824,10 +785,10 @@ fn serve_place_file(
     };
 
     let total = opened.header.plaintext_size;
-    let Some(span) = resolve_span(range_of(request), total, Unranged::Capped) else {
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&f.mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     // RemoteSource 实现了 BlockSource，块对齐 / 密文缓存 / Range 拉取都在
     // 它内部；read_source_range 再负责 header 偏移与压缩索引，所以这里
@@ -838,21 +799,7 @@ fn serve_place_file(
         Err(_) => return bare(StatusCode::BAD_GATEWAY),
     };
 
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, f.mime.clone())
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(&f.mime, span, total, data)
 }
 
 /// 按 Range 转发一个**未加密**的远程文件。
@@ -867,10 +814,10 @@ fn serve_plain_remote(
     request: &Request<Vec<u8>>,
     total: u64,
 ) -> Response<Vec<u8>> {
-    let Some(span) = resolve_span(range_of(request), total, Unranged::Capped) else {
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&f.mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     let data = match f.source.read_plain_range(start, length) {
         Ok(d) => d,
@@ -878,21 +825,7 @@ fn serve_plain_remote(
         Err(_) => return bare(StatusCode::BAD_GATEWAY),
     };
 
-    let mut b = with_common_headers(
-        Response::builder()
-            .header(header::CONTENT_TYPE, f.mime.clone())
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, data.len().to_string()),
-    );
-    b = if is_partial {
-        b.status(StatusCode::PARTIAL_CONTENT).header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        )
-    } else {
-        b.status(StatusCode::OK)
-    };
-    b.body(data).unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(&f.mime, span, total, data)
 }
 
 /// 返回远程存储位置文件的缩略图。
@@ -981,10 +914,10 @@ fn serve_place_container_item(
     };
 
     let total = item.size;
-    let Some(span) = resolve_span(range_of(request), total, Unranged::Capped) else {
+    let Some(span) = resolve_span(range_of(request), total, Unranged::for_mime(&item.mime)) else {
         return unsatisfiable(total);
     };
-    let Span { start, end_inclusive, length, partial: is_partial } = span;
+    let Span { start, length, .. } = span;
 
     // 关键：区间要落在**容器明文里该条目的位置**上。
     // item.offset 是它在容器载荷中的起点，请求里的 start 是相对该条目的偏移，
@@ -996,24 +929,7 @@ fn serve_place_container_item(
         Err(_) => return bare(StatusCode::BAD_GATEWAY),
     };
 
-    let mut b = Response::builder()
-        .status(if is_partial {
-            StatusCode::PARTIAL_CONTENT
-        } else {
-            StatusCode::OK
-        })
-        .header(header::CONTENT_TYPE, item.mime.clone())
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, data.len().to_string());
-    if is_partial {
-        b = b.header(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{total}"),
-        );
-    }
-    with_common_headers(b)
-        .body(data)
-        .unwrap_or_else(|_| Response::new(Vec::new()))
+    respond(&item.mime, span, total, data)
 }
 
 /// 用会话密钥打开一段远程文件头（播放句柄与缩略图句柄共用）。
@@ -1182,6 +1098,35 @@ mod tests {
         let total: u64 = 3 * MAX_SPAN;
         let span = resolve_span(None, total, Unranged::Whole);
         assert_eq!(span, Some(Span { start: 0, end_inclusive: total - 1, length: total, partial: false }));
+    }
+
+    /// 图片与文本一次给全，播放器才分段；大到装不进内存的明确失败。
+    ///
+    /// 不这样会怎样：超过 2 MiB 的照片只显示上半截，用户以为文件坏了。
+    #[test]
+    fn only_players_get_a_partial_first_response() {
+        let first = |mime: &str, total| resolve_span(None, total, Unranged::for_mime(mime));
+        for mime in ["image/jpeg", "text/plain; charset=utf-8", "application/octet-stream"] {
+            let span = first(mime, 5 * MAX_SPAN).map(|s| (s.length, s.partial));
+            assert_eq!(span, Some((5 * MAX_SPAN, false)), "{mime}");
+            assert_eq!(first(mime, MAX_WHOLE + 1), None, "{mime}");
+        }
+        for mime in ["video/mp4", "audio/mpeg"] {
+            let span = first(mime, 5 * MAX_SPAN).map(|s| (s.length, s.partial));
+            assert_eq!(span, Some((MAX_SPAN, true)), "{mime}");
+        }
+    }
+
+    /// 空文件的正文就是空的。
+    ///
+    /// 不这样会怎样：文件夹包里的空文件会多要一个字节，读到的是下一个文件的
+    /// 第一个字符。
+    #[test]
+    fn an_empty_file_has_an_empty_body() {
+        for policy in [Unranged::Capped, Unranged::Whole] {
+            let span = resolve_span(None, 0, policy).map(|s| (s.length, s.partial));
+            assert_eq!(span, Some((0, false)));
+        }
     }
 
     /// 小文件无论哪种策略都是完整的 200。

@@ -1721,6 +1721,25 @@ input {
   margin: 0;
 }
 
+.pv-text {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--sp) * 2);
+  max-height: 100%;
+}
+
+.pv-text pre {
+  min-height: 0;
+}
+
+.pv-note {
+  margin: 0;
+  color: #fff;
+  font-size: 13px;
+  text-align: center;
+  opacity: 0.85;
+}
+
 .overlay-msg {
   color: #fff;
   text-align: center;
