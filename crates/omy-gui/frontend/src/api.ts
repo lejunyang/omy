@@ -40,6 +40,9 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import type {
   DeviceKeyEnrollResult,
+  ExternalConflict,
+  ExternalKeep,
+  ExternalSyncSummary,
   UploadOutcome,
   FeishuAppPreflight,
   FeishuLoginRequest,
@@ -599,7 +602,14 @@ export const externalEditOpen = (req: {
 }): Promise<any> => invoke('external_edit_open', { req });
 
 /** 检查外部编辑会话并立即同步有变化的文件。 */
-export const externalEditSyncNow = (): Promise<any> => invoke('external_edit_sync_now');
+export const externalEditSyncNow = (): Promise<ExternalSyncSummary> => invoke('external_edit_sync_now');
+
+/** 远端已被别处修改、本地也改过的文件。 */
+export const externalEditConflicts = (): Promise<ExternalConflict[]> => invoke('external_edit_conflicts');
+
+/** 决定一个冲突保留哪一份，随后立即同步。 */
+export const externalEditResolve = (id: string, keep: ExternalKeep): Promise<ExternalSyncSummary> =>
+  invoke('external_edit_resolve', { id, keep });
 
 /** 查询远程密文缓存用量 {used, limit, root}。 */
 export const remoteCacheUsage = (): Promise<any> => invoke('remote_cache_usage');

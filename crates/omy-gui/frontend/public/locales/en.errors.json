@@ -30,6 +30,8 @@
   "external_edit_source_missing": "The encrypted source copy is missing; the edit cannot be synced safely",
   "external_edit_source_failed": "Could not save the encrypted copy waiting to sync",
   "external_edit_conflict": "The remote file changed elsewhere. The local edit was kept and the remote copy was not overwritten",
+  "external_edit_busy": "A sync is running, try again in a moment",
+  "external_edit_no_conflict": "This conflict has already been handled",
   "tg_forward_requires_telegram": "Native forwarding is available only for Telegram locations",
   "tg_forward_forbidden": "The current account cannot send messages to that chat",
   "tg_forward_protected": "The source chat protects its content, so Telegram does not allow these messages to be forwarded",

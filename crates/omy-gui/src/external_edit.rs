@@ -8,6 +8,7 @@
 use crate::commands::{CmdError, CmdResult, Shared};
 use crate::places::PlaceRegistry;
 use omy_core::crypto::Kek;
+use omy_remote::RemoteStore as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,8 +47,46 @@ struct Session {
     synced_fingerprint: String,
     dirty: bool,
     conflict: bool,
+    /// 用户选了「用我的覆盖」时，他同意盖掉的那份远端内容的指纹。
+    ///
+    /// 记内容而不是一个「强制覆盖」开关：开关打开到真正上传之间，远端可能又变了，
+    /// 而用户同意盖掉的只是他当时知道的那一份。
+    #[serde(default)]
+    accepted_remote: Option<String>,
     last_error: Option<String>,
     updated_at: u64,
+}
+
+impl Session {
+    /// 这份远端内容可不可以覆盖：是我们上次同步的那份，或用户已经同意盖掉的那份。
+    fn may_replace(&self, remote: Option<&[u8]>) -> bool {
+        let now = remote_fingerprint(remote);
+        // 加密文件要拿密文比：synced_fingerprint 记的是解密后内容的指纹
+        let synced = match (&self.source_file, self.encrypted) {
+            (Some(source), true) => fingerprint_file(Path::new(source)).ok(),
+            _ => Some(self.synced_fingerprint.clone()),
+        };
+        synced.as_ref() == Some(&now) || self.accepted_remote.as_ref() == Some(&now)
+    }
+
+    /// 删掉这个会话落在私有目录里的所有文件。
+    fn remove_files(&self) {
+        let local = PathBuf::from(&self.local_file);
+        let _ = std::fs::remove_file(dirty_marker(&local));
+        for file in self.source_file.iter().chain(&self.pending_file) {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = std::fs::remove_file(&local);
+        // 会话目录（files/<id>/）此时应已为空；非空说明还有别的东西，不硬删
+        if let Some(dir) = local.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// 远端内容的指纹；文件已经不在了也要有一个能记住的值。
+fn remote_fingerprint(remote: Option<&[u8]>) -> String {
+    remote.map_or_else(|| String::from("missing"), fingerprint_bytes)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -134,16 +173,7 @@ impl ExternalEdits {
             return 0;
         }
         for s in &victims {
-            let local = PathBuf::from(&s.local_file);
-            let _ = std::fs::remove_file(&local);
-            let _ = std::fs::remove_file(dirty_marker(&local));
-            if let Some(src) = &s.source_file {
-                let _ = std::fs::remove_file(src);
-            }
-            // 会话目录（files/<id>/）此时应已为空；非空说明还有别的东西，不硬删
-            if let Some(dir) = local.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
+            s.remove_files();
         }
         if let Ok(mut map) = self.sessions.lock() {
             for s in &victims {
@@ -234,6 +264,30 @@ impl ExternalEdits {
     fn update(&self, session: Session) -> Result<(), CmdError> {
         self.upsert(session)
     }
+
+    /// 放弃一个会话：连同本地改过的内容一起删掉。
+    fn discard(&self, session: &Session) -> Result<(), CmdError> {
+        // 先删文件再删记录：反过来若中途被结束，明文副本留在磁盘上，
+        // 却没有任何记录指向它，锁定和清理都找不到
+        session.remove_files();
+        self.sessions.lock().map_err(|_| CmdError::code("internal"))?.remove(&session.id);
+        self.persist()
+    }
+
+    /// 占住同步。同一个会话不能一边上传一边改状态。
+    fn try_begin(&self) -> Option<SyncGuard<'_>> {
+        (!self.syncing.swap(true, Ordering::AcqRel)).then_some(SyncGuard(&self.syncing))
+    }
+}
+
+/// 析构时放开。放在析构里而不是函数末尾：中途返回或任务被取消时若不放开，
+/// 之后所有的同步都会直接跳过，用户的修改再也传不上去。
+struct SyncGuard<'a>(&'a AtomicBool);
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Default for ExternalEdits {
@@ -260,7 +314,7 @@ pub struct OpenResult {
     pub pending_sync: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncSummary {
     pub checked: usize,
     pub synced: usize,
@@ -364,6 +418,7 @@ pub async fn external_edit_open(
             synced_fingerprint: fp,
             dirty: false,
             conflict: false,
+            accepted_remote: None,
             last_error: None,
             updated_at: now_secs(),
         })?;
@@ -408,24 +463,12 @@ pub async fn sync_all(
     state: &Shared,
     edits: &Arc<ExternalEdits>,
 ) -> SyncSummary {
-    if edits.syncing.swap(true, Ordering::AcqRel) {
-        return SyncSummary {
-            checked: 0,
-            synced: 0,
-            pending: 0,
-            conflicts: 0,
-            failed: 0,
-        };
-    }
+    let Some(guard) = edits.try_begin() else {
+        return SyncSummary::default();
+    };
     edits.detect_changes();
     let sessions = edits.snapshot();
-    let mut summary = SyncSummary {
-        checked: sessions.len(),
-        synced: 0,
-        pending: 0,
-        conflicts: 0,
-        failed: 0,
-    };
+    let mut summary = SyncSummary { checked: sessions.len(), ..SyncSummary::default() };
     for mut session in sessions {
         if !session.editable || !session.dirty || session.conflict {
             if session.dirty {
@@ -449,6 +492,7 @@ pub async fn sync_all(
                 session.pending_file = None;
                 session.pending_fingerprint = None;
                 session.conflict = false;
+                session.accepted_remote = None;
                 session.last_error = None;
                 session.updated_at = now_secs();
                 if session.encrypted
@@ -513,7 +557,7 @@ pub async fn sync_all(
             }
         }
     }
-    edits.syncing.store(false, Ordering::Release);
+    drop(guard);
     let _ = app.emit(SYNC_EVENT, &summary);
     summary
 }
@@ -526,17 +570,21 @@ enum SyncFailure {
     Failed(String),
 }
 
-async fn sync_one(
-    reg: &PlaceRegistry,
+/// 备好要上传的字节，返回它们和对应的本地内容指纹。
+///
+/// `resume` 为真时优先接着用上次备好、可能已经传到一半的密文：重新加密会得到不同
+/// 的字节，就没法靠内容认出「上次其实传成功了」。
+async fn prepare_upload(
     state: &Shared,
     edits: &ExternalEdits,
     session: &mut Session,
-) -> Result<(Option<String>, Vec<u8>, String), SyncFailure> {
+    resume: bool,
+) -> Result<(Vec<u8>, String), SyncFailure> {
     let local = tokio::fs::read(&session.local_file)
         .await
         .map_err(|_| SyncFailure::Failed(String::from("read_failed")))?;
     let fingerprint = fingerprint_bytes(&local);
-    let discovered_pending = if session.encrypted {
+    let discovered_pending = if session.encrypted && resume {
         session
             .pending_file
             .as_deref()
@@ -552,17 +600,9 @@ async fn sync_one(
     } else {
         None
     };
-    if fingerprint == session.synced_fingerprint && discovered_pending.is_none() {
+    if resume && fingerprint == session.synced_fingerprint && discovered_pending.is_none() {
         return Err(SyncFailure::Unchanged(fingerprint));
     }
-    let place = reg
-        .get(&session.place_id)
-        .ok_or_else(|| SyncFailure::Pending(String::from("remote_no_such_place")))?;
-    let webdav = place
-        .store
-        .as_webdav()
-        .ok_or_else(|| SyncFailure::Failed(String::from("external_edit_webdav_only")))?;
-
     let mut transaction_fingerprint = fingerprint.clone();
     let upload = if session.encrypted {
         let source_path = session
@@ -627,33 +667,180 @@ async fn sync_one(
     } else {
         local
     };
+    Ok((upload, transaction_fingerprint))
+}
+
+async fn sync_one(
+    reg: &PlaceRegistry,
+    state: &Shared,
+    edits: &ExternalEdits,
+    session: &mut Session,
+) -> Result<(Option<String>, Vec<u8>, String), SyncFailure> {
+    let place = reg
+        .get(&session.place_id)
+        .ok_or_else(|| SyncFailure::Pending(String::from("remote_no_such_place")))?;
+    let webdav = place
+        .store
+        .as_webdav()
+        .ok_or_else(|| SyncFailure::Failed(String::from("external_edit_webdav_only")))?;
+    let (upload, fingerprint) = prepare_upload(state, edits, session, true).await?;
     let expected = (!session.revision.is_empty()).then_some(session.revision.as_str());
-    let revision = match webdav
-        .replace_if_revision(&session.remote_path, &upload, expected)
+    match webdav
+        .replace_if_unchanged(&session.remote_path, &upload, expected, |now| {
+            session.may_replace(now)
+        })
         .await
     {
-        Ok(revision) => revision,
-        Err(omy_remote::Error::Conflict) => {
-            // 进程可能在上次 PUT 成功后、状态落盘前被系统杀掉。此时基线 revision
-            // 仍旧，但远端已经是待上传内容；逐字节确认后把它当成功恢复。
-            match webdav.content_matches(&session.remote_path, &upload).await {
-                Ok(true) => webdav
-                    .revision(&session.remote_path)
-                    .await
-                    .map_err(|_| SyncFailure::Pending(String::from("remote_network")))?,
-                Ok(false) => return Err(SyncFailure::Conflict),
-                Err(e) if e.is_retryable() => {
-                    return Err(SyncFailure::Pending(String::from("remote_network")));
-                }
-                Err(_) => return Err(SyncFailure::Conflict),
-            }
+        Ok(revision) => Ok((revision, upload, fingerprint)),
+        Err(omy_remote::Error::Conflict) => Err(SyncFailure::Conflict),
+        Err(e) if e.is_retryable() => Err(SyncFailure::Pending(String::from("remote_network"))),
+        Err(_) => Err(SyncFailure::Failed(String::from("remote_failed"))),
+    }
+}
+
+/// 等用户决定保留哪一份的文件。
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictItem {
+    pub id: String,
+    pub name: String,
+    pub place: String,
+}
+
+/// 列出远端已被别处修改、本地也改过的文件。
+#[tauri::command]
+pub fn external_edit_conflicts(
+    reg: tauri::State<'_, Arc<PlaceRegistry>>,
+    state: tauri::State<'_, Shared>,
+    edits: tauri::State<'_, Arc<ExternalEdits>>,
+) -> Vec<ConflictItem> {
+    let unlocked = state.is_unlocked();
+    edits
+        .snapshot()
+        .into_iter()
+        .filter(|s| s.conflict)
+        .map(|s| ConflictItem {
+            // 锁定时不能露出加密文件的真名，只给服务端上看得见的那个名字
+            name: if s.encrypted && !unlocked {
+                split_remote(&s.remote_path).1.to_owned()
+            } else {
+                s.display_name
+            },
+            place: reg.get(&s.place_id).map(|p| p.name.clone()).unwrap_or_default(),
+            id: s.id,
+        })
+        .collect()
+}
+
+/// 冲突时保留哪一份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keep {
+    /// 用本机改过的覆盖远端。
+    Mine,
+    /// 放弃本机的修改，以远端为准。
+    Remote,
+    /// 远端不动，本机改过的另存成旁边的一个新文件。
+    Both,
+}
+
+/// 按用户的选择处理一个冲突，然后立即同步。
+///
+/// # Errors
+///
+/// 会话不存在、正在同步、另存时需要先解锁，或网络失败时返回；此时两份内容都还在。
+#[tauri::command]
+pub async fn external_edit_resolve(
+    app: tauri::AppHandle,
+    reg: tauri::State<'_, Arc<PlaceRegistry>>,
+    state: tauri::State<'_, Shared>,
+    edits: tauri::State<'_, Arc<ExternalEdits>>,
+    id: String,
+    keep: Keep,
+) -> CmdResult<SyncSummary> {
+    resolve(&reg, &state, &edits, &id, keep).await.inspect(|session| {
+        // 已经删掉的副本，外部应用手里的授权也要收回，否则它还能把文件写回来
+        if keep != Keep::Mine {
+            revoke(&app, std::slice::from_ref(&session.local_file));
         }
-        Err(e) if e.is_retryable() => {
-            return Err(SyncFailure::Pending(String::from("remote_network")));
-        }
-        Err(_) => return Err(SyncFailure::Failed(String::from("remote_failed"))),
-    };
-    Ok((revision, upload, transaction_fingerprint))
+    })?;
+    Ok(sync_all(&app, &reg, &state, &edits).await)
+}
+
+async fn resolve(
+    reg: &PlaceRegistry,
+    state: &Shared,
+    edits: &ExternalEdits,
+    id: &str,
+    keep: Keep,
+) -> CmdResult<Session> {
+    let _guard = edits.try_begin().ok_or_else(|| CmdError::code("external_edit_busy"))?;
+    let mut session = edits
+        .snapshot()
+        .into_iter()
+        .find(|s| s.id == id && s.conflict)
+        .ok_or_else(|| CmdError::code("external_edit_no_conflict"))?;
+    if keep == Keep::Remote {
+        edits.discard(&session)?;
+        return Ok(session);
+    }
+    let place = reg
+        .get(&session.place_id)
+        .ok_or_else(|| CmdError::code("remote_no_such_place"))?;
+    let webdav = place
+        .store
+        .as_webdav()
+        .ok_or_else(|| CmdError::code("external_edit_webdav_only"))?;
+    if keep == Keep::Mine {
+        let (remote, revision) = match webdav.read_with_revision(&session.remote_path).await {
+            Ok((bytes, revision)) => (Some(bytes), revision),
+            Err(omy_remote::Error::NotFound(_)) => (None, None),
+            Err(e) => return Err(remote_error(&e)),
+        };
+        session.accepted_remote = Some(remote_fingerprint(remote.as_deref()));
+        session.revision = revision.unwrap_or_default();
+        session.conflict = false;
+        session.last_error = None;
+        edits.update(session.clone())?;
+        return Ok(session);
+    }
+    let (bytes, _) =
+        prepare_upload(state, edits, &mut session, false).await.map_err(|e| match e {
+            SyncFailure::Pending(code) | SyncFailure::Failed(code) => CmdError::code(&code),
+            SyncFailure::Unchanged(_) | SyncFailure::Conflict => CmdError::code("internal"),
+        })?;
+    // 名字从服务端上的那个改，不能用真名：加密文件的真名写到服务端就等于泄露
+    let (dir, name) = split_remote(&session.remote_path);
+    let caps = place
+        .store
+        .effective_capabilities(dir)
+        .await
+        .map_err(|e| remote_error(&e))?;
+    omy_remote::commit_upload(
+        place.store.as_ref(),
+        caps,
+        dir,
+        &conflict_name(name, now_secs()),
+        bytes.len() as u64,
+        Box::new(std::io::Cursor::new(bytes)),
+        None,
+        omy_remote::OnExisting::Refuse,
+    )
+    .await
+    .map_err(|e| remote_error(&e.inner))?;
+    edits.discard(&session)?;
+    Ok(session)
+}
+
+fn split_remote(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// `报告.docx` → `报告-conflict-1766600000.docx`，扩展名留在最后，仍能正常打开。
+fn conflict_name(name: &str, stamp: u64) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}-conflict-{stamp}.{ext}"),
+        _ => format!("{name}-conflict-{stamp}"),
+    }
 }
 
 fn stable_id(place: &str, path: &str) -> String {
@@ -1001,27 +1188,32 @@ pub fn restore_watchers(app: &tauri::AppHandle, edits: &ExternalEdits) {
 
 /// 锁定时撤销加密工作副本的 URI 授权；普通文件的包级授权不受影响。
 pub fn revoke_encrypted_grants(app: &tauri::AppHandle, edits: &ExternalEdits) {
+    let paths: Vec<String> = edits
+        .snapshot()
+        .into_iter()
+        .filter(|session| session.encrypted)
+        .map(|session| session.local_file)
+        .collect();
+    revoke(app, &paths);
+}
+
+/// 收回外部应用对这些工作副本的访问权。只有 Android 会给出这种授权。
+fn revoke(app: &tauri::AppHandle, paths: &[String]) {
     #[cfg(target_os = "android")]
     {
         use tauri::Manager as _;
 
-        let paths: Vec<String> = edits
-            .snapshot()
-            .into_iter()
-            .filter(|session| session.encrypted)
-            .map(|session| session.local_file)
-            .collect();
         if paths.is_empty() {
             return;
         }
         if let Some(plugin) = app.try_state::<mobile::Plugin<tauri::Wry>>()
-            && let Err(error) = plugin.revoke_files(&paths)
+            && let Err(error) = plugin.revoke_files(paths)
         {
-            eprintln!("[omy] 撤销加密外部编辑授权失败: {error}");
+            eprintln!("[omy] 撤销外部编辑授权失败: {error}");
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (app, edits);
+    let _ = (app, paths);
 }
 
 #[cfg(target_os = "android")]
@@ -1100,9 +1292,67 @@ mod tests {
             synced_fingerprint: fingerprint_file(&local).unwrap_or_default(),
             dirty,
             conflict: false,
+            accepted_remote: None,
             last_error: None,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn only_content_we_know_may_be_replaced() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("omy-ext-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut enc = session(&root, "enc", true, true);
+        // 不这样会怎样：拿明文的指纹去比密文，永远对不上，每次同步都报冲突
+        assert!(enc.may_replace(Some(b"cipher")));
+        assert!(!enc.may_replace(Some(b"someone else's")));
+        assert!(!enc.may_replace(None), "远端被删掉也要问用户，不能悄悄重建");
+        assert!(session(&root, "plain", false, true).may_replace(Some(b"plaintext")));
+
+        // 用户同意盖掉的只是他当时知道的那一份
+        enc.accepted_remote = Some(remote_fingerprint(Some(b"someone else's")));
+        assert!(enc.may_replace(Some(b"someone else's")));
+        assert!(!enc.may_replace(Some(b"changed yet again")));
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn keeping_the_remote_copy_leaves_no_plaintext_behind() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("omy-ext-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let edits = ExternalEdits::with_root(&root);
+        let mut s = session(&root, "c", true, true);
+        s.conflict = true;
+        let pending = pending_path(Path::new(s.source_file.as_deref().ok_or("source")?), "f");
+        std::fs::write(&pending, b"pending")?;
+        std::fs::write(dirty_marker(Path::new(&s.local_file)), b"1")?;
+        s.pending_file = Some(pending.to_string_lossy().into_owned());
+        edits.upsert(s.clone()).map_err(|_| "upsert")?;
+        edits.discard(&s).map_err(|_| "discard")?;
+        assert!(edits.snapshot().is_empty());
+        assert!(!root.join("files").join("c").exists(), "明文副本与待传的密文都要删干净");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_can_run_again_after_being_interrupted() {
+        let edits = ExternalEdits::new();
+        {
+            let _busy = edits.try_begin();
+            assert!(edits.try_begin().is_none(), "同一时刻只能有一次同步");
+        }
+        // 不这样会怎样：中途返回后占用没放开，之后每次同步都直接跳过
+        assert!(edits.try_begin().is_some());
+    }
+
+    #[test]
+    fn conflict_copy_keeps_the_extension() {
+        assert_eq!(conflict_name("报告.docx", 7), "报告-conflict-7.docx");
+        assert_eq!(conflict_name("README", 7), "README-conflict-7");
+        assert_eq!(conflict_name(".profile", 7), ".profile-conflict-7");
+        assert_eq!(split_remote("/a/b.txt"), ("/a", "b.txt"));
     }
 
     /// 锁定时删掉加密文件的明文副本，但保留有未同步改动的与普通文件的。

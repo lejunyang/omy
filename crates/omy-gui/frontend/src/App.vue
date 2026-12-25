@@ -130,8 +130,9 @@ import TelegramCacheAllDialog from './components/TelegramCacheAllDialog.vue';
 import TelegramAdvancedSearchDialog from './components/TelegramAdvancedSearchDialog.vue';
 import TelegramLoginDialog from './components/TelegramLoginDialog.vue';
 import PasswordManagerDialog from './components/PasswordManagerDialog.vue';
-import type { PasswordManagerCredential, PasswordManagerStatus } from './types';
+import type { ExternalConflict, PasswordManagerCredential, PasswordManagerStatus } from './types';
 import AskDialog from './components/AskDialog.vue';
+import ExternalConflictDialog from './components/ExternalConflictDialog.vue';
 import { askConfirm, askText } from './ask';
 import { initAutoLock, configureAutoLock } from './autolock';
 import { registerMobileBack, dispatchBack, type BackSource } from './mobile-platform';
@@ -1374,10 +1375,34 @@ async function onVisible() {
     await loadStorageAccess();
     if (state.storage.granted !== before) await loadPlaces();
   }
-  // 外部编辑器返回时立即补一次；后端仍保留 30 秒定时器兜底。
+  await syncExternalEdits();
+}
+
+/** 等用户决定保留哪一份的外部编辑。点过「稍后」的这次运行里不再弹。 */
+const externalConflicts = ref<ExternalConflict[]>([]);
+const postponedConflicts = new Set<string>();
+
+async function showExternalConflicts() {
+  const all = await api.externalEditConflicts();
+  externalConflicts.value = all.filter((c) => !postponedConflicts.has(c.id));
+}
+
+function postponeExternalConflicts() {
+  for (const c of externalConflicts.value) postponedConflicts.add(c.id);
+  externalConflicts.value = [];
+  setNotice(i18n.t('rplace.external_conflict'));
+}
+
+async function onExternalResolved(id: string) {
+  externalConflicts.value = externalConflicts.value.filter((c) => c.id !== id);
+  if (state.remotePlace) await reloadRemoteDir();
+}
+
+/** 外部编辑器返回时立即补一次；后端仍保留 30 秒定时器兜底。 */
+async function syncExternalEdits() {
   try {
     const s = await api.externalEditSyncNow();
-    if (s.conflicts > 0) setNotice(i18n.t('rplace.external_conflict'));
+    if (s.conflicts > 0) await showExternalConflicts();
     else if (s.synced > 0) {
       setNotice(i18n.t('rplace.external_synced', { count: s.synced }));
       // 远端文件大小、mtime、缩略图与旧播放句柄都可能已变化。先关预览句柄，
@@ -1398,6 +1423,8 @@ onMounted(async () => {
   // 首屏侧栏停在「未授权」的那份列表上，直到下一次刷新才对
   await loadStorageAccess();
   await loadPlaces();
+  // 上次可能是在外部编辑途中被系统结束的，冲突与没传完的修改不能等到下次切前台才提
+  void syncExternalEdits();
   await reloadRemotePlaces();
   // 远程「边扫边出」事件监听注册一次即可，不必阻塞首屏
   void ensureRemoteListeners();
@@ -1788,5 +1815,11 @@ onBeforeUnmount(() => {
   </Transition>
 
   <!-- 应用内确认 / 输入 / 密码框（替代 window.confirm / prompt），放最后保证在最上层 -->
+  <ExternalConflictDialog
+    v-if="externalConflicts.length"
+    :items="externalConflicts"
+    @close="postponeExternalConflicts"
+    @resolved="onExternalResolved"
+  />
   <AskDialog />
 </template>

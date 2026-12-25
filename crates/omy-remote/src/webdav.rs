@@ -249,32 +249,6 @@ impl WebDavStore {
         HeaderValue::from_str(&format!("Basic {encoded}")).ok()
     }
 
-    /// 取单个文件当前的冲突检测标识。
-    ///
-    /// 优先返回 ETag；服务端没给 ETag 时退回 Last-Modified。两者都没有时返回
-    /// `None`，上层只能明确告知无法做并发保护，不能假装安全覆盖。
-    pub async fn revision(&self, id: &str) -> Result<Option<String>> {
-        let mut req = self.http.head(self.url_for(id));
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), id));
-        }
-        if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            return Ok(Some(format!("etag:{v}")));
-        }
-        Ok(resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| format!("mtime:{v}")))
-    }
-
     /// 下载完整文件，并从同一个 GET 响应取得冲突检测标识。
     ///
     /// 外部编辑不能先下载再另发 HEAD：两次请求之间远端可能变化，导致旧内容配上
@@ -291,88 +265,112 @@ impl WebDavStore {
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), id));
         }
-        let revision = if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            Some(format!("etag:{v}"))
-        } else {
-            resp.headers()
-                .get(LAST_MODIFIED)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| format!("mtime:{v}"))
-        };
+        let revision = revision_of(resp.headers());
         let body = resp
             .bytes()
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok((body.to_vec(), revision))
     }
-    /// 比较远端完整内容是否与给定字节一致。
+    /// 远端仍是上次同步的那一份时才覆盖，返回新的版本标识。
     ///
-    /// 只在恢复「PUT 已成功但本地状态尚未来得及落盘」的窄窗口使用。正常同步不走
-    /// 这条整文件下载；版本号未变化时直接条件写。
-    pub async fn content_matches(&self, id: &str, expected: &[u8]) -> Result<bool> {
-        let mut req = self.http.get(self.url_for(id));
-        if let Some(a) = self.auth_header() {
-            req = req.header(AUTHORIZATION, a);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(Self::map_status(resp.status(), id));
-        }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        Ok(body.as_ref() == expected)
-    }
-    /// 按原路径覆盖文件，并要求服务端版本仍等于打开时的基线。
+    /// 这条接口只给外部编辑同步使用。
     ///
-    /// 这条接口只给外部编辑同步使用。普通上传允许同名覆盖，而编辑同步若不加条件
-    /// 请求，会在另一台设备已经改过文件时静默抹掉对方版本。
-    pub async fn replace_if_revision(
+    /// 不能只靠 `If-Match`：不少服务端（Go 官方 WebDAV 库就是）根本不看这个头，
+    /// 照样覆盖并返回成功，另一台设备刚改的内容就没了。所以写之前自己先核对一遍，
+    /// `If-Match` 只用来挡住核对与写入之间那一小段时间。
+    ///
+    /// 版本号对不上也未必真有人改过：上次传完还没来得及记下新版本就被系统结束，
+    /// 或者服务端换了版本号的写法。这时下载内容来定夺，`known` 回答「这份内容是不是
+    /// 我们已经知道、可以覆盖的」，参数为 `None` 表示远端文件不见了。
+    ///
+    /// `expected` 为 `None`（没有可用的版本号）时直接比较内容，绝不无条件覆盖。
+    ///
+    /// # Errors
+    ///
+    /// 远端有我们不知道的内容时返回 [`Error::Conflict`]。
+    pub async fn replace_if_unchanged(
         &self,
         id: &str,
         data: &[u8],
         expected: Option<&str>,
+        known: impl Fn(Option<&[u8]>) -> bool,
     ) -> Result<Option<String>> {
         if !self.cfg.writable {
             return Err(Error::Unsupported("write"));
         }
+        if let Some(rev) = expected
+            && self.still_at(id, rev).await?
+        {
+            match self.put_if(id, data, Some(rev)).await {
+                Err(Error::Conflict) => {}
+                done => return done,
+            }
+        }
+        let (remote, revision) = match self.read_with_revision(id).await {
+            Ok((bytes, revision)) => (Some(bytes), revision),
+            Err(Error::NotFound(_)) => (None, None),
+            Err(e) => return Err(e),
+        };
+        if remote.as_deref() == Some(data) {
+            return Ok(revision);
+        }
+        if !known(remote.as_deref()) {
+            return Err(Error::Conflict);
+        }
+        self.put_if(id, data, revision.as_deref()).await
+    }
+
+    /// 远端当前版本是不是 `expected`。文件不见了也算不是。
+    async fn still_at(&self, id: &str, expected: &str) -> Result<bool> {
+        let mut req = self.http.head(self.url_for(id));
+        if let Some(a) = self.auth_header() {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            return Err(Self::map_status(resp.status(), id));
+        }
+        // 按 expected 的种类取对应的头：服务端可能同时给两种，拿 ETag 去比
+        // Last-Modified 会把没变的文件判成冲突
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        Ok(match expected.split_once(':') {
+            // 同一份内容在 GET 与 HEAD 上可能一个是强校验、一个是弱校验
+            Some(("etag", tag)) => header(ETAG)
+                .is_some_and(|now| now.trim_start_matches("W/") == tag.trim_start_matches("W/")),
+            Some(("mtime", at)) => header(LAST_MODIFIED) == Some(at),
+            _ => false,
+        })
+    }
+
+    /// 带前提条件的 PUT。前提不成立时返回 [`Error::Conflict`]。
+    async fn put_if(&self, id: &str, data: &[u8], rev: Option<&str>) -> Result<Option<String>> {
         let mut req = self.http.put(self.url_for(id)).body(data.to_vec());
         if let Some(a) = self.auth_header() {
             req = req.header(AUTHORIZATION, a);
         }
-        if let Some(value) = expected {
-            if let Some(etag) = value.strip_prefix("etag:") {
-                req = req.header(IF_MATCH, etag);
-            } else if let Some(mtime) = value.strip_prefix("mtime:") {
-                req = req.header(IF_UNMODIFIED_SINCE, mtime);
-            }
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+        req = match rev.and_then(|r| r.split_once(':')) {
+            // 弱校验的 ETag 按协议不能用于 If-Match，发了必定 412
+            Some(("etag", tag)) if !tag.starts_with("W/") => req.header(IF_MATCH, tag),
+            Some(("mtime", at)) => req.header(IF_UNMODIFIED_SINCE, at),
+            _ => req,
+        };
+        let resp = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
         if resp.status() == StatusCode::PRECONDITION_FAILED {
             return Err(Error::Conflict);
         }
         if !resp.status().is_success() {
             return Err(Self::map_status(resp.status(), id));
         }
-        if let Some(v) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            return Ok(Some(format!("etag:{v}")));
-        }
-        if let Some(v) = resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-        {
-            return Ok(Some(format!("mtime:{v}")));
-        }
-        self.revision(id).await
+        // 只认这次响应自己带的版本号。再发一次 HEAD 去问的话，中间若有别的设备
+        // 写入，会把对方的版本当成我们的，下次同步就把它盖掉。没带就留空，
+        // 下次同步按内容核对
+        Ok(revision_of(resp.headers()))
     }
+
     /// 发一次 PROPFIND，原样返回服务端给的条目。`depth` 为 1 时含目录自身。
     async fn propfind(&self, id: &str, depth: u32) -> Result<Vec<Entry>> {
         let path = if id.is_empty() { "/" } else { id };
@@ -741,6 +739,14 @@ impl RemoteStore for WebDavStore {
             media_tab: None,
         })
     }
+}
+
+/// 响应里的版本标识：优先 ETag，没有就用 Last-Modified，都没有则为 `None`。
+fn revision_of(headers: &HeaderMap) -> Option<String> {
+    let text = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    text(ETAG)
+        .map(|v| format!("etag:{v}"))
+        .or_else(|| text(LAST_MODIFIED).map(|v| format!("mtime:{v}")))
 }
 
 /// 保留最后一个字节直到 EOF 已确认，既不全量缓冲，也不让过长流被 HTTP 截成成功。

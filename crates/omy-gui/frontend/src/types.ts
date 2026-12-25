@@ -300,3 +300,19 @@ export interface UploadOutcome {
   error?: string | null;
   permission_issue?: FeishuPermissionIssue;
 }
+
+/** 外部编辑里等用户决定保留哪一份的文件。 */
+export interface ExternalConflict {
+  id: string;
+  name: string;
+  place: string;
+}
+export type ExternalKeep = 'mine' | 'remote' | 'both';
+/** 一轮外部编辑同步的结果计数。 */
+export interface ExternalSyncSummary {
+  checked: number;
+  synced: number;
+  pending: number;
+  conflicts: number;
+  failed: number;
+}

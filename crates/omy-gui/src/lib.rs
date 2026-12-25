@@ -266,6 +266,8 @@ pub fn run() {
             storage::request_storage_access,
             external_edit::external_edit_open,
             external_edit::external_edit_sync_now,
+            external_edit::external_edit_conflicts,
+            external_edit::external_edit_resolve,
             plain::open_external,
             plain::list_file_associations,
             plain::clear_file_association,

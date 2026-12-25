@@ -1078,6 +1078,18 @@
     "warn_can_be_lost": "Replacing the machine, reinstalling the OS, clearing the TPM, erasing Touch ID or resetting biometrics makes it permanently unrecoverable. Keep remembering your password; this is not a backup.",
     "cancelled": "Cancelled"
   },
+  "xconflict": {
+    "title": "The remote file changed too",
+    "hint": "These files were also changed on the server while you were editing. Both versions still exist; choose which one to keep.",
+    "mine": "Use mine",
+    "remote": "Use the remote one",
+    "both": "Keep both",
+    "mine_hint": "Write your version to the server; the remote version is lost",
+    "remote_hint": "Discard the changes you made on this device",
+    "both_hint": "Leave the remote file alone and save yours next to it as a new file",
+    "later": "Decide later",
+    "failed": "That did not work. Both versions still exist"
+  },
   "search": {
     "local": "Filter loaded",
     "server": "Search whole chat",

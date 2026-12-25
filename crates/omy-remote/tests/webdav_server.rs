@@ -97,6 +97,15 @@ impl Server {
 ///
 /// `auth = Some((user, pass))` 时整个站点要求 Basic 认证。
 async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
+    spawn_server_with(root, auth, false).await
+}
+
+/// `ignore_conditions` 模拟不看 `If-Match` 的服务端：把条件头去掉再处理。
+async fn spawn_server_with(
+    root: PathBuf,
+    auth: Option<(&str, &str)>,
+    ignore_conditions: bool,
+) -> Server {
     let fs = LocalFs::new(&root, false, false, false);
     let handler = DavHandler::builder()
         .filesystem(fs)
@@ -123,7 +132,7 @@ async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
             let auth = auth.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |req: Request<Incoming>| {
+                let svc = service_fn(move |mut req: Request<Incoming>| {
                     let handler = handler.clone();
                     let records = Arc::clone(&records);
                     let auth = auth.clone();
@@ -155,6 +164,10 @@ async fn spawn_server(root: PathBuf, auth: Option<(&str, &str)>) -> Server {
                                     .expect("401 响应可构造");
                                 return Ok::<_, Infallible>(resp);
                             }
+                        }
+                        if ignore_conditions {
+                            req.headers_mut().remove(header::IF_MATCH);
+                            req.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
                         }
                         Ok(handler.handle(req).await)
                     }
@@ -574,45 +587,69 @@ async fn writable_roundtrip_and_readonly_refuses() {
 
     server.shutdown().await;
 }
-
-/// 外部编辑必须按打开时的远端版本条件覆盖；另一客户端先改过时，旧基线应返回
-/// Conflict，且不能把对方内容静默覆盖掉。
+/// 另一台设备改过的文件不能被覆盖，服务端支不支持 `If-Match` 都一样。
+///
+/// 不这样会怎样：只靠条件头的话，不看这个头的服务端（Go 官方 WebDAV 库就是）会
+/// 直接写入并返回成功，对方刚改的内容没了，两边都没有任何提示。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conditional_replace_detects_remote_conflict() {
-    let root = unique_dir("conditional_replace");
-    std::fs::write(root.join("note.txt"), b"base").expect("写初始文件");
-    let server = spawn_server(root.clone(), None).await;
-    let store = store_for(&server.base_url(), "", "", true);
+    for ignore_conditions in [false, true] {
+        let root = unique_dir(&format!("conditional_replace_{ignore_conditions}"));
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"base").expect("写初始文件");
+        let server = spawn_server_with(root.clone(), None, ignore_conditions).await;
+        let store = store_for(&server.base_url(), "", "", true);
+        let ours = |now: Option<&[u8]>| now == Some(b"base");
 
-    let (initial, baseline) = store
-        .read_with_revision("/note.txt")
-        .await
-        .expect("同时读取初始内容与版本");
-    assert_eq!(initial, b"base", "下载内容必须来自该版本响应");
-    let baseline = baseline.expect("测试服务器应提供 ETag 或 Last-Modified");
-    // Last-Modified 可能只有秒级精度；跨过一秒才能确保只提供时间戳的服务端也变更版本。
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    store
-        .replace_if_revision("/note.txt", b"other device", Some(&baseline))
-        .await
-        .expect("另一设备持有当前版本时应允许覆盖");
+        let (initial, baseline) = store.read_with_revision("/note.txt").await.expect("读初始版本");
+        assert_eq!(initial, b"base", "下载内容必须来自该版本响应");
+        let baseline = baseline.expect("测试服务器应提供 ETag 或 Last-Modified");
+        // Last-Modified 可能只有秒级精度；跨过一秒才能确保只提供时间戳的服务端也变更版本。
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        std::fs::write(&file, b"other device").expect("另一台设备改了它");
 
-    let err = store
-        .replace_if_revision("/note.txt", b"stale local edit", Some(&baseline))
-        .await
-        .expect_err("旧版本条件写必须失败");
-    assert!(
-        matches!(err, RemoteError::Conflict),
-        "应分类为远端冲突: {err:?}"
-    );
-    assert_eq!(
-        std::fs::read(root.join("note.txt")).expect("读冲突后的远端文件"),
-        b"other device",
-        "冲突时不能覆盖其他设备的版本"
-    );
+        for expected in [Some(baseline.as_str()), None] {
+            let err = store
+                .replace_if_unchanged("/note.txt", b"stale local edit", expected, ours)
+                .await
+                .expect_err("远端已被别处修改");
+            assert!(matches!(err, RemoteError::Conflict), "应分类为远端冲突: {err:?}");
+            assert_eq!(std::fs::read(&file).expect("读"), b"other device");
+        }
 
-    server.shutdown().await;
+        // 用户选了「用我的覆盖」之后才写，并且之后能凭新版本继续同步
+        let revision = store
+            .replace_if_unchanged("/note.txt", b"mine", Some(&baseline), |now| {
+                now == Some(b"other device")
+            })
+            .await
+            .expect("用户已经同意覆盖这一份");
+        assert_eq!(std::fs::read(&file).expect("读"), b"mine");
+        store
+            .replace_if_unchanged("/note.txt", b"mine again", revision.as_deref(), |now| {
+                now == Some(b"mine")
+            })
+            .await
+            .expect("没人动过就直接写");
+
+        // 上次其实传成功了、只是没来得及记下版本：内容一致就不算冲突
+        store
+            .replace_if_unchanged("/note.txt", b"mine again", Some(&baseline), |_| false)
+            .await
+            .expect("内容已经是要传的那份");
+
+        // 远端文件被删掉也要问，不能悄悄把它重新建出来
+        std::fs::remove_file(&file).expect("别处删掉了它");
+        let err = store
+            .replace_if_unchanged("/note.txt", b"x", revision.as_deref(), ours)
+            .await
+            .expect_err("文件不见了");
+        assert!(matches!(err, RemoteError::Conflict), "{err:?}");
+        assert!(!file.exists());
+        server.shutdown().await;
+    }
 }
+
 /// Basic 认证：错误密码要被分类成 `Unauthorized`（界面据此弹重新登录，
 /// 而不是笼统报「操作失败」）；正确密码正常工作。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

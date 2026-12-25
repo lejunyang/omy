@@ -64,7 +64,9 @@ Inline preview uses `omystream://` and does not write plaintext to disk, but thi
 
 An editable file is not uploaded on every `FileObserver` event. The observer only marks it as potentially changed; omy checks immediately when it returns to the foreground and batches synchronization every 30 seconds while the process remains alive. If Android kills omy, the edit session, remote revision baseline, and local content fingerprint remain persisted; the next launch checks them again and resumes pending work.
 
-Synchronization never overwrites blindly. omy records the server ETag when the file is opened, falling back to Last-Modified when no ETag is available; if neither exists, "Open for editing" is refused. Uploads are conditional. If another device changed the remote file, omy keeps the local edit and reports a conflict instead of silently replacing the remote version.
+Synchronization never overwrites blindly. omy records the server ETag when the file is opened, falling back to Last-Modified when no ETag is available; if neither exists, "Open for editing" is refused. Before uploading, omy checks the remote version again and then writes conditionally, so a server without `If-Match` support does not cause someone else's change to be overwritten (only the very short moment between the check and the write remains unprotected).
+
+If another device changed or deleted the remote file, omy asks which version to keep when you return to it: **Use mine**, **Use the remote one** (discard the local changes), or **Keep both** (yours is saved as `name-conflict-time.ext`). Until you choose, both versions still exist and you can decide later.
 
 For a `.omy` file, the third-party app receives a decrypted single-file working copy. Synchronization re-encrypts it while preserving the original file UUID, all password slots, device-key slots, recovery-code slots, and format parameters. Encrypted directory containers cannot be edited externally. To cover the window where an upload succeeds but Android kills the process before state is committed, the pending ciphertext is persisted as a transaction file and the exact same bytes are reused after restart.
 
