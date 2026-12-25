@@ -852,6 +852,7 @@
     "connecting": "Connecting…",
     "empty_dir": "This folder is empty",
     "add_failed": "Connection failed",
+    "url_clear": "Your username, password and unencrypted files will cross the network in plain text. Use https:// unless you only connect over a trusted local network",
     "url_scheme": "The URL must start with http:// or https://",
     "add_short": "Add",
     "empty_hint": "Connect a WebDAV NAS or cloud drive to browse and play encrypted files in place.",

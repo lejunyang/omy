@@ -512,6 +512,14 @@ fn add_webdav(ctx: &Ctx, a: &AddWebdavArgs) -> Result<()> {
         ..Default::default()
     };
 
+    // 这时连接还没建立，用户来得及中断
+    if wcfg.sends_in_clear() {
+        ctx.out.warn(
+            "这个地址用的是 http://，用户名、密码和未加密的文件会以明文在网络上传输。\
+             除非只在可信的局域网里用，否则请改用 https://",
+        );
+    }
+
     // 先构造客户端：URL 非法在这里就报错，而不是写进配置后第一次浏览才炸。
     let store = WebDavStore::new(wcfg).map_err(|e| anyhow!("WebDAV 地址无效: {e}"))?;
     // 顺手探活：列一次根目录，URL/凭据错了立刻告诉用户，而不是默默存个连不上的位置。

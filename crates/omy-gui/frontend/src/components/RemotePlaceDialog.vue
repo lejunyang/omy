@@ -45,6 +45,13 @@ const urlProblem = computed(() => {
   return '';
 });
 
+/** 密码会以明文经过网络。判断规则与 omy-remote 的 `sends_in_clear` 相同，两边要一起改。 */
+const sendsInClear = computed(
+  () =>
+    /^http:\/\//i.test(url.value.trim()) &&
+    !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])([:/]|$)/i.test(url.value.trim()),
+);
+
 const canSubmit = computed(
   () => !busy.value && name.value.trim() && !urlProblem.value,
 );
@@ -93,6 +100,7 @@ async function submit() {
           @keydown.enter="submit"
         />
         <span v-if="urlProblem === 'scheme'" class="warn">{{ i18n.t('rplace.url_scheme') }}</span>
+        <span v-else-if="sendsInClear" class="warn">{{ i18n.t('rplace.url_clear') }}</span>
       </label>
 
       <label class="f">

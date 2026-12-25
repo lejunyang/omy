@@ -116,6 +116,20 @@ impl Default for WebDavConfig {
     }
 }
 
+impl WebDavConfig {
+    /// 密码与未加密的文件会不会以明文经过网络。
+    ///
+    /// 本机地址不算：数据不出这台电脑，挂载网盘的本地工具多半就是这种地址。
+    #[must_use]
+    pub fn sends_in_clear(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else { return false };
+        let host = url.host_str().unwrap_or_default();
+        let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        let local = host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback());
+        url.scheme() == "http" && !local
+    }
+}
+
 /// 内容发完之后等服务端答复的最长时间。
 ///
 /// 聚合盘要先把收到的文件转存到后面的网盘才答复，几个 GB 要好几分钟，
@@ -1096,6 +1110,19 @@ mod tests {
     use super::*;
 
     /// 不这样会怎样：错误文本里的 expected_code=401 会覆盖真实的 503。
+    /// 不这样会怎样：密码在公共 Wi-Fi 上被人看到，而用户从没被提醒过。
+    #[test]
+    fn only_plain_http_to_other_machines_counts_as_clear() {
+        let clear = |url: &str| {
+            WebDavConfig { base_url: url.to_owned(), ..WebDavConfig::default() }.sends_in_clear()
+        };
+        assert!(clear("http://192.168.1.5:5244/dav/"));
+        assert!(clear("HTTP://nas.example.com/dav"));
+        for ok in ["https://nas.example.com/dav", "http://127.0.0.1:5244/dav", "http://localhost/", "http://[::1]:80/"] {
+            assert!(!clear(ok), "{ok}");
+        }
+    }
+
     #[test]
     fn dav_status_uses_response_code_instead_of_matching_text() {
         let error = reqwest_dav::Error::Decode(reqwest_dav::DecodeError::StatusMismatched(

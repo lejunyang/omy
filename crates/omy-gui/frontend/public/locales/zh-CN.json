@@ -852,6 +852,7 @@
     "connecting": "正在连接…",
     "empty_dir": "这个目录是空的",
     "add_failed": "连接失败",
+    "url_clear": "用户名、密码和未加密的文件会以明文在网络上传输。除非只在可信的局域网里用，否则请改用 https://",
     "url_scheme": "地址需要以 http:// 或 https:// 开头",
     "add_short": "添加",
     "empty_hint": "连接支持 WebDAV 的 NAS 或网盘，在线浏览、播放其中的加密文件。",
