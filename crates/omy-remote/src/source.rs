@@ -392,6 +392,12 @@ impl<S: RemoteStore> RemoteSource<S> {
         }
     }
 
+    /// 整个文件都缓存下来还要多少字节。
+    #[must_use]
+    pub fn missing_bytes(&self) -> u64 {
+        self.payload_len.saturating_sub(self.cache_stat().cached_bytes)
+    }
+
     /// 把整个文件的密文块都取到本地缓存。
     ///
     /// 「转为永久」之前必须先做这一步：[`RemoteSource::pin`] 只搬运**已经在

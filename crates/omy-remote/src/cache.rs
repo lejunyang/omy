@@ -440,6 +440,35 @@ impl BlockCache {
         }
     }
 
+    /// 给接下来要写的 `bytes` 腾地方，只淘汰 `before` 之前用过的块。
+    ///
+    /// 腾不出来就一个都不删并返回 `false`。批量缓存靠它守住上限：下载时不管上限的话
+    /// 会写满磁盘；边下边淘汰的话，后面的把前面刚下好的挤掉，流量白花，最后显示
+    /// 全部成功，真正留下的只有最后几个。
+    #[must_use]
+    pub fn make_room(&self, bytes: u64, before: std::time::SystemTime) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        let mut files = walk(&self.root);
+        let total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+        let mut need = total.saturating_add(bytes).saturating_sub(self.limit);
+        files.retain(|(_, _, used)| *used < before);
+        if files.iter().map(|(_, size, _)| *size).sum::<u64>() < need {
+            return false;
+        }
+        files.sort_by_key(|(_, _, used)| *used);
+        for (path, size, _) in files {
+            if need == 0 {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                need = need.saturating_sub(size);
+            }
+        }
+        need == 0
+    }
+
     /// 清空全部缓存块。
     ///
     /// 只删除根目录下的缓存条目（两级哈希子目录与块文件），**保留根目录
@@ -868,6 +897,31 @@ mod tests {
             "淘汰后必须回落到上限内，实际 {}",
             c.used()
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 腾地方只动旧的；这一批自己下的不能动，腾不出来就一个都不删。
+    ///
+    /// 不这样会怎样：「全部缓存」会写满磁盘，或者后下的把先下的挤掉，白下一遍。
+    #[test]
+    fn make_room_only_drops_what_is_older_than_the_batch() {
+        let d = tmp("room");
+        let c = BlockCache::new(&d, 4096).expect("建缓存");
+        let chunk: Vec<u8> = (0..1024u32).map(|i| (i % 241) as u8).collect();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(30));
+        for i in 0..3 {
+            c.put("nas", "/old", i, &chunk);
+        }
+        pause();
+        let batch = std::time::SystemTime::now();
+        pause();
+        c.put("nas", "/new", 0, &chunk);
+
+        assert!(!c.make_room(3500, batch), "删光旧的也不够");
+        assert_eq!(c.used(), 4096, "不够就一个都不该删");
+        assert!(c.make_room(2048, batch));
+        assert_eq!(c.used(), 2048);
+        assert!(c.get("nas", "/new", 0).is_some(), "这一批自己下的要留着");
         std::fs::remove_dir_all(&d).ok();
     }
 

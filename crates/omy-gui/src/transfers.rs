@@ -87,7 +87,7 @@ pub fn code_retryable(code: &str) -> bool {
     !matches!(
         code,
         // 空间不足：重试前得先腾地方，点重试只会立刻再满
-        "remote_disk_full"
+        "remote_disk_full" | "remote_cache_full"
         // 认证 / 权限：session 失效或没权限，重试改变不了
         | "remote_unauthorized"
         | "remote_forbidden"
