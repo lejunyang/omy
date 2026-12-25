@@ -217,14 +217,24 @@ pub fn read_slot_directory(
         reason: "managed sidecar truncated before slot directory",
     })?;
     let key = dk.slotdir_key(vault_salt);
-    // 用 ZERO_NONCE：这个密钥只加密这一条消息，且 DK 每棵树各不相同
     let plain = cipher
         .decrypt(&key, &ZERO_NONCE, ct, &[])?
+        .or_else(|| crate::crypto::open_rewritable(&key, ct))
         .ok_or(Error::MalformedTlv {
             tlv_type: 0,
             reason: "slot directory failed authentication",
         })?;
     crate::slotdir::SlotDirectory::decode(&plain)
+}
+
+/// 边车里的槽位目录是新树的第一份，还是改写。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirWrite {
+    /// DK 是刚生成的，全树各份内容相同，零 nonce 只用来加密这一份内容。
+    /// 保持原来的写法，旧版本也能管理新加密的文件夹。
+    First,
+    /// DK 早就在用了，见 [`crate::crypto::seal_rewritable`]。
+    Again,
 }
 
 /// 把槽位目录加密后追加到边车末尾。
@@ -234,9 +244,13 @@ fn append_slot_directory(
     dk: &DirKey,
     vault_salt: &[u8; 16],
     cipher: CipherId,
+    write: DirWrite,
 ) -> Result<Vec<u8>> {
     let key = dk.slotdir_key(vault_salt);
-    let ct = cipher.encrypt(&key, &ZERO_NONCE, &dir.encode(), &[])?;
+    let ct = match write {
+        DirWrite::First => cipher.encrypt(&key, &ZERO_NONCE, &dir.encode(), &[])?,
+        DirWrite::Again => crate::crypto::seal_rewritable(&key, &dir.encode())?,
+    };
     let mut out = base;
     // flags 位要在明文里置上，否则读取侧不会去找目录
     if let Some(f) = out.get_mut(9) {
@@ -312,7 +326,9 @@ fn build_sidecar_base(keks: &[Kek], dk: &DirKey, vault_salt: &[u8; 16], nonce: &
 ///
 /// `keks[i]` 占第 `i` 个槽，`dir` 必须与之对应——目录说 slot 2 是恢复码，
 /// 那么 `keks[2]` 就得真是那把恢复码派生出来的 KEK。对不上的话用户会
-///照着目录去删错东西。
+/// 照着目录去删错东西。
+///
+/// `dk` 可以是已经在用的：改密码时重建边车走这里。
 ///
 /// # Errors
 ///
@@ -326,7 +342,7 @@ pub fn build_sidecar_managed(
     cipher: CipherId,
 ) -> Result<Vec<u8>> {
     let base = build_sidecar(keks, dk, vault_salt, nonce, cipher)?;
-    append_slot_directory(base, dir, dk, vault_salt, cipher)
+    append_slot_directory(base, dir, dk, vault_salt, cipher, DirWrite::Again)
 }
 
 /// 按方案逐槽改写边车。方案与文件的 slot 区同一套，见
@@ -416,7 +432,7 @@ pub fn rewrite_sidecar(
     w.random(SIDECAR_SLOT_AREA.saturating_sub(written.saturating_mul(WRAP_LEN)));
 
     match dir {
-        Some(d) => append_slot_directory(w.into_vec(), d, dk, vault_salt, cipher),
+        Some(d) => append_slot_directory(w.into_vec(), d, dk, vault_salt, cipher, DirWrite::Again),
         None => Ok(w.into_vec()),
     }
 }
@@ -625,21 +641,22 @@ fn attach_public_access(mut base: Vec<u8>, dk: &DirKey, params: SidecarParams, k
 }
 
 /// 构建支持公钥的树边车。没有公钥时仍走原 v1 构造，保持旧字节格式。
+///
+/// 只用于新加密的树，`dk` 必须是刚生成的。
 #[allow(clippy::too_many_arguments)]
 pub fn build_sidecar_with_public_keys(
     keks: &[Kek], dk: &DirKey, vault_salt: &[u8; 16], nonce: &[u8; NONCE_LEN], cipher: CipherId,
     argon2: crate::crypto::Argon2Params, directory: Option<&crate::slotdir::SlotDirectory>, keys: &[crate::asymmetric::PublicKey],
 ) -> Result<Vec<u8>> {
     crate::asymmetric::validate_public_keys(keys)?;
-    if keys.is_empty() {
-        return match directory {
-            Some(dir) => build_sidecar_managed(keks, dir, dk, vault_salt, nonce, cipher),
-            None => build_sidecar(keks, dk, vault_salt, nonce, cipher),
-        };
-    }
     // 公钥已能打开 DK，允许对称槽全随机；不会把私钥放进密码槽。
-    let mut base = build_sidecar_base(keks, dk, vault_salt, nonce, cipher)?;
-    if let Some(dir) = directory { base = append_slot_directory(base, dir, dk, vault_salt, cipher)?; }
+    let mut base = if keys.is_empty() {
+        build_sidecar(keks, dk, vault_salt, nonce, cipher)?
+    } else {
+        build_sidecar_base(keks, dk, vault_salt, nonce, cipher)?
+    };
+    if let Some(dir) = directory { base = append_slot_directory(base, dir, dk, vault_salt, cipher, DirWrite::First)?; }
+    if keys.is_empty() { return Ok(base); }
     attach_public_access(base, dk, SidecarParams { context: crate::util::random_16(), vault_salt: *vault_salt, cipher, argon2 }, keys)
 }
 
@@ -1032,6 +1049,34 @@ mod tests {
             open_sidecar(&out, &[mate], &salt, CipherId::ChaCha20Poly1305).is_err(),
             "被踢掉的协作者必须再也解不开"
         );
+
+        // 不这样会怎样：同一把密钥、同一个 nonce 加密了两份目录，手里有新旧两份
+        // 边车的人不用密码就能算出哪个槽变了
+        let xor = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x ^ y).collect::<Vec<u8>>();
+        let sealed = xor(blob.get(SIDECAR_LEN..).unwrap(), out.get(SIDECAR_LEN..).unwrap());
+        let plain = xor(&dir.encode(), &after.encode());
+        assert!(!sealed.windows(plain.len()).any(|w| w == plain));
+        assert_eq!(
+            read_slot_directory(&out, &dk, &salt, CipherId::ChaCha20Poly1305).unwrap().encode(),
+            after.encode()
+        );
+    }
+
+    #[test]
+    fn a_new_tree_keeps_the_directory_format_older_versions_read() {
+        let (salt, dk) = ([9u8; 16], DirKey::generate());
+        let dir = crate::slotdir::SlotDirectory::new();
+        let argon2 = Argon2Params { m_kib: 8, t: 1, p: 1 };
+        let blob = build_sidecar_with_public_keys(
+            &[kek("owner", &salt)], &dk, &salt, &nonce_of(6), CipherId::ChaCha20Poly1305, argon2, Some(&dir), &[],
+        )
+        .unwrap();
+        // 不这样会怎样：电脑上先升级，新加密的文件夹在还没升级的手机上就管理不了密码。
+        let key = dk.slotdir_key(&salt);
+        let old = CipherId::ChaCha20Poly1305
+            .decrypt(&key, &ZERO_NONCE, blob.get(SIDECAR_LEN..).unwrap(), &[])
+            .unwrap();
+        assert_eq!(old, Some(dir.encode()));
     }
 
     #[test]

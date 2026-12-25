@@ -358,7 +358,22 @@ nonce = 0x000000000000000000000000
 value = AEAD_encrypt(key, nonce, plaintext, aad=none)
 ```
 
-每种 TLV 类型使用独立派生密钥，零 nonce 安全（密钥唯一）。
+每种 TLV 类型使用独立派生密钥，零 nonce 安全（密钥唯一）——前提是**只加密一次**。
+
+`SLOT_DIRECTORY` 是例外：增删密码时 FEK 不变而内容变了，再用零 nonce 就是同一把
+密钥流加密两份内容，拿到新旧两个版本的人异或一下就知道哪个槽变了。文件头长度又
+是写死的，放不下新 nonce，所以**改写**时换成 SIV 构造，长度与上面相同：
+
+```
+K     = HKDF-SHA256(FEK, salt="", info="omy/v1/tlv" || u16le(tlv_type))
+K1    = HKDF-SHA256(K, salt="", info="omy/v1/rewritable-mac")
+tag   = HMAC-SHA256(K1, plaintext)[..16]
+value = tag || plaintext XOR HKDF-SHA256(K, salt=tag, info="omy/v1/rewritable-stream")
+```
+
+读取时先按零 nonce 的 AEAD 解，认证不过再按 SIV 解。新文件的第一份仍是前一种写法。
+只认前一种的旧版本照常能打开文件，但看不了、也改不了这个文件的密码清单，会报错，
+不会写坏。
 
 ### 4.4 已分配类型
 
@@ -672,6 +687,14 @@ mac     = HMAC-SHA256(mac_key, fixed_header || slot_area || tlv_blob)
 
 salt 用 `vault_salt` 而非目录路径：路径会变（改名、移动），用它做 salt
 会让目录一改名边车就失效。
+
+可管理模式在末尾追加 40 字节加密的槽位目录，密钥 `HKDF(DK, salt=vault_salt)`。新树
+用零 nonce，改写时用 §4.3 的 SIV 构造，理由相同。
+
+> **已知限制**：包裹密钥只由 `(KEK, vault_salt)` 决定，而同一个库里的多棵树共用
+> `vault_salt`。同一个密码能打开的两棵树，那个槽就是同一把密钥、零 nonce 包了两个
+> 不同的 DK。能打开其中一棵的协作者可以由此推出另一棵的 DK，看到它的目录名；文件
+> 名和内容不受影响。改掉它要换包裹格式，旧版本会打不开新加密文件夹的目录名。
 
 ### 与 slot 区相同的两条可否认性规则
 

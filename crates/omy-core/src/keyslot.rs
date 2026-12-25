@@ -681,21 +681,18 @@ fn write_managed(
     //
     // 直接替换密文段而不是重建整个 TLV 区：后者会重排条目顺序、改变
     // 长度，而本操作的可验证性质是「文件长度不变」。槽位目录定长 24
-    // 字节，同一 AEAD 下密文长度也固定，所以就地替换是安全的
+    // 字节，两种封法的密文也一样长，所以就地替换是安全的
     let tlv_end = TLV_AREA_OFFSET.saturating_add(header.tlv_len as usize);
     let tlv_blob = data.get(TLV_AREA_OFFSET..tlv_end).ok_or(Error::Truncated {
         context: "tlv area",
         need: tlv_end,
         got: data.len(),
     })?;
-    let new_value = crate::tlv::encrypt_entry(
+    let new_value = crate::tlv::reseal_value(
         crate::tlv::types::SLOT_DIRECTORY,
-        crate::tlv::tlv_flags::CRITICAL,
         &new_directory.encode(),
         opened.fek(),
-        header.cipher_id,
-    )?
-    .value;
+    )?;
     let new_tlv = replace_tlv_value(tlv_blob, crate::tlv::types::SLOT_DIRECTORY, &new_value)?;
 
     write_plans(data, opened, header, plans, Some(new_tlv))

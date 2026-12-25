@@ -275,6 +275,8 @@ impl TlvSet {
         let key = fek.derive_tlv_key(tlv_type);
         cipher
             .decrypt(&key, &ZERO_NONCE, &e.value, &[])?
+            // 改写过的条目是另一种封法，见 [`reseal_value`]
+            .or_else(|| crate::crypto::open_rewritable(&key, &e.value))
             .ok_or(Error::MalformedTlv { tlv_type, reason: "AEAD authentication failed" })
     }
 }
@@ -294,6 +296,18 @@ pub fn encrypt_entry(
     let key = fek.derive_tlv_key(tlv_type);
     let ct = cipher.encrypt(&key, &ZERO_NONCE, plaintext, &[])?;
     Ok(TlvEntry::new(tlv_type, extra_flags | tlv_flags::ENCRYPTED, ct))
+}
+
+/// 改写一个已有的加密条目时用的密文，长度与 [`encrypt_entry`] 的一样。
+///
+/// [`encrypt_entry`] 只能用于新文件：那时 FEK 是新的，每个条目只加密一次。改写时
+/// FEK 不变，再用一次就是同一把密钥、同一个 nonce 加密两份内容。
+///
+/// # Errors
+///
+/// 内容过长时返回。
+pub fn reseal_value(tlv_type: u16, plaintext: &[u8], fek: &Fek) -> Result<Vec<u8>> {
+    crate::crypto::seal_rewritable(&fek.derive_tlv_key(tlv_type), plaintext)
 }
 
 /// 按 64 字节桶填充文件名（规范 §4.5）。

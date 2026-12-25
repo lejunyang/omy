@@ -267,6 +267,10 @@ Without public keys the sidecar is 408 B (448 B in manageable mode); with public
 When you change the password, every file and every `.omy-keys` in the folder drops only the
 old password you typed. The recovery code, device keys and other people's passwords keep working.
 
+::: tip Mixing old and new versions
+Once a newer version has added or removed a password on a "manageable" file or folder, an older version can still open it but cannot list or change its passwords, and reports an error. Updating omy on that device fixes this.
+:::
+
 ::: warning "Manageable" folders whose password was changed with an older version
 Older versions lost the recovery code when changing the password of such a folder: it no
 longer opens the folder names and is reported as wrong. If you have changed the password
