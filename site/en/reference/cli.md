@@ -418,7 +418,7 @@ Unless you pass `--anonymous`, the password is **required** (interactive hidden 
 | `--password-stdin` / `--password-file <PATH>` / `--password-env <VAR>` | Source of the new password |
 | `--anonymous` | Switch to anonymous access and delete the saved password |
 
-Without a password option the current password is kept. If `--url` points to another server you must supply the password as well, otherwise it fails: the old password is never sent to the new server. Before changing anything it lists the root with the new settings, and changes nothing if that fails.
+Without a password option the current password is kept. If `--url` points to another server you must supply the password as well, otherwise it fails: the old password is never sent to the new server. When the address, username, password or vendor changes, it first lists the root with the new settings and changes nothing if that fails; changing only the name or write access works offline.
 
 ### Browsing and file operations
 

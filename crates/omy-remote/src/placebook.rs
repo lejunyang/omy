@@ -155,7 +155,7 @@ pub fn saved_to_webdav(sp: &SavedPlace, key: Option<&ProtectKey>) -> Option<(Web
 }
 
 /// 对一个 WebDAV 位置的修改，没给的项保持原样。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WebdavEdit {
     pub name: Option<String>,
     pub url: Option<String>,
@@ -219,6 +219,16 @@ pub fn edit_webdav(
         vendor: parse_vendor(&sp.vendor),
         ..WebDavConfig::default()
     })
+}
+
+/// 改动会不会影响能不能连上。会的话要先连一次再保存：把密码打错一个字存进去，
+/// 原来能用的那份就没了。只改名字、读写权限时不用连，离线也能改。
+#[must_use]
+pub fn connection_changed(before: &SavedPlace, after: &SavedPlace) -> bool {
+    before.url != after.url
+        || before.username != after.username
+        || before.vendor != after.vendor
+        || before.secret != after.secret
 }
 
 /// 从持久化位置导出跨机器稳定的远程身份。
@@ -343,6 +353,8 @@ mod tests {
         let rename = WebdavEdit { name: Some(String::from("家")), ..WebdavEdit::default() };
         edit_webdav(&mut sp, rename, None).expect("改名不需要密码");
         assert_eq!((sp.name.as_str(), &sp.secret), ("家", &sealed));
+        // 不这样会怎样：NAS 关着的时候连个名字都改不了
+        assert!(!connection_changed(&webdav_to_saved("p1", "NAS", &cfg(true), None), &SavedPlace { secret: None, ..sp.clone() }));
 
         let url = |u: &str| WebdavEdit { url: Some(String::from(u)), ..WebdavEdit::default() };
         let same = edit_webdav(&mut sp, url("https://dav.example.com/other"), Some(&key));
@@ -356,6 +368,7 @@ mod tests {
 
         let fresh = WebdavEdit { password: Some(String::from("new")), ..url("https://b.example/") };
         assert_eq!(edit_webdav(&mut sp, fresh, Some(&key)).expect("给了新密码").password, "new");
+        assert!(connection_changed(&before, &SavedPlace { url: before.url.clone(), ..sp.clone() }), "只换密码也要先连一次");
         assert_eq!(open_password(Some(&key), &sp), (String::from("new"), false));
     }
 

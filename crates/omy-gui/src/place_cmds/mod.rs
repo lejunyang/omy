@@ -76,7 +76,7 @@ pub struct RemoteEntry {
 /// 它也是 `Unsupported`，落到通用的 `remote_unsupported` 上，用户看到的是
 /// 「该位置不支持此操作」——既不说是哪个操作，也不说能怎么办，是个死胡同。
 /// 而这件事对用户其实有明确的下一步（改用官方客户端下载），值得一句自己的话。
-fn to_cmd_err(e: &RemoteError) -> CmdError {
+pub(crate) fn to_cmd_err(e: &RemoteError) -> CmdError {
     if let Some(e) = crate::feishu_cmds::permission_error(e) { return e; }
     let code = match e {
         RemoteError::Uncertain(_) => "feishu_uncertain",
@@ -108,13 +108,13 @@ const CDN_REDIRECT: &str = omy_remote::telegram::store::CDN_REDIRECT;
 /// 理由同 [`CDN_REDIRECT`]：两边各写一份字面量会在改动一侧时静默失效。
 const BROADCAST_NO_MESSAGES: &str = omy_remote::telegram::store::BROADCAST_NO_MESSAGES;
 
-/// 添加一个 WebDAV 位置。
+/// 添加一个 WebDAV 位置。先列一次根目录，连不上就不加，与命令行一致。
 ///
 /// # Errors
 ///
-/// URL 非法或客户端构造失败时返回。
+/// URL 非法、连不上或账号密码不对时返回。
 #[tauri::command]
-pub fn remote_place_add(
+pub async fn remote_place_add(
     reg: tauri::State<'_, Arc<PlaceRegistry>>,
     name: String,
     url: String,
@@ -131,6 +131,9 @@ pub fn remote_place_add(
         writable,
         ..WebDavConfig::default()
     };
+    // 不这样会怎样：地址或密码打错也显示添加成功，点进去才报网络错误，用户会以为
+    // 是服务器的问题
+    probe(&omy_remote::webdav::WebDavStore::new(cfg.clone()).map_err(|e| to_cmd_err(&e))?).await?;
     let id = reg.add_webdav(name, cfg).map_err(|e| to_cmd_err(&e))?;
     crate::applog::info("place", &format!("新增 WebDAV 位置 id={id}"));
     // 立刻落盘：用户加完位置就可能直接关掉应用，等到退出再存会丢。
@@ -141,6 +144,11 @@ pub fn remote_place_add(
         eprintln!("[omy] 远程位置未能保存：{e}");
     }
     Ok(id)
+}
+
+/// 列一次根目录，确认连得上、账号密码也对。
+async fn probe(store: &omy_remote::webdav::WebDavStore) -> CmdResult<()> {
+    store.list("").await.map(|_| ()).map_err(|e| to_cmd_err(&e))
 }
 
 /// 编辑框要预填的内容。不含密码，只说有没有。
@@ -182,10 +190,10 @@ pub fn remote_place_form(reg: tauri::State<'_, Arc<PlaceRegistry>>, id: String) 
 ///
 /// # Errors
 ///
-/// 见 [`PlaceRegistry::edit_webdav`]。
+/// 见 [`PlaceRegistry::edit_webdav`]；改了连接设置而连不上时也返回，这时什么都不改。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn remote_place_edit(
+pub async fn remote_place_edit(
     reg: tauri::State<'_, Arc<PlaceRegistry>>,
     id: String,
     name: String,
@@ -195,14 +203,18 @@ pub fn remote_place_edit(
     vendor: String,
     writable: bool,
 ) -> CmdResult<()> {
-    reg.edit_webdav(&id, omy_remote::placebook::WebdavEdit {
+    let edit = omy_remote::placebook::WebdavEdit {
         name: Some(name),
         url: Some(url),
         username: Some(username),
         password,
         vendor: Some(vendor),
         writable: Some(writable),
-    })?;
+    };
+    if let Some(store) = PlaceRegistry::webdav_edit_to_probe(&id, edit.clone())? {
+        probe(&store).await?;
+    }
+    reg.edit_webdav(&id, edit)?;
     crate::applog::info("place", &format!("修改 WebDAV 位置 id={id}"));
     Ok(())
 }

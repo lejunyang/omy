@@ -589,6 +589,33 @@ impl PlaceRegistry {
         self.unopened.lock().is_ok_and(|s| s.contains(id))
     }
 
+    fn apply_webdav_edit(
+        sp: &mut omy_config::SavedPlace,
+        edit: omy_remote::placebook::WebdavEdit,
+        key: Option<&omy_secret::ProtectKey>,
+    ) -> crate::commands::CmdResult<WebDavStore> {
+        use crate::commands::CmdError;
+        use omy_remote::placebook::EditError;
+        let cfg = omy_remote::placebook::edit_webdav(sp, edit, key).map_err(|e| CmdError::code(match e {
+            EditError::NotWebdav => "remote_unsupported",
+            EditError::PasswordNeeded => "remote_password_needed",
+        }))?;
+        WebDavStore::new(cfg).map_err(|e| crate::place_cmds::to_cmd_err(&e))
+    }
+
+    /// 这次修改要不要先连一次。要的话返回按新设置建好的客户端，配置不动。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::edit_webdav`]。
+    pub fn webdav_edit_to_probe(id: &str, edit: omy_remote::placebook::WebdavEdit) -> crate::commands::CmdResult<Option<WebDavStore>> {
+        let saved = omy_config::Config::load().unwrap_or_default().remote.places;
+        let before = saved.into_iter().find(|p| p.id == id).ok_or_else(|| crate::commands::CmdError::code("remote_no_such_place"))?;
+        let mut after = before.clone();
+        let store = Self::apply_webdav_edit(&mut after, edit, Self::protect_key().as_ref())?;
+        Ok(omy_remote::placebook::connection_changed(&before, &after).then_some(store))
+    }
+
     /// 修改一个 WebDAV 位置并落盘。规则在 [`omy_remote::placebook::edit_webdav`]，
     /// 命令行用的是同一份。
     ///
@@ -598,7 +625,6 @@ impl PlaceRegistry {
     /// 这时位置保持原样。
     pub fn edit_webdav(&self, id: &str, edit: omy_remote::placebook::WebdavEdit) -> crate::commands::CmdResult<()> {
         use crate::commands::CmdError;
-        use omy_remote::placebook::EditError;
         let key = Self::protect_key();
         let mut edit = Some(edit);
         let mut outcome = Err(CmdError::code("remote_no_such_place"));
@@ -608,12 +634,7 @@ impl PlaceRegistry {
             };
             let mut next = sp.clone();
             let new_password = edit.as_ref().is_some_and(|e| e.password.is_some());
-            outcome = omy_remote::placebook::edit_webdav(&mut next, edit.take().unwrap_or_default(), key.as_ref())
-                .map_err(|e| CmdError::code(match e {
-                    EditError::NotWebdav => "remote_unsupported",
-                    EditError::PasswordNeeded => "remote_password_needed",
-                }))
-                .and_then(|cfg| WebDavStore::new(cfg).map_err(|_| CmdError::code("remote_failed")));
+            outcome = Self::apply_webdav_edit(&mut next, edit.take().unwrap_or_default(), key.as_ref());
             if outcome.is_ok() {
                 *sp = next;
                 if new_password && let Ok(mut unopened) = self.unopened.lock() {

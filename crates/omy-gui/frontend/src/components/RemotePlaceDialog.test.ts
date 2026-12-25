@@ -63,5 +63,9 @@ describe('编辑 WebDAV 位置', () => {
     await save(w);
     expect(w.find('.err').text()).toBe('remote_password_needed');
     expect(w.emitted('edited')).toBeUndefined();
+    h.edit.mockRejectedValue({ code: 'remote_unauthorized' });
+    await save(w);
+    // 不这样会怎样：密码打错却提示「登录已失效，请重新连接」，没有地方可以重连
+    expect(w.find('.err').text()).toBe('rplace.bad_login');
   });
 });

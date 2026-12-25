@@ -109,8 +109,10 @@ async function submit() {
     password.value = '';
     emit('added', id);
   } catch (e) {
+    const code = api.errCode(e);
     const fallback = i18n.t(props.placeId ? 'rplace.edit_failed' : 'rplace.add_failed');
-    error.value = i18n.te(api.errCode(e), fallback);
+    // 通用文案是「登录已失效，请重新连接」，而这里是刚填的账号密码不对
+    error.value = code === 'remote_unauthorized' ? i18n.t('rplace.bad_login') : i18n.te(code, fallback);
   } finally {
     busy.value = false;
   }

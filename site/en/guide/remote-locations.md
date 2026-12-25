@@ -27,7 +27,7 @@ At the bottom of the sidebar's **Remote locations** section, click **New remote 
 
 The app runs a read-only probe first: the location is added only if it can connect and list the directory. If the account lacks write permission, it is automatically marked **read-only**.
 
-To change the address, account, password or write access later, right-click the location in the sidebar and choose **Edit…**; on a phone, tap **More** in the location list. Leave the password blank to keep the current one. If you switch to another server you must type the password again: the old one is never sent to the new server.
+To change the address, account, password or write access later, right-click the location in the sidebar and choose **Edit…**; on a phone, tap **More** in the location list. Leave the password blank to keep the current one. If you switch to another server you must type the password again: the old one is never sent to the new server. Changes to the address, account or password are tested first and not saved if the connection fails; renaming works offline.
 
 ## Browse, recognize, and stream
 

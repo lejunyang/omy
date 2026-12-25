@@ -829,6 +829,7 @@
   "rplace": {
     "edit": "编辑…",
     "edit_title": "编辑 WebDAV 位置",
+    "bad_login": "服务器不接受这个账号或密码",
     "edit_failed": "保存失败",
     "edited": "已保存",
     "password_keep": "留空则沿用原来的密码",

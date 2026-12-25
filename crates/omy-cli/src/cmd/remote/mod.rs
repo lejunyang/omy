@@ -640,14 +640,17 @@ fn edit_webdav(ctx: &Ctx, a: &EditWebdavArgs) -> Result<()> {
     };
 
     // 先在副本上改，连得上才写回去
-    let cfg = apply(&mut sp.clone())?;
+    let mut next = sp.clone();
+    let cfg = apply(&mut next)?;
     if cfg.sends_in_clear() {
         ctx.out.warn(CLEAR_TEXT_WARNING);
     }
     let store = WebDavStore::new(cfg).map_err(|e| anyhow!("WebDAV 地址无效: {e}"))?;
-    rt()?
-        .block_on(store.list(""))
-        .map_err(|e| anyhow!("用新的设置连接失败（没有修改）: {e}"))?;
+    if placebook::connection_changed(&sp, &next) {
+        rt()?
+            .block_on(store.list(""))
+            .map_err(|e| anyhow!("用新的设置连接失败（没有修改）: {e}"))?;
+    }
     mutate_places(ctx, |places| {
         let fresh = places
             .iter_mut()

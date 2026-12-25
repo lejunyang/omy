@@ -829,6 +829,7 @@
   "rplace": {
     "edit": "Edit…",
     "edit_title": "Edit WebDAV location",
+    "bad_login": "The server did not accept this username or password",
     "edit_failed": "Could not save",
     "edited": "Saved",
     "password_keep": "Leave blank to keep the current password",
