@@ -162,12 +162,6 @@ it (inside `.omy-keys`). Removing a key updates every copy of the table and ever
 its holder can neither read the folder names nor open the files inside. Copies or backups
 made earlier are not affected; they are separate ciphertext.
 
-::: warning Folders where a password was removed with an older version
-Older versions only changed `.omy-keys`, so the removed password still opens the files. If you
-removed one before, re-encrypt the folder once, or use "keep only the current password" and
-then add back the ones you need.
-:::
-
 ## Changing passwords
 
 ```bash
@@ -260,6 +254,16 @@ Keep it with the folder when copying or moving. It lives *inside* the folder
 for exactly this reason: it travels with it, so even a single subdirectory
 copied out on its own still opens.
 
+::: warning Folders encrypted with 0.0.1 must be encrypted again
+The `.omy-keys` format changed after 0.0.1, and neither version can open folders encrypted by
+the other. The old format had a flaw: when two encrypted folders shared a password, someone who
+could open only one of them could work out the folder names inside the other.
+
+A newer version asks you to encrypt such a folder again and leaves it untouched. Encrypt the
+original folder once more; if the original is gone, restore it with 0.0.1 first. Individual
+`.omy` files inside an old folder are not affected and can be decrypted directly.
+:::
+
 Without public keys the sidecar is 408 B (448 B in manageable mode); with public keys it is 1512 B or 1552 B respectively, independent of the actual public-key count. Keep `.omy-keys` in every directory.
 
 ### Changing the password leaves the recovery code alone
@@ -268,13 +272,7 @@ When you change the password, every file and every `.omy-keys` in the folder dro
 old password you typed. The recovery code, device keys and other people's passwords keep working.
 
 ::: tip Mixing old and new versions
-Once a newer version has added or removed a password on a "manageable" file or folder, an older version can still open it but cannot list or change its passwords, and reports an error. Updating omy on that device fixes this.
-:::
-
-::: warning "Manageable" folders whose password was changed with an older version
-Older versions lost the recovery code when changing the password of such a folder: it no
-longer opens the folder names and is reported as wrong. If you have changed the password
-before, generate a new recovery code.
+Once a newer version has added or removed a password on a "manageable" file, an older version can still open it but cannot list or change its passwords, and reports an error. Updating omy on that device fixes this.
 :::
 
 ### If it is interrupted halfway

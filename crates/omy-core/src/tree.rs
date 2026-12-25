@@ -316,6 +316,10 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
     use crate::dirsidecar as sc;
     let path = dir.join(sc::KEYS_SIDECAR);
     let raw = std::fs::read(&path).ok();
+    // 旧格式也不能重建：里面的 DK 是好的，盖掉以后连旧版本都打不开目录名了
+    if let Some(b) = &raw {
+        sc::check_version(b)?;
+    }
     // 带公钥授权的边车坏了不能当成「没有边车」重建：那样会静默丢掉全部公钥
     if raw.as_deref().is_some_and(|b| sc::has_public_access(b) && !sc::is_sidecar(b)) {
         return Err(Error::HeaderMacMismatch);
@@ -346,7 +350,7 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
                 return crate::fsatomic::write_atomic(&path, &blob);
             }
             let directory = if sc::is_managed(&old) {
-                Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt, ctx.cipher)?)
+                Some(sc::read_slot_directory(&old, &dk, ctx.vault_salt)?)
             } else {
                 None
             };
@@ -364,7 +368,6 @@ fn rewrite_keys_sidecar(dir: &Path, ctx: &RekeyCtx<'_>) -> Result<()> {
                 layout.directory.as_ref(),
                 &dk,
                 ctx.vault_salt,
-                &random_nonce(),
                 ctx.cipher,
             )?
         }
@@ -441,7 +444,7 @@ pub fn tree_slots(
     if !crate::dirsidecar::is_managed(&blob) {
         return Ok(TreeSlots { managed: false, directory: None, current: at });
     }
-    let dir = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    let dir = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt)?;
     Ok(TreeSlots { managed: true, directory: Some(dir), current: at })
 }
 
@@ -559,11 +562,11 @@ fn clear_sidecar_slot(
 ) -> Result<()> {
     let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
     let blob = std::fs::read(&path)?;
-    let (dk, nonce) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
-    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    let (dk, _) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
+    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt)?;
     after.set(slot, crate::slotdir::SlotEntry::empty())?;
     let out = crate::dirsidecar::rewrite_sidecar(
-        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, &nonce, cipher,
+        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, cipher,
     )?;
     crate::fsatomic::write_atomic(&path, &out)?;
     Ok(())
@@ -698,7 +701,7 @@ fn open_root(
     // 不再只认 keks[0]
     let blob = std::fs::read(enc_root.join(crate::dirsidecar::KEYS_SIDECAR))?;
     let (dk, _) = crate::dirsidecar::open_sidecar_with_keys(&blob, keks, private_keys, vault_salt, cipher)?;
-    // v2 边车自描述参数，纯公钥的空目录不依赖样本文件。
+    // 带公钥的边车自描述参数，纯公钥的空目录不依赖样本文件。
     let cipher = if blob.get(8) == Some(&crate::dirsidecar::SIDECAR_VERSION_PUBLIC) {
         crate::dirsidecar::public_sidecar_params(&blob)?.cipher
     } else { cipher };
@@ -2780,6 +2783,43 @@ mod tests {
         );
 
         for p in [&root, &enc_parent, &dec_parent] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
+    fn rekey_leaves_folders_from_older_versions_untouched() {
+        let (src, enc) = (make_tree("outdated"), std::env::temp_dir().join("omy-tree-outdated-enc"));
+        let _ = std::fs::remove_dir_all(&enc);
+        std::fs::create_dir_all(&enc).unwrap();
+        let (salt, cipher) = ([3u8; 16], CipherId::ChaCha20Poly1305);
+        let root = encrypt_tree(&src, &enc, &[kek()], &salt, &opts(), None).unwrap().root;
+        let sub = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        let age = |dir: &Path| {
+            let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+            let mut blob = std::fs::read(&path).unwrap();
+            *blob.get_mut(8).unwrap() = 1;
+            std::fs::write(&path, &blob).unwrap();
+            (path, blob)
+        };
+        let fresh = kek_of(b"next", &salt);
+        let params = || RekeyParams {
+            vault_salt: &salt, cipher, rotate: false,
+            others: crate::keyslot::OtherSlots::Carry, newcomer: crate::slotdir::SlotKind::Vault,
+        };
+
+        // 不这样会怎样：旧格式被当成「边车坏了」，拿外层的 DK 重建一份盖上去，
+        // 那个子文件夹的名字连旧版本也打不开了
+        let (path, before) = age(&sub);
+        let rep = rekey_tree_with_progress(&root, &[kek()], &[fresh.duplicate()], params(), None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "旧格式的边车被改写了");
+        assert!(rep.failed.iter().any(|(p, _)| *p == sub), "没有报出来：{:?}", rep.failed);
+
+        // 不这样会怎样：文件都换成了新密码，根目录的名字却还只认旧密码
+        let (_, _) = age(&root);
+        let got = rekey_tree_with_progress(&root, &[fresh], &[kek()], params(), None);
+        assert!(matches!(got, Err(Error::OutdatedFolder)), "{got:?}");
+        for p in [&src, &enc] {
             let _ = std::fs::remove_dir_all(p);
         }
     }

@@ -920,6 +920,7 @@ fn map_core_err(e: omy_core::Error) -> CmdError {
         E::UnsupportedVersion { .. } | E::UnknownCriticalTlv { .. } => {
             CmdError::code("incompatible_version")
         }
+        E::OutdatedFolder => CmdError::code("folder_outdated"),
         E::HeaderMacMismatch
         | E::ChunkAuthFailed { .. }
         | E::MalformedHeader { .. }
@@ -1394,6 +1395,7 @@ mod tests {
     fn core_errors_map_to_distinct_codes() {
         assert_eq!(map_core_err(omy_core::Error::NoMatchingSlot).code, "wrong_password");
         assert_eq!(map_core_err(omy_core::Error::HeaderMacMismatch).code, "corrupted");
+        assert_eq!(map_core_err(omy_core::Error::OutdatedFolder).code, "folder_outdated");
         assert_eq!(
             map_core_err(omy_core::Error::BadMagic { got: [0; 8] }).code,
             "not_encrypted",

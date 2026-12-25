@@ -13,7 +13,7 @@ Scripts can distinguish "wrong password" from "corrupt file" — a precision the
 | 2 | Usage error | Misspelled option, or using `--password` |
 | 3 | Wrong password / no matching slot | `decrypt` or `cat` with a bad password |
 | 4 | File corrupt or tampered with | AEAD authentication failure, content hash mismatch |
-| 5 | Unsupported format version | Opening a newer format with an older omy |
+| 5 | Unsupported format version | Opening a newer format with an older omy; opening a folder encrypted with 0.0.1 |
 | 6 | Missing shards | Incomplete shards without `--ignore-missing-shards` |
 | 7 | Insufficient permissions | No rights on the target path |
 | 8 | Cancelled by the user | Declined an interactive confirmation |

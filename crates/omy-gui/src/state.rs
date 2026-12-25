@@ -146,7 +146,15 @@ impl FileEntry {
     }
 }
 
-/// 加密文件夹里任意一个文件的头部。旧版目录边车没记盐和算法，要靠它来补。
+/// 目录边车打不开时给界面的错误码。
+///
+/// 旧格式要单独说：密码是对的，报「未解锁」会让人反复去试密码。
+#[must_use]
+pub fn directory_error_code(e: &omy_core::Error) -> &'static str {
+    if matches!(e, omy_core::Error::OutdatedFolder) { "folder_outdated" } else { "locked" }
+}
+
+/// 加密文件夹里任意一个文件的头部。不带公钥的目录边车没记盐和算法，要靠它来补。
 pub fn sample_header(dir: &std::path::Path) -> Option<omy_core::header::FixedHeader> {
     let sample = omy_core::tree::find_any_file(dir)?;
     let head = omy_core::scan::read_header_area(&sample).ok()?;
@@ -155,6 +163,8 @@ pub fn sample_header(dir: &std::path::Path) -> Option<omy_core::header::FixedHea
 
 /// 用给定的密钥打开目录边车，见 [`AppState::open_directory`]。
 pub fn open_directory_with(keys: &SessionKeys, blob: &[u8], fallback: Option<&omy_core::header::FixedHeader>) -> omy_core::Result<(omy_core::dirsidecar::DirKey, omy_core::crypto::CipherId)> {
+    // 放在找样本之前：空的旧文件夹没有样本，会先被说成密码不对
+    omy_core::dirsidecar::check_version(blob)?;
     let (salt, cipher) = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
         let params = omy_core::dirsidecar::public_sidecar_params(blob)?;
         (params.vault_salt, params.cipher)

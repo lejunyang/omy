@@ -196,7 +196,7 @@ pub fn access(ctx: &Ctx<'_>, args: &AccessArgs) -> Result<()> {
     Ok(())
 }
 
-/// v2 边车优先，自描述空树也可工作；v1 仍从样本取参数。
+/// 带公钥的边车自描述，空树也可工作；不带的仍从样本取参数。
 pub fn object_params(path: &Path) -> Result<([u8; 16], omy_core::crypto::CipherId, omy_core::crypto::Argon2Params)> {
     if path.is_dir() {
         let blob = std::fs::read(path.join(omy_core::dirsidecar::KEYS_SIDECAR))?;

@@ -359,7 +359,7 @@ fn annotate_tree_names(entries: &mut [DirEntry], root: &Path, state: &Shared) {
             };
             // 样本要从这个文件夹里取。并排的两个加密文件夹各有各的盐，拿整层随便
             // 一个文件去开的话，只有一个能显示真名，另一个密码正确也打不开。
-            // v2 边车自描述，用不到样本
+            // 带公钥的边车自描述，用不到样本
             let sample = crate::state::sample_header(dir).or_else(|| of_root.clone());
             let Ok((dk, cipher)) = state.open_directory(&blob, sample.as_ref()) else {
                 continue;

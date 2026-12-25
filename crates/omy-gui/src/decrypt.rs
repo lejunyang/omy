@@ -236,7 +236,7 @@ pub async fn decrypt_paths(
 fn restore_tree(keys: &omy_core::session::SessionKeys, src: &Path, req: &DecryptRequest) -> Result<RestoredItem, String> {
     let blob = std::fs::read(src.join(omy_core::dirsidecar::KEYS_SIDECAR)).map_err(|_| String::from("read_failed"))?;
     let fallback = crate::state::sample_header(src);
-    let (dk, cipher) = crate::state::open_directory_with(keys, &blob, fallback.as_ref()).map_err(|_| String::from("locked"))?;
+    let (dk, cipher) = crate::state::open_directory_with(keys, &blob, fallback.as_ref()).map_err(|e| crate::state::directory_error_code(&e).to_owned())?;
     let salt = if blob.get(8) == Some(&omy_core::dirsidecar::SIDECAR_VERSION_PUBLIC) {
         omy_core::dirsidecar::public_sidecar_params(&blob).map_err(|_| String::from("corrupted"))?.vault_salt
     } else { fallback.ok_or_else(|| String::from("not_encrypted_tree"))?.vault_salt };

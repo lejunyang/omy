@@ -192,6 +192,13 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// 加密文件夹的目录钥匙是已经停用的旧格式。
+    ///
+    /// 单独一种而不归进「版本不支持」：那句话的意思是「请升级」，而这里正相反，
+    /// 升级了才打不开。
+    #[error("this folder was encrypted by an older omy in a format that is no longer supported; decrypt it with that version, or encrypt the original folder again")]
+    OutdatedFolder,
+
     /// 底层 IO 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -213,7 +220,7 @@ impl Error {
             | Self::Truncated { .. }
             | Self::MalformedHeader { .. }
             | Self::MalformedTlv { .. } => ExitCode::Corrupted,
-            Self::UnsupportedVersion { .. } | Self::UnknownCriticalTlv { .. } => {
+            Self::UnsupportedVersion { .. } | Self::UnknownCriticalTlv { .. } | Self::OutdatedFolder => {
                 ExitCode::UnsupportedVersion
             }
             Self::MissingShards { .. } | Self::ShardUuidMismatch { .. } => ExitCode::MissingShard,
@@ -248,6 +255,7 @@ impl Error {
             Self::ContentHashMismatch => "CONTENT_HASH_MISMATCH",
             Self::Compression { .. } => "COMPRESSION_ERROR",
             Self::KeyDerivation { .. } => "KEY_DERIVATION_FAILED",
+            Self::OutdatedFolder => "OUTDATED_FOLDER",
             Self::Io(_) => "IO_ERROR",
         }
     }

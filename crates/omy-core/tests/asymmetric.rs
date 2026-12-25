@@ -234,7 +234,7 @@ fn public_tree_opens_names_files_empty_dirs_and_standalone_subtrees() {
     assert_eq!(std::fs::read(decrypted.root.join("子目录").join("乙.bin")).expect("乙"), data(90_017), "树的深层文件必须覆盖公钥加密");
     assert!(decrypted.root.join("空目录").is_dir(), "没有文件的目录也必须能通过边车解开名字");
     let blob = std::fs::read(encrypted.root.join(omy_core::dirsidecar::KEYS_SIDECAR)).expect("边车");
-    assert_eq!(blob.len(), omy_core::dirsidecar::SIDECAR_LEN + 48 + 1024 + 32, "v2 边车固定预留 1 KiB 访问区，并独立带参数和 MAC");
+    assert_eq!(blob.len(), omy_core::dirsidecar::SIDECAR_LEN + 48 + 1024 + 32, "带公钥的边车固定预留 1 KiB 访问区，并独立带参数和 MAC");
     assert!(omy_core::dirsidecar::open_sidecar(&blob, &[], &salt(), CipherId::ChaCha20Poly1305).is_err(), "没有私钥或密码不能凭明文参数获得 DK");
     let (dk, _) = omy_core::dirsidecar::open_sidecar_with_keys(&blob, &[], std::slice::from_ref(&private), &salt(), CipherId::ChaCha20Poly1305).expect("目录 DK");
     assert_eq!(omy_core::dirsidecar::sidecar_public_keys(&blob, &dk).expect("目录公钥"), vec![public], "目录授权清单不能漏掉公钥");
@@ -306,7 +306,7 @@ fn sidecar_tampering_is_rejected_for_password_and_private_open() {
     let private = PrivateKey::generate();
     let dk = omy_core::dirsidecar::DirKey::generate();
     let nonce: [u8; 12] = core::array::from_fn(|i| i as u8);
-    let blob = omy_core::dirsidecar::build_sidecar_with_public_keys(&[kek()], &dk, &salt(), &nonce, CipherId::ChaCha20Poly1305, Argon2Params::TEST_WEAK, None, &[private.public_key().expect("公钥")]).expect("v2 边车");
+    let blob = omy_core::dirsidecar::build_sidecar_with_public_keys(&[kek()], &dk, &salt(), &nonce, CipherId::ChaCha20Poly1305, Argon2Params::TEST_WEAK, None, &[private.public_key().expect("公钥")]).expect("带公钥的边车");
     let mut bad = blob.clone();
     bad[30] ^= 1;
     assert!(matches!(omy_core::dirsidecar::open_sidecar_with_keys(&bad, &[], std::slice::from_ref(&private), &salt(), CipherId::ChaCha20Poly1305), Err(omy_core::Error::HeaderMacMismatch)), "私钥解封 DK 后还必须验证包含密码槽的整个边车");
