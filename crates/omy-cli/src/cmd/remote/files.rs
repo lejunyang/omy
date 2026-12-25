@@ -245,8 +245,8 @@ fn remote_join(parent: &str, name: &str) -> String {
 ///
 /// 上传本身只对路径型存储检查；Telegram 与飞书按「命令行默认不重名」的约定
 /// 在这里问一次。
-async fn refuse_unless(
-    store: &AnyStore,
+async fn refuse_unless<S: RemoteStore>(
+    store: &S,
     dir: &str,
     name: &str,
     force: bool,
@@ -266,8 +266,8 @@ async fn refuse_unless(
 ///
 /// 走共享 [`omy_remote::commit_upload`]：能改名的位置先写临时名再 MOVE，
 /// 失败精确清理；不支持改名的位置直写，失败尽力删、残留风险由 CommitError 带出。
-async fn upload_one(
-    store: &AnyStore,
+async fn upload_one<S: RemoteStore>(
+    store: &S,
     remote_dir: &str,
     local: &Path,
     name: &str,
@@ -292,8 +292,11 @@ async fn upload_one(
 ///
 /// 一个文件失败不会回滚已上传的兄弟文件——远程没有跨目录的事务语义。这里只
 /// 逐项记录成功/失败，最后汇总，并明确告知「部分成功」，而不是假装整目录原子。
-async fn upload_recursive(
-    store: &AnyStore,
+///
+/// 返回的计数含所有子目录。只数自己这一层的话，子目录里有文件没传上去时命令
+/// 照样显示成功、退出码 0；用它做备份再删本地文件，丢的就是那几个。
+async fn upload_recursive<S: RemoteStore>(
+    store: &S,
     remote_parent: &str,
     local_dir: &Path,
     force: bool,
@@ -319,8 +322,21 @@ async fn upload_recursive(
         let path = ent.path();
         let meta = ent.metadata().await?;
         if meta.is_dir() {
-            let sub = Box::pin(upload_recursive(store, &remote_root, &path, force)).await?;
-            items.push(sub);
+            match Box::pin(upload_recursive(store, &remote_root, &path, force)).await {
+                Ok(sub) => {
+                    let num = |k: &str| sub.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    n_ok += num("files_ok");
+                    n_fail += num("files_failed");
+                    n_bytes += num("bytes");
+                    items.push(sub);
+                }
+                // 这个子目录整个没传上去，其余的继续传。里面有多少文件不得而知，
+                // 至少算一个失败，不能让整体显示成功
+                Err(e) => {
+                    n_fail += 1;
+                    items.push(failed_item(&ent.file_name().to_string_lossy(), &e));
+                }
+            }
         } else if meta.is_file() {
             let fname = ent.file_name().to_string_lossy().into_owned();
             match upload_one(store, &remote_root, &path, &fname, meta.len(), force).await {
@@ -331,10 +347,7 @@ async fn upload_recursive(
                 }
                 Err(e) => {
                     n_fail += 1;
-                    let issue = e.chain().find_map(|cause| match cause.downcast_ref::<omy_remote::Error>() {
-                        Some(omy_remote::Error::FeishuPermission(issue)) => Some(issue.as_ref()), _ => None,
-                    });
-                    items.push(json!({ "name": fname, "ok": false, "error": e.to_string(), "permission_issue": issue }));
+                    items.push(failed_item(&fname, &e));
                 }
             }
         }
@@ -348,6 +361,15 @@ async fn upload_recursive(
         "bytes": n_bytes,
         "items": items,
     }))
+}
+
+/// 报告里没传成的一项。
+fn failed_item(name: &str, e: &anyhow::Error) -> serde_json::Value {
+    let issue = e.chain().find_map(|cause| match cause.downcast_ref::<omy_remote::Error>() {
+        Some(omy_remote::Error::FeishuPermission(issue)) => Some(issue.as_ref()),
+        _ => None,
+    });
+    json!({ "name": name, "ok": false, "error": format!("{e:#}"), "permission_issue": issue })
 }
 
 /// 部分成功必须作为单个结构化错误返回，否则 --json 会输出报告和错误两份JSON。
@@ -877,6 +899,18 @@ mod tests {
         fn child_id(&self, dir: &str, name: &str) -> Option<String> {
             Some(format!("{dir}/{name}"))
         }
+        async fn create_dir(&self, dir: &str, name: &str) -> omy_remote::Result<omy_remote::Entry> {
+            Ok(omy_remote::Entry {
+                id: format!("{dir}/{name}"),
+                name: name.to_owned(),
+                is_dir: true,
+                size: None,
+                mtime: None,
+                etag: None,
+                thumb: None,
+                media_tab: None,
+            })
+        }
         async fn write_stream(
             &self,
             dir: &str,
@@ -1055,5 +1089,20 @@ mod tests {
         assert!(ensure_safe_remote("/backup/../etc/passwd").is_err());
         assert!(ensure_safe_remote("/../etc").is_err());
         assert!(ensure_safe_remote("/a/../b").is_err());
+    }
+
+    /// 不这样会怎样：深层文件没传上去，命令却显示成功、退出码 0。
+    #[tokio::test]
+    async fn a_failure_deep_inside_counts_for_the_whole_upload() {
+        let root = std::env::temp_dir().join(format!("omy-up-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(root.join("a").join("b").join("deep.txt"), b"x").unwrap();
+        let mut store = CopyStore::new(Vec::new());
+        store.fail_write = true;
+        let report = upload_recursive(&store, "", &root, false).await.unwrap();
+        assert_eq!(report["files_failed"], 1);
+        assert_eq!(report["ok"], false);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
