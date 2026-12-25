@@ -557,6 +557,12 @@ impl Config {
     ///
     /// 序列化或写盘失败时返回错误。
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.write_over(path, &toml::Table::new())
+    }
+
+    /// `before` 是这次修改之前的样子：那时有、现在没有的键，是被清空了，要从文件里
+    /// 删掉。空值序列化后不产生键，只合并的话清空的设置永远不生效。
+    fn write_over(&self, path: &Path, before: &toml::Table) -> Result<()> {
         let mut table = match std::fs::read_to_string(path) {
             Ok(text) => text.parse::<toml::Table>().unwrap_or_default(),
             // 文件不存在是正常的首次保存；其它读取错误（权限等）也不该
@@ -565,6 +571,7 @@ impl Config {
         };
 
         let mine = toml::Table::try_from(self)?;
+        remove_cleared(&mut table, before, &mine);
         merge_into(&mut table, mine);
 
         let text = toml::to_string_pretty(&table)?;
@@ -614,8 +621,8 @@ impl Config {
     /// 1. 获取锁（阻塞但有超时，见 [`DEFAULT_ACQUIRE_TIMEOUT`](lock::DEFAULT_ACQUIRE_TIMEOUT)）；
     /// 2. **锁内重读**磁盘最新内容（而不是用调用方更早拿到的快照）；
     /// 3. 交给闭包修改这份最新配置；
-    /// 4. **锁内**经 [`save_to`](Self::save_to) 原子写回（tmp + rename，
-    ///    且保留本版本不认识的键）；
+    /// 4. **锁内**原子写回（tmp + rename）。保留本版本不认识的键；闭包清空的
+    ///    设置（`None`、空列表）从文件里删掉；
     /// 5. Drop 释放锁；进程崩溃时内核自动释放，不留残留锁。
     ///
     /// 闭包**不要**再调用别的 `update`/`save`——同进程重入会自己等自己。
@@ -663,16 +670,16 @@ impl Config {
             }
         };
 
+        let before = toml::Table::try_from(&fresh).map_err(Error::from)?;
         let out = f(&mut fresh)?;
-        fresh.save_to(path)?;
+        fresh.write_over(path, &before)?;
         Ok(out)
     }
 
     /// 跨进程锁内对**原始 TOML 表**做读-改-写。
     ///
-    /// 用于 `Config` 结构体表达不了的写：把一个 `Option` 字段对应的键整个删掉
-    /// ——设成 `None` 序列化后不产生键，合并写入删不掉旧值（GUI 的「恢复内置
-    /// Telegram api_id」正是这种）。闭包拿到磁盘上的整份 TOML 表，改完原子写回。
+    /// 用于 `Config` 结构体表达不了的写。只是清空一个字段的话用 [`update_at`]
+    /// 就行。闭包拿到磁盘上的整份 TOML 表，改完原子写回。
     /// 锁、超时、崩溃释放语义与 [`update_at`] 完全一致，只是操作对象是原始表。
     ///
     /// # Errors
@@ -721,6 +728,22 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
         .map(|raw| unknown_keys(&raw, &config))
         .unwrap_or_default();
     Ok(Loaded { config, unknown_keys })
+}
+
+/// 从 `dst` 里删掉 `before` 有而 `after` 没有的键。`dst` 里别的键（本版本不认识的）
+/// 不在 `before` 里，不受影响。
+fn remove_cleared(dst: &mut toml::Table, before: &toml::Table, after: &toml::Table) {
+    for (k, old) in before {
+        match (old, after.get(k), dst.get_mut(k)) {
+            (_, None, _) => {
+                dst.remove(k);
+            }
+            (toml::Value::Table(old), Some(toml::Value::Table(new)), Some(toml::Value::Table(d))) => {
+                remove_cleared(d, old, new);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 用 `src` 的键覆盖 `dst`，逐层合并而不是整表替换。
@@ -922,6 +945,33 @@ theme = \"dark\"
         assert!(r.scan_omy_only, "默认只扫 .omy，避免远程逐个探测");
         assert_eq!(r.telegram_proxy_mode, "system", "Telegram 默认跟随系统代理");
         assert!(r.telegram_proxy.is_empty(), "自动模式不应携带手动代理地址");
+    }
+
+    /// 清空的设置要真的从文件里消失，别的键不能跟着丢。
+    ///
+    /// 不这样会怎样：KeePassXC 的自定义路径清空后还是用旧的，永远回不到自动探测；
+    /// 加回来的 Telegram 账号一直列在「移除过的」里。
+    #[test]
+    fn cleared_settings_disappear_from_disk() {
+        let p = tmp("cleared");
+        let raw = "[password_managers.keepassxc]\nproxy_path = \"/old\"\nfuture = 1\n[remote]\nfuture = 2\n";
+        std::fs::write(&p, raw).expect("写初始配置");
+        let set = |path: Option<&str>, detached: Vec<SavedPlace>| {
+            Config::update_at(&p, |c| {
+                c.password_managers.keepassxc.proxy_path = path.map(String::from);
+                c.remote.detached = detached;
+                Ok::<(), Error>(())
+            })
+            .expect("保存");
+            std::fs::read_to_string(&p).expect("读回")
+        };
+        let text = set(Some("/new"), vec![place_with_id("p1")]);
+        assert!(text.contains("/new") && text.contains("p1"), "{text}");
+        let text = set(None, Vec::new());
+        let c = parse(&text, &p).expect("解析").config;
+        assert_eq!(c.password_managers.keepassxc.proxy_path, None, "{text}");
+        assert!(c.remote.detached.is_empty(), "{text}");
+        assert!(text.contains("future = 1") && text.contains("future = 2"), "新版本写的键丢了：{text}");
     }
 
     /// 合并是逐层的，不能整表替换。
