@@ -438,23 +438,32 @@ pub fn tree_slots(
     Ok(TreeSlots { managed: true, directory: Some(dir), current: at })
 }
 
-/// 在可管理模式下精确清掉某一个槽位。
+/// 在可管理模式下精确撤销某一把钥匙。
 ///
-/// 整棵树的每个密文目录都有一份边车，所以要逐个改写——漏掉一个，那个
-/// 子目录被单独拷走时被删的钥匙仍然能解开它的名字。
+/// 边车与**每个文件**都要改。边车只管目录名：只清边车的话，对方看不到文件夹
+/// 名字，却照样能用原来的密码打开里面每一个文件。所以耗时与文件数成正比，
+/// 不过每个文件只改头部，不重写载荷。
+///
+/// 先改文件、最后改边车。中途有文件改不动就不碰边车：槽位清单里那把钥匙还在，
+/// 用户处理完原因可以再删一次。反过来的话清单里已经没有它，剩下的文件就再也
+/// 没有入口去撤销了。
+///
+/// 已经复制出去的旧文件不受影响，那是独立的密文。
 ///
 /// # Errors
 ///
 /// - 不是可管理模式、或手头钥匙解不开边车
 /// - `slot` 正是当前这把钥匙所在的槽（删掉自己之后就没法继续操作了）
 /// - 目标槽本来就是空的
+///
+/// 单个文件的失败记进 `failed`，此时撤销**没有完成**。
 pub fn tree_remove_slot(
     root: &Path,
     keks: &[Kek],
     slot: usize,
     vault_salt: &[u8; 16],
     cipher: CipherId,
-) -> Result<usize> {
+) -> Result<RekeyReport> {
     let info = tree_slots(root, keks, vault_salt, cipher)?;
     let Some(dir) = info.directory else {
         return Err(Error::MalformedTlv {
@@ -475,42 +484,82 @@ pub fn tree_remove_slot(
         });
     }
 
-    let mut after = dir;
-    after.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let mut rep = RekeyReport { root: root.to_path_buf(), ..RekeyReport::default() };
+    visit_tree(root, &mut |p, is_dir| {
+        if is_dir {
+            return;
+        }
+        match clear_file_slot(p, keks, slot) {
+            Ok(()) => rep.changed = rep.changed.saturating_add(1),
+            Err(e) => rep.failed.push((p.to_path_buf(), e.to_string())),
+        }
+    });
+    if !rep.is_complete() {
+        return Ok(rep);
+    }
 
     // 每个密文目录各改一份。逐个而不是只改根：任一子目录被单独拷走时
     // 也要拒绝那把被删的钥匙，否则「删掉了」只在根目录成立
-    let mut changed = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let path = cur.join(crate::dirsidecar::KEYS_SIDECAR);
-        if let Ok(blob) = std::fs::read(&path)
-            && crate::dirsidecar::is_managed(&blob)
-            && let Ok((dk, nonce, _)) =
-                crate::dirsidecar::open_sidecar_at(&blob, keks, vault_salt, cipher)
-        {
-            let mut plans: Vec<crate::keyslot::SlotPlan> =
-                (0..crate::dirsidecar::SIDECAR_SLOTS)
-                    .map(|_| crate::keyslot::SlotPlan::Keep)
-                    .collect();
-            if let Some(p) = plans.get_mut(slot) {
-                *p = crate::keyslot::SlotPlan::Clear;
-            }
-            let out = crate::dirsidecar::rewrite_sidecar(
-                &blob, &plans, Some(&after), &dk, vault_salt, &nonce, cipher,
-            )?;
-            crate::fsatomic::write_atomic(&path, &out)?;
-            changed = changed.saturating_add(1);
+    visit_tree(root, &mut |p, is_dir| {
+        // 不是我们加密的目录没有边车可改
+        if !is_dir || !p.join(crate::dirsidecar::KEYS_SIDECAR).exists() {
+            return;
         }
-        let Ok(rd) = std::fs::read_dir(&cur) else { continue };
-        for ent in rd.flatten() {
-            let sub = ent.path();
-            if sub.is_dir() {
-                stack.push(sub);
-            }
+        if let Err(e) = clear_sidecar_slot(p, keks, slot, vault_salt, cipher) {
+            rep.failed.push((p.to_path_buf(), e.to_string()));
         }
+    });
+    Ok(rep)
+}
+
+/// 全部保留、只清掉一个槽的方案。
+fn plans_clearing(slot: usize) -> Vec<crate::keyslot::SlotPlan> {
+    use crate::keyslot::SlotPlan;
+    (0..crate::header::SLOT_COUNT)
+        .map(|i| if i == slot { SlotPlan::Clear } else { SlotPlan::Keep })
+        .collect()
+}
+
+/// 从一个文件里清掉指定的槽。
+///
+/// 不看文件自己的目录说那个槽占没占：旧版本改写树里的文件时没有同步目录，
+/// 它可能说是空的而其实有人。
+fn clear_file_slot(path: &Path, keks: &[Kek], slot: usize) -> Result<()> {
+    let data = std::fs::read(path)?;
+    let opened = crate::file::open(&data, keks)?;
+    if usize::from(opened.slot_index) == slot {
+        return Err(Error::MalformedTlv {
+            tlv_type: 0,
+            reason: "this file has the key currently in use in that slot",
+        });
     }
-    Ok(changed)
+    let mut dir = opened.slot_directory()?;
+    dir.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let out = crate::keyslot::rewrite_slots_managed(&data, keks, &plans_clearing(slot), &dir)?;
+    // 顺序不能反：先确认当前钥匙还能打开，再覆盖原文件
+    crate::file::open(&out.bytes, keks)?;
+    crate::fsatomic::write_atomic(path, &out.bytes)?;
+    Ok(())
+}
+
+/// 从一个目录的边车里清掉指定的槽。
+fn clear_sidecar_slot(
+    dir: &Path,
+    keks: &[Kek],
+    slot: usize,
+    vault_salt: &[u8; 16],
+    cipher: CipherId,
+) -> Result<()> {
+    let path = dir.join(crate::dirsidecar::KEYS_SIDECAR);
+    let blob = std::fs::read(&path)?;
+    let (dk, nonce) = crate::dirsidecar::open_sidecar(&blob, keks, vault_salt, cipher)?;
+    let mut after = crate::dirsidecar::read_slot_directory(&blob, &dk, vault_salt, cipher)?;
+    after.set(slot, crate::slotdir::SlotEntry::empty())?;
+    let out = crate::dirsidecar::rewrite_sidecar(
+        &blob, &plans_clearing(slot), Some(&after), &dk, vault_salt, &nonce, cipher,
+    )?;
+    crate::fsatomic::write_atomic(&path, &out)?;
+    Ok(())
 }
 
 /// 建目录并在需要时写入边车文件。

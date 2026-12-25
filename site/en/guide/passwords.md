@@ -115,8 +115,15 @@ omy key list <encrypted folder> --password-env PW
 ```
 
 The whole tree shares one slot table, and every encrypted subdirectory keeps a copy of
-it (inside `.omy-keys`). Removing a key updates every copy — miss one and that
-subdirectory, if copied out on its own, would still open with the key you removed.
+it (inside `.omy-keys`). Removing a key updates every copy of the table and every file, so
+its holder can neither read the folder names nor open the files inside. Copies or backups
+made earlier are not affected; they are separate ciphertext.
+
+::: warning Folders where a password was removed with an older version
+Older versions only changed `.omy-keys`, so the removed password still opens the files. If you
+removed one before, re-encrypt the folder once, or use "keep only the current password" and
+then add back the ones you need.
+:::
 
 ## Changing passwords
 

@@ -781,6 +781,7 @@ async function onRemoveSlot({ path, current, slotIndex, kind }) {
   });
   if (!sure) return;
   keyError.value = '';
+  keyErrorFiles.value = [];
   const ok = await manageKey({
     path,
     action: 'remove',
@@ -792,6 +793,8 @@ async function onRemoveSlot({ path, current, slotIndex, kind }) {
     setNotice(i18n.t('keymgmt.ok_remove_slot'));
   } else {
     keyError.value = state.error;
+    // 文件夹里有几个没改成时，要让用户看到是哪几个才能处理
+    keyErrorFiles.value = state.errorDetails;
     // 错误已经显示在对话框里，不要再占用底部提示条重复一遍
     state.error = '';
   }

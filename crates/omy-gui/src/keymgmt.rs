@@ -585,15 +585,12 @@ fn run_tree(
     // 尽早验密码：让用户等完整棵树才被告知「密码不对」是很糟的体验
     omy_core::file::open(&head, &[current.duplicate()]).map_err(map_core_err)?;
 
-    // 可管理模式下的精确删除：只清掉指定那一个槽，不动其它。
-    //
-    // 走的是边车而不是 rekey——被删的钥匙本来就打不开新边车，文件的
-    // slot 区不必动。这也意味着它是秒级的，与树的大小无关
+    // 可管理模式下的精确删除：从边车与每个文件里清掉指定那一个槽，不动其它
     if let Some(slot) = req.slot_index {
         if action != Action::Remove {
             return Err(CmdError::code("slot_index_only_for_remove"));
         }
-        let changed = omy_core::tree::tree_remove_slot(
+        let rep = omy_core::tree::tree_remove_slot(
             path,
             &[current.duplicate()],
             slot,
@@ -601,6 +598,14 @@ fn run_tree(
             header.cipher_id,
         )
         .map_err(map_core_err)?;
+        // 与改写的部分失败分开报：那边会给「只重试这些文件」，走的是改密码的
+        // 路径，在这里点下去什么也撤销不了。这里再删一次就是重试
+        if !rep.is_complete() {
+            return Err(CmdError::with(
+                "tree_remove_partial",
+                serde_json::json!({ "files": failed_names(&rep) }),
+            ));
+        }
         return Ok(KeyOutcome {
             action: action.name().to_string(),
             // 删完还剩几把钥匙，重新读一次目录拿准数，而不是算出来——
@@ -618,7 +623,7 @@ fn run_tree(
             is_tree: true,
             // 精确删除不改目录名：它由随机 DK 加密，与密码无关
             new_path: path.display().to_string(),
-            files_changed: changed,
+            files_changed: rep.changed,
         });
     }
 
@@ -640,19 +645,7 @@ fn run_tree(
     // 带上**是哪些**文件：只给一个「有文件没改成」的提示，用户既不知道
     // 该去处理什么，也无法判断损失有多大
     if !rep.is_complete() {
-        let names: Vec<String> = rep
-            .failed
-            .iter()
-            .map(|(p, err)| {
-                // 展示用短名：路径里含密文目录名，又长又无意义。
-                // 名字本身就是密文，用户认不出来，但足以对上列表里的条目
-                let n = p.file_name().map_or_else(
-                    || p.to_string_lossy().into_owned(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-                format!("{n}: {err}")
-            })
-            .collect();
+        let names = failed_names(&rep);
         // 完整路径单独给一份，供「重试」原样传回。
         //
         // 不能让前端从短名拼路径：名字拼不回目录层级，而且不同子目录下
@@ -689,6 +682,20 @@ fn run_tree(
         new_path: rep.root.to_string_lossy().into_owned(),
         files_changed: rep.changed,
     })
+}
+
+/// 失败清单里给人看的短名。
+///
+/// 路径里含密文目录名，又长又无意义。名字本身也是密文，用户认不出来，但足以
+/// 对上列表里的条目。
+fn failed_names(rep: &omy_core::tree::RekeyReport) -> Vec<String> {
+    rep.failed
+        .iter()
+        .map(|(p, err)| {
+            let n = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+            format!("{n}: {err}")
+        })
+        .collect()
 }
 
 /// 对整棵树执行一次改写。与事件、会话无关，可以单独测试。
@@ -812,17 +819,7 @@ fn run_retry(
     .map_err(map_core_err)?;
 
     if !rep.is_complete() {
-        let names: Vec<String> = rep
-            .failed
-            .iter()
-            .map(|(p, err)| {
-                let n = p.file_name().map_or_else(
-                    || p.to_string_lossy().into_owned(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-                format!("{n}: {err}")
-            })
-            .collect();
+        let names = failed_names(&rep);
         let paths: Vec<String> =
             rep.failed.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect();
         return Err(CmdError::with(

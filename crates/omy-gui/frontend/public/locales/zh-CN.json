@@ -467,7 +467,7 @@
     "slot_kind_unknown": "未知类型（更新版本后可见）",
     "slot_current": "当前使用",
     "slot_remove": "删除这个",
-    "slot_remove_confirm": "删除 slot {{index}}（{{kind}}）？这一步不可撤销。",
+    "slot_remove_confirm": "删除 slot {{index}}（{{kind}}）？这一步不可撤销。以前复制或备份出去的副本不受影响，仍然能用它打开。",
     "slot_remove_last": "这是最后一个能打开文件的密码，删了就再也打不开了。",
     "slots_loading": "正在读取槽位…",
     "slots_note_managed": "这个文件用的是可管理模式：输入密码后能看到每个槽位是什么，也能精确删掉其中一个而保住其它。",

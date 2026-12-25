@@ -164,7 +164,7 @@ fn tree_precise_removal_keeps_the_others() {
         );
     }
 
-    let changed = omy_core::tree::tree_remove_slot(
+    let rep = omy_core::tree::tree_remove_slot(
         &enc_root,
         &[owner.duplicate()],
         1,
@@ -172,7 +172,13 @@ fn tree_precise_removal_keeps_the_others() {
         CipherId::ChaCha20Poly1305,
     )
     .expect("删除 slot 1");
-    assert!(changed >= 2, "根目录与子目录的边车都要改，实际只改了 {changed} 份");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+    assert_eq!(rep.changed, 2, "两个文件都要改");
+    // 不这样会怎样：只清边车的话，对方看不到文件夹名字，却仍能用原来的密码
+    // 打开里面每一个文件——用户以为撤销了访问权，实际没有
+    assert_eq!(opens_everything(&enc_root, &mate), (false, false), "一处都不能剩");
+    assert_eq!(opens_everything(&enc_root, &owner), (true, true));
+    assert_eq!(opens_everything(&enc_root, &reco), (true, true));
 
     assert!(
         omy_core::tree::tree_slots(&enc_root, &[owner.duplicate()], &SALT, CipherId::ChaCha20Poly1305)
@@ -530,5 +536,38 @@ fn keys_added_to_a_tree_land_on_one_slot_with_their_kind() {
     assert_eq!(opens_everything(&root, &reco), (true, true));
     assert_eq!(opens_everything(&root, &owner), (false, false), "忘掉的旧密码要作废");
     assert_eq!(opens_everything(&root, &dev), (false, false));
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn failed_removal_stays_listed_so_it_can_be_retried() {
+    // 有文件改不动时，槽位清单里那把钥匙必须还在。
+    //
+    // 不这样会怎样：清单里已经没有它，剩下的文件却还能用它打开，而界面上
+    // 再也没有入口去删——再点一次只会得到「那个槽是空的」。
+    let (owner, mate) = (kek("owner"), kek("mate"));
+    let (work, root) = managed_tree(
+        "rm-fail",
+        &[owner.duplicate(), mate.duplicate()],
+        &[SlotKind::Vault, SlotKind::Vault],
+    );
+    // 放一个打不开的密文进去，代替「文件被占用或损坏」
+    let bad = root.join("bad.omy");
+    std::fs::write(&bad, b"OMYFILE broken").expect("写坏文件");
+    let rep = omy_core::tree::tree_remove_slot(&root, &[owner.duplicate()], 1, &SALT, CIPHER)
+        .expect("调用本身成功");
+    assert_eq!(rep.failed.len(), 1);
+    let kind = |k: &Kek| {
+        let info = omy_core::tree::tree_slots(&root, &[k.duplicate()], &SALT, CIPHER).expect("读");
+        info.directory.expect("目录").get(1).expect("slot 1").kind
+    };
+    assert_eq!(kind(&owner), SlotKind::Vault, "没删完就要还列着");
+
+    std::fs::remove_file(&bad).expect("处理掉坏文件");
+    let rep = omy_core::tree::tree_remove_slot(&root, &[owner.duplicate()], 1, &SALT, CIPHER)
+        .expect("再删一次");
+    assert!(rep.is_complete(), "{:?}", rep.failed);
+    assert_eq!(kind(&owner), SlotKind::Empty);
+    assert_eq!(opens_everything(&root, &mate), (false, false));
     let _ = std::fs::remove_dir_all(&work);
 }
