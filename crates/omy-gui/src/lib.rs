@@ -673,3 +673,15 @@ fn android_setup(app: &tauri::App, devices: &device_cmds::SharedDevices) -> bool
     devices.set_default_path(config.join("devices.omy"));
     true
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_the_same_everywhere() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        // 不这样会怎样：Release 与 crates.io 用 Cargo.toml 的版本，应用里显示的和
+        // Android 的 versionCode 用 tauri.conf.json 的。只改了前者的话，新 APK 的
+        // versionCode 没变，手机上装了也不算升级
+        assert_eq!(conf["version"], env!("CARGO_PKG_VERSION"), "两处版本号要一起改");
+    }
+}

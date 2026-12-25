@@ -20,7 +20,8 @@
 #    omy-net → omy-remote → omy-cli → omy-password-manager，共 8 个；
 #    omy-gui / spikes 不发布）。
 #
-# 两者共享同一组构建门禁：任何一个平台构建失败，Release 与 crates.io 都不会动。
+# 两者共享同一组门禁：测试没过，或任何一个平台构建失败，Release 与 crates.io
+# 都不会动。
 #
 # # 为什么 crates.io 仍单独走 environment
 #
@@ -124,6 +125,19 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "发布         = $publish"
           echo "版本         = $version"
+
+  # ---- 测试：与平时推送跑的是同一份 test.yml ----
+
+  tests:
+    name: 测试
+    needs: decide
+    # 只验证构建时不跑，那种情况后面本来也不发布
+    if: >-
+      needs.decide.outputs.publish == 'true'
+      && github.event.inputs.build_only != 'true'
+    # 不去查「测试」流水线对同一提交的结果：它可能还在排队，也可能被后一次推送
+    # 取消，两种情况都分不清是「没过」还是「没跑」
+    uses: ./.github/workflows/test.yml
 
   # ---- 构建产物：全部任务都是发布门禁 ----
 
@@ -653,9 +667,9 @@ jobs:
 
   release:
     name: 创建 GitHub Release
-    needs: [decide, build-windows, build-android, build-linux, build-linux-cli, build-macos]
-    # 所有构建全部成功才出 Release。这里不再需要 always()：所有依赖都是
-    # 硬门禁，不存在「允许失败」的构建任务了。
+    needs: [decide, tests, build-windows, build-android, build-linux, build-linux-cli, build-macos]
+    # 测试与所有构建全部成功才出 Release。这里不再需要 always()：所有依赖都是
+    # 硬门禁，不存在「允许失败」的任务了。
     # 另外两条：build_only 只验证构建；只从 main 发布——手动触发可以选
     # 任意分支，忘勾 build_only 时不能把分支上的代码当正式版发出去。
     # （publish 任务有同样的条件，改一处两处都要改）
@@ -748,10 +762,10 @@ jobs:
 
   publish:
     name: 发布到 crates.io
-    # 与 Release 共享同一组构建门禁：crates.io 的版本发布后**无法删除**
+    # 与 Release 共享同一组门禁：crates.io 的版本发布后**无法删除**
     # （只能 yank，且版本号不能复用），这个不可撤销的动作不能在任何平台
-    # 构建红着的时候发生。所有构建（含 Linux CLI 矩阵）全绿才允许上传。
-    needs: [decide, build-windows, build-android, build-linux, build-linux-cli, build-macos]
+    # 构建或测试红着的时候发生。测试与所有构建（含 Linux CLI 矩阵）全绿才允许上传。
+    needs: [decide, tests, build-windows, build-android, build-linux, build-linux-cli, build-macos]
     # 条件与 release 任务相同，理由见那里（改一处两处都要改）
     if: >-
       needs.decide.outputs.publish == 'true'
