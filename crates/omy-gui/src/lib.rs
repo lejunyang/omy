@@ -142,6 +142,9 @@ pub fn run() {
     // 句柄表在协议线程与命令间共享，让多次 Range 请求复用同一来源。
     let remote_cache: Arc<place_files::RemoteCache> =
         Arc::new(place_files::RemoteCache::from_config());
+    if let Some(c) = remote_cache.snapshot() {
+        std::thread::spawn(move || c.purge_legacy_lists());
+    }
     let place_files: Arc<place_files::PlaceFiles> = Arc::new(place_files::PlaceFiles::new());
     let for_protocol_places = Arc::clone(&place_files);
     // 远程列表缩略图句柄表：文件头 token 刷新目录即清；清晰缩略图额外落盘

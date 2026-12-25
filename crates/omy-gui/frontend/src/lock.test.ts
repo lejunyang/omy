@@ -15,12 +15,18 @@ vi.mock('./api.js', () => ({
   deviceStatus: vi.fn(),
   shareStatus: vi.fn(),
   scanDirectory: vi.fn(),
+  remoteBrowse: vi.fn(),
+  remoteCacheFileStats: vi.fn(async () => []),
+  remoteMetaGet: vi.fn(async () => null),
+  remoteMetaPut: vi.fn(async () => undefined),
+  remoteEffectiveCaps: vi.fn(async () => null),
+  remoteDirProtected: vi.fn(async () => false),
   errCode: () => undefined,
   uiLog: vi.fn(),
 }));
 
 import * as api from './api';
-import { state, lock, applyLockedState } from './store';
+import { state, lock, applyLockedState, navigate, openRemotePlace } from './store';
 
 function seedUnlocked() {
   Object.assign(state, {
@@ -64,6 +70,48 @@ describe('锁定后的界面清理', () => {
     await expect(lock()).rejects.toThrow('boom');
     expect(state.credentials).toBe(0);
     expect(state.container).toBeNull();
+  });
+
+  it('锁定前就在跑的扫描，结果晚到也不能把真名贴回来', async () => {
+    let finish: (rows: any[]) => void = () => {};
+    vi.mocked(api.scanDirectory).mockReturnValue(new Promise((r) => { finish = r; }));
+    vi.mocked(api.browseDirectory).mockImplementation(async () => [
+      { path: '/d/a.omy', name: 'a.omy', is_encrypted: true, unlocked: false, real_name: null },
+    ]);
+    const before = navigate('/d');
+    await vi.waitFor(() => expect(api.scanDirectory).toHaveBeenCalled());
+    await applyLockedState();
+    finish([{ path: '/d/a.omy', id: '1', name: '真名.jpg', unlocked: true }]);
+    await before;
+    // 不这样会怎样：锁定重载的是同一个目录，只比路径的话旧结果会被当成新的
+    expect(state.entries.map((e) => e.real_name)).toEqual([null]);
+  });
+
+  it('锁定后再点云盘位置，看不到上一次的目录内容；加密位置不留磁盘快照', async () => {
+    vi.mocked(api.browseDirectory).mockResolvedValue([]);
+    const places = [
+      { id: 'secret', kind: 'telegram', tg_encrypted: true },
+      { id: 'open', kind: 'telegram', tg_encrypted: false },
+    ];
+    vi.mocked(api.remotePlaceList).mockResolvedValue(places);
+    Object.assign(state, { remotePlaces: places });
+    vi.mocked(api.remoteBrowse).mockResolvedValue([
+      { id: 'tg:1', name: '家庭群', is_dir: true, is_encrypted: true, unlocked: true, real_name: '真名.jpg' },
+    ]);
+    await openRemotePlace('secret');
+    expect(state.remoteItems).toHaveLength(1);
+    expect(api.remoteMetaPut).not.toHaveBeenCalled();
+    await openRemotePlace('open');
+    const saved = new TextDecoder().decode(vi.mocked(api.remoteMetaPut).mock.calls[0][2] as Uint8Array);
+    expect(saved).toContain('家庭群');
+    expect(saved).not.toContain('真名');
+
+    await applyLockedState();
+    vi.mocked(api.remoteBrowse).mockRejectedValue(new Error('locked'));
+    await openRemotePlace('secret');
+    // 不这样会怎样：密码框后面照样列着对话名和解密出来的文件名
+    expect(state.remoteItems).toEqual([]);
+    state.remotePlace = '';
   });
 
   it('并发触发的两次清理只重载一次列表', async () => {

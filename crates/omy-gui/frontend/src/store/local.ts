@@ -888,6 +888,12 @@ export async function restoreStartupDir() {
 /** 本地浏览的代号：每次 navigate +1。与远程浏览的 browseSeq 同一个道理。 */
 let navSeq = 0;
 
+/** 记下此刻的目录，返回一个函数，回答「列表是不是已经换过了」。 */
+export function listingGuard(): () => boolean {
+  const seq = navSeq;
+  return () => seq !== navSeq;
+}
+
 export async function navigate(dir) {
   // 快速连点（双击进目录后立刻点面包屑）时两次读目录并发进行，先发的可能后回。
   // 不比对代号的话，晚到的旧结果会把新目录覆盖掉：界面停在用户已经离开的目录，

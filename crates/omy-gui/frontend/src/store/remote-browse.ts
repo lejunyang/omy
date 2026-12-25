@@ -10,6 +10,7 @@ import { setNotice, state } from './state';
 import { locateFile, locateMessage, tgMsgOfId } from './remote-view';
 import { isVirtualPlace, promptVirtualUnlock } from './virtual';
 import { alignToGrid, viewportFillCount } from './grid';
+import type { RemoteEntry } from '../types';
 import { applyBufferedRemoteEntries, remoteDirCache, remoteFileCacheKeyFor } from './remote-files';
 import { promptTgUnlock, resetRemoteTrail } from './places';
 
@@ -43,6 +44,17 @@ export async function openRemotePlace(id, opts?: { skipReload?: boolean }) {
   // 视图闪一下根列表再跳消息 tab。由调用方负责随后加载目标视图。
   if (opts?.skipReload) return;
   await reloadRemoteDir();
+}
+
+/** 锁定：丢掉所有看过的目录。
+ *
+ * 只清当前这一屏不够——锁定后再点一下位置，会先摆出缓存的上一次内容再去请求，
+ * 密码框后面照样列着对话名和解出来的文件名。代号 +1 让还在路上的请求作废，
+ * 否则它们回来时又会把内容写回来。 */
+export function forgetRemoteDirs() {
+  browseSeq += 1;
+  remoteDirCache.clear();
+  remoteEntryBuffer.clear();
 }
 
 /** 离开远程位置，回到本地浏览。 */
@@ -289,7 +301,7 @@ export async function reloadRemoteDir() {
     // 内存未命中（多半是重启后首次）：尝试读磁盘 meta 缓存，先把上次这一屏
     // 摆出来，避免空屏等网络。磁盘里存的行不带 thumb_token（见落盘处的说明），
     // 缩略图/头像由后台事件重新补上。
-    const diskRows = await loadDirSnapshotFromDisk(ckey);
+    const diskRows = isEncryptedPlace(placeAtStart) ? null : await loadDirSnapshotFromDisk(ckey);
     if (diskRows && diskRows.length && !stale()) {
       cachedRows = diskRows;
       remoteDirCache.set(ckey, diskRows);
@@ -334,7 +346,7 @@ export async function reloadRemoteDir() {
     // 写透磁盘 meta（重启后可先出）：去掉 thumb_token——它是会话内 PlaceThumbs
     // 的句柄，重启后失效，存了会让重启后短暂显示裂图。缩略图/头像自有各自的
     // 磁盘缓存(rthumbs)与后台回填，列表 meta 只负责「名字/大小/结构」这一层。
-    void saveDirSnapshotToDisk(ckey, rows);
+    void saveDirSnapshotToDisk(placeAtStart, ckey, rows);
     void refreshCacheStats(state.remotePlace, rows);
     // 取满一页就假定还有更多。只对「对话内层」成立：根目录列的是对话
     // （不分页），WebDAV 的 PROPFIND 也是一次列全。对话内按本次请求的
@@ -630,15 +642,20 @@ export const remoteEntryBuffer = new Map();
 
 /** 暂存区的键。用 \u0000 分隔是因为它不可能出现在位置 id 或对话 id 里；
  *  用 ':' 会和 Telegram 的 `tg:<对话>:<消息>` 撞上。 */
-/** 把一屏列表快照存进磁盘 meta 缓存（kind='list'）。
- *  去掉 thumb_token（会话句柄，重启失效）；只留名字/大小/结构等可明文项。
- *  真实文件名(.omy 解密名)不在 browse 返回里、不会进这里，隐私安全。 */
-async function saveDirSnapshotToDisk(key, rows) {
+/** 用户给这个位置设了密码。它的对话名和文件名都是受保护的内容，不能落盘。 */
+function isEncryptedPlace(id: string): boolean {
+  return !!state.remotePlaces.find((x) => x.id === id)?.tg_encrypted;
+}
+
+/** 把一屏列表快照存进磁盘 meta 缓存（kind='list'）。快照是明文，所以：
+ *  加密的位置整个不存；.omy 解出来的信息去掉（头部命中缓存时 browse 会直接带着
+ *  真名返回）；thumb_token 是会话句柄，重启失效，也去掉。 */
+async function saveDirSnapshotToDisk(place: string, key: string, rows: RemoteEntry[]) {
+  if (isEncryptedPlace(place)) return;
   try {
-    const slim = rows.map((r) => {
-      const { thumb_token, ...rest } = r;
-      return rest;
-    });
+    const slim = rows.map(({ thumb_token, real_name, plaintext_size, ...rest }) => (
+      { ...rest, unlocked: false }
+    ));
     const json = JSON.stringify(slim);
     const bytes = new TextEncoder().encode(json);
     await api.remoteMetaPut('list', key, bytes);

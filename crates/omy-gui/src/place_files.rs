@@ -78,6 +78,13 @@ impl RemoteCache {
             }
     }
 
+    /// 删掉全部列表快照等元数据。它们是明文，有位置改成加密时必须清。
+    pub fn clear_meta(&self) {
+        if let Some(c) = self.snapshot() {
+            c.clear_meta();
+        }
+    }
+
     /// 读一份元数据 blob。未命中 / 缓存不可用返回 `None`。
     #[must_use]
     pub fn get_meta(&self, kind: &str, key: &str) -> Option<Vec<u8>> {

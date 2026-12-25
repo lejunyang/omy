@@ -975,6 +975,7 @@ pub(crate) fn telegram_session_unlocked(place_id: &str, state: &crate::commands:
 pub fn telegram_place_encrypt(
     state: tauri::State<'_, crate::commands::Shared>,
     vault_reg: tauri::State<'_, Arc<crate::vault_reg::VaultRegistry>>,
+    cache: tauri::State<'_, Arc<crate::place_files::RemoteCache>>,
     place_id: String,
     password: String,
     kdf_profile: Option<String>,
@@ -989,6 +990,8 @@ pub fn telegram_place_encrypt(
     let app = config_app_id();
     tgsession::encrypt_place_with_password(&app, &place_id, password.as_bytes(), params, &session_keks)
         .map_err(|e| CmdError::with("tg_encrypt_failed", detail(&e.to_string())))?;
+    // 加密之前浏览留下的列表快照是明文，里面有对话名和文件名
+    cache.clear_meta();
     // 加密刚落盘，pw_kdf 已可读出：登记进全局 vault 表，让这个位置密码与
     // 其它同密码的库互通。
     if let Ok(Some(v)) = tgsession::place_vault(&place_id) {

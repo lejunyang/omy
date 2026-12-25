@@ -44,7 +44,14 @@ pub const BLOCK_SIZE: u64 = 1024 * 1024;
 /// `desktop.ini` 可能被资源管理器/Defender 短暂打开，强删会让整个
 /// `remove_dir_all` 失败、反而留下真正的数据块）。缓存键是两级十六进制路径，
 /// 绝不会与这些名字冲突。
-const MARKER_FILES: &[&str] = &["desktop.ini", ".metadata_never_index", ".nomedia"];
+const MARKER_FILES: &[&str] =
+    &["desktop.ini", ".metadata_never_index", ".nomedia", LEGACY_META_PURGED];
+
+/// 旧版列表快照已经清理过的记号，见 [`BlockCache::purge_legacy_lists`]。
+const LEGACY_META_PURGED: &str = ".legacy-lists-purged";
+
+/// 元数据所在的子目录名。
+const META_DIR: &str = "meta";
 
 /// 判断一个文件名是否为目录标记文件。
 fn is_marker(name: &std::ffi::OsStr) -> bool {
@@ -329,23 +336,57 @@ impl BlockCache {
         write_block(&self.path_of(place, id, block), data);
     }
 
-    /// 元数据命名空间前缀。对话列表/头像/列表快照等**不是文件内容块**，但同样
-    /// 值得跨重启缓存。把它们当作 `place = "meta:<kind>"` 的整块 blob 存进同一
-    /// 临时层：**天然共用 LRU、同一 `cache_limit`、同一淘汰**，除永久层外一切都
-    /// 在 LRU 里——这正是「不再另造一套缓存设施」的做法。
+    /// 元数据 blob 的路径。对话列表/头像/列表快照等**不是文件内容块**，但同样
+    /// 值得跨重启缓存。它们放在临时层的一个子目录里：**天然共用 LRU、同一
+    /// `cache_limit`、同一淘汰**，不必再造一套缓存设施。
+    ///
+    /// 单独成目录是为了能只清掉它们：快照里是明文的对话名与文件名，位置改成
+    /// 加密之后必须删，而内容块是密文，没必要陪着重新下载。
     ///
     /// 元数据永远走临时层（不 pin）：它会变、也不值得永久占坑。
-    fn meta_place(kind: &str) -> String {
-        format!("meta:{kind}")
+    fn meta_path(&self, kind: &str, key: &str) -> PathBuf {
+        // kind 也过一遍哈希：它来自前端，原样拼进路径就能带着 `..` 跳出缓存目录
+        self.root.join(META_DIR).join(digest_hex(&[kind.as_bytes()])).join(digest_hex(&[key.as_bytes()]))
     }
 
-    /// 存一份元数据 blob（整块，block=0）。`kind` 分命名空间（dialogs/avatar/
+    /// 删掉全部元数据 blob，内容块不动。
+    pub fn clear_meta(&self) {
+        let _ = std::fs::remove_dir_all(self.root.join(META_DIR));
+    }
+
+    /// 清掉旧版本写下的列表快照，只做一次。
+    ///
+    /// 旧版把快照和内容块混在同一批哈希目录里，加密位置的对话名也在其中，而且
+    /// 从路径上认不出来，只能按开头的字节找。误删一个内容块只是多下载一次。
+    /// 要打开每个缓存文件看几个字节，缓存大时较慢，调用方应放到后台线程。
+    pub fn purge_legacy_lists(&self) {
+        use std::io::Read as _;
+        const ROWS: &[u8] = b"[{\"id\":";
+        let done = self.root.join(LEGACY_META_PURGED);
+        if done.exists() {
+            return;
+        }
+        let meta = self.root.join(META_DIR);
+        for (path, _, _) in walk(&self.root) {
+            let mut head = Vec::with_capacity(ROWS.len());
+            let is_list = !path.starts_with(&meta)
+                && std::fs::File::open(&path)
+                    .and_then(|f| f.take(ROWS.len() as u64).read_to_end(&mut head))
+                    .is_ok()
+                && head == ROWS;
+            if is_list {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = std::fs::write(done, b"");
+    }
+
+    /// 存一份元数据 blob。`kind` 分命名空间（dialogs/avatar/
     /// list/...），`key` 建议带新鲜度因子或用内容 hash，见各调用点。
     ///
     /// 写完顺手 `evict` 一次，让元数据也受 `cache_limit` 约束、不无限堆积。
     pub fn put_meta(&self, kind: &str, key: &str, data: &[u8]) {
-        let place = Self::meta_place(kind);
-        write_block(&self.path_of(&place, key, 0), data);
+        write_block(&self.meta_path(kind, key), data);
         // 元数据通常很小，但海量小对象累积也可能超限；写后淘汰一次。
         // keep 为空：元数据没有「正在使用中不能删」的块（读到就整体拿走了）。
         self.evict(&[]);
@@ -354,8 +395,7 @@ impl BlockCache {
     /// 读一份元数据 blob。未命中或读失败返回 `None`（降级为走网络重取）。
     #[must_use]
     pub fn get_meta(&self, kind: &str, key: &str) -> Option<Vec<u8>> {
-        let place = Self::meta_place(kind);
-        let p = self.path_of(&place, key, 0);
+        let p = self.meta_path(kind, key);
         let data = std::fs::read(&p).ok()?;
         // 命中即更新访问时间，供 LRU 判「最近用过」
         filetime_touch(&p, std::time::SystemTime::now());
@@ -759,6 +799,31 @@ mod tests {
                 c.used()
             );
         }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 位置改成加密后，它的对话名和文件名不能继续明文留在缓存目录里。
+    #[test]
+    fn clearing_metadata_removes_every_plaintext_list_but_keeps_content() {
+        let d = tmp("meta-clear");
+        let c = BlockCache::new(&d, 0).expect("建缓存");
+        let block: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        c.put("tg", "tg:1:2", 0, &block);
+        c.put_meta("list", "tg\0", b"[{\"id\":\"1\"}]");
+        // 前端传来的 kind 不能跳出缓存目录
+        c.put_meta("../../escape", "k", b"x");
+        assert!(walk(&d).iter().all(|(p, _, _)| p.starts_with(&d)));
+        // 旧版把快照当内容块存，路径上分不出来
+        c.put("meta:list", "tg\0", 0, "[{\"id\":\"1\",\"name\":\"家庭群\"}]".as_bytes());
+
+        c.purge_legacy_lists();
+        assert!(c.get("meta:list", "tg\0", 0).is_none(), "旧版写下的对话名仍留在磁盘上");
+        assert!(c.get_meta("list", "tg\0").is_some(), "新版的快照不该被当成旧的删掉");
+
+        c.clear_meta();
+        assert!(c.get_meta("list", "tg\0").is_none());
+        // 不这样会怎样：加密一个位置，所有网盘的缓存都要重新下载
+        assert_eq!(c.get("tg", "tg:1:2", 0).as_deref(), Some(&block[..]));
         std::fs::remove_dir_all(&d).ok();
     }
 

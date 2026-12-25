@@ -1119,6 +1119,14 @@ function closeDecryptedViews() {
   keyTarget.value = null;
   recoveryDlg.value = null;
   showUnlock.value = false;
+  showPasswordManager.value = false;
+  passwordManagerEntries.value = [];
+  encryptCredential.value = null;
+  // 加密框里是刚输的新密码，而且锁定会清空选择，它也没有可加密的对象了
+  showEncrypt.value = false;
+  showRestore.value = false;
+  nameDlg.value = null;
+  pendingOpen.value = null;
 }
 
 /** 从设备面板发起连接。 */

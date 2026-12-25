@@ -7,9 +7,9 @@
 import * as api from '../api';
 import * as i18n from '../i18n';
 import { setNotice, state } from './state';
-import { refreshDeviceOverview, reload } from './local';
+import { listingGuard, refreshDeviceOverview, reload } from './local';
 import { reloadRemotePlaces } from './virtual';
-import { leaveRemotePlace, reloadRemoteDir } from './remote-browse';
+import { forgetRemoteDirs, leaveRemotePlace, reloadRemoteDir } from './remote-browse';
 
 /** 用一个密码试解锁当前目录。 */
 /**
@@ -191,12 +191,14 @@ export async function refreshKnown() {
     return;
   }
   const dir = state.cwd;
+  const stale = listingGuard();
   try {
     // scan_directory 会把结果存进后端状态，预览时按 id 取
     const files = await api.scanDirectory(dir, false);
     // 列目录不再等这次扫描（navigate 先收起加载态），扫描期间用户可能已经进了
     // 别的目录：旧结果不能覆盖新目录的索引
-    if (state.cwd !== dir) return;
+    // 锁定会重载同一个目录，只比路径挡不住：锁定前扫出来的真名会贴回列表
+    if (stale()) return;
     const map = {};
     for (const f of files) map[f.path] = f;
     state.known = map;
@@ -264,6 +266,10 @@ async function clearLockedState() {
     }
   }
   state.selected = [];
+  // 「重试失败的文件」里存着新旧两个密码；提示条和进度条上可能写着真实文件名
+  state.retry = null;
+  state.notice = '';
+  if (state.progress) state.progress = { ...state.progress, name: '' };
   state.pairedCount = 0;
   // 容器视图里列的是解密出来的文件名，锁定后不该继续可见。
   // 下面还有一道 watch 兜着，两道都要：这一行是主路径，
@@ -279,6 +285,7 @@ async function clearLockedState() {
   // 文件/消息列表与当前位置），并重载侧栏位置，让锁徽标统一回到闭合锁。
   // 不做这步的话，本地锁了但右侧还停在已解密的远程内容、侧栏仍显示开口锁。
   if (state.remotePlace) leaveRemotePlace();
+  forgetRemoteDirs();
   await reloadRemotePlaces();
   // 重新载入让加密文件回到锁定显示。
   // 不能只改本地字段——那样万一漏改一处就是信息泄露
