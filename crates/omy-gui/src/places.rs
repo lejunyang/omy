@@ -107,6 +107,11 @@ pub struct PlaceRegistry {
     /// 依赖当下的内存与磁盘状态，而那两者都可能刚好为空；
     /// 单调递增则不依赖任何外部事实。
     next_seq: Mutex<usize>,
+    /// 配置里存着密码、但这次运行还没能打开的位置。
+    ///
+    /// 系统钥匙串暂时锁着时就是这样。保存时要把原来的信封原样留着，否则随便改个
+    /// 别的位置，这些密码就被写成空，再也找不回来。
+    unopened: Mutex<std::collections::HashSet<String>>,
     /// 建连排队，见 [`crate::connect_gate`]。
     pub connecting: crate::connect_gate::ConnectGate,
 }
@@ -534,12 +539,48 @@ impl PlaceRegistry {
         // 飞书注册已单独原子保存。这里保留磁盘最新飞书记录，仅删除本进程明确移除的 id；
         // 否则 GUI 旧快照会覆盖 CLI 新授权的位置，跨进程锁本身不能解决旧数组回写。
         let mut removed = self.removed_feishu.lock().map_err(|_| "注册表锁失效".to_owned())?;
+        let unopened = self.unopened.lock().map_err(|_| "注册表锁失效".to_owned())?.clone();
         let result = omy_config::Config::update(|fresh| {
+            let mut saved = saved;
+            Self::keep_secrets(&fresh.remote.places, &mut saved, &unopened, key.is_some());
             fresh.remote.places = Self::preserve_latest_feishu(&fresh.remote.places, &saved, &removed);
             Ok::<(), omy_config::Error>(())
         }).map_err(|e| e.to_string());
         if result.is_ok() { removed.clear(); }
         result
+    }
+
+    /// 封不出新信封的密码，保留配置里原来那份。
+    ///
+    /// `can_seal` 为 `false` 时所有密码都封不了，连这次已经打开的也一样。
+    fn keep_secrets(
+        fresh: &[omy_config::SavedPlace],
+        saved: &mut [omy_config::SavedPlace],
+        unopened: &std::collections::HashSet<String>,
+        can_seal: bool,
+    ) {
+        for p in saved.iter_mut().filter(|p| p.kind == "webdav" && p.secret.is_none()) {
+            if (!can_seal || unopened.contains(&p.id))
+                && let Some(old) = fresh.iter().find(|o| o.id == p.id)
+            {
+                p.secret.clone_from(&old.secret);
+            }
+        }
+    }
+
+    /// 启动时没能打开的密码，用到这个位置时再试一次。
+    ///
+    /// 登录系统后自动启动时，钥匙串往往还锁着。只在启动时试一次的话，这个位置要到
+    /// 下次重启才连得上。
+    pub fn retry_password(&self, id: &str) {
+        if !self.unopened.lock().is_ok_and(|s| s.contains(id)) {
+            return;
+        }
+        if let Ok(cfg) = omy_config::Config::load()
+            && let Some(sp) = cfg.remote.places.iter().find(|p| p.id == id)
+        {
+            self.restore_webdav(sp, Self::protect_key().as_ref());
+        }
     }
 
     fn preserve_latest_feishu(fresh: &[omy_config::SavedPlace], snapshot: &[omy_config::SavedPlace], removed: &std::collections::HashSet<String>) -> Vec<omy_config::SavedPlace> {
@@ -665,11 +706,18 @@ impl PlaceRegistry {
     /// 恢复一个 WebDAV 位置，返回存着的密码是不是没能打开；不是 WebDAV 或地址坏了
     /// 时返回 `None`。
     ///
-    /// 打不开密码的位置照样恢复，只是没有密码。
+    /// 打不开密码的位置照样恢复，只是没有密码，并记进 `unopened`。
     fn restore_webdav(&self, sp: &omy_config::SavedPlace, key: Option<&omy_secret::ProtectKey>) -> Option<bool> {
         // 信封解析与密码解密在 placebook（与 CLI 同一份）
         let (cfg, unopened) = saved_to_webdav(sp, key)?;
         let store = WebDavStore::new(cfg).ok()?;
+        if let Ok(mut set) = self.unopened.lock() {
+            if unopened {
+                set.insert(sp.id.clone());
+            } else {
+                set.remove(&sp.id);
+            }
+        }
         self.put(Arc::new(Place {
             id: sp.id.clone(),
             name: sp.name.clone(),
@@ -875,6 +923,30 @@ mod tests {
         } else {
             eprintln!("跳过密码断言：当前环境没有可用的凭据后端");
         }
+    }
+
+    /// 打不开的密码，之后保存别的东西时要原样留着；用户清掉的才真的清掉。
+    ///
+    /// 不这样会怎样：开机自启时钥匙串还锁着，随后改一下别的位置，所有网盘密码就被
+    /// 写成空，以后钥匙串打开了也找不回来。
+    #[test]
+    fn unopened_passwords_survive_a_save() {
+        let sealed = Some(toml::Value::String(String::from("信封")));
+        let place = |id: &str, secret: Option<toml::Value>| omy_config::SavedPlace {
+            secret,
+            ..webdav_to_saved(id, "NAS", &cfg(true), None)
+        };
+        let fresh = [place("p1", sealed.clone()), place("p2", sealed.clone())];
+        let unopened = std::collections::HashSet::from([String::from("p1")]);
+
+        let mut saved = [place("p1", None), place("p2", None)];
+        PlaceRegistry::keep_secrets(&fresh, &mut saved, &unopened, true);
+        assert_eq!(saved[0].secret, sealed);
+        assert_eq!(saved[1].secret, None, "能封却是空的，说明本来就不要密码");
+
+        let mut saved = [place("p1", None), place("p2", None)];
+        PlaceRegistry::keep_secrets(&fresh, &mut saved, &unopened, false);
+        assert_eq!(saved[1].secret, sealed, "这会儿封不了，打开过的也得留着");
     }
 
     /// 解不开密码时，位置照样要恢复出来，只是没有密码。

@@ -1185,6 +1185,7 @@ pub async fn ensure_connected(
     place_id: &str,
     keks: &[omy_core::crypto::Kek],
 ) -> CmdResult<()> {
+    reg.retry_password(place_id);
     // 位置不存在由调用方自己报，这里不越俎代庖
     if reg.get(place_id).is_none_or(|p| p.kind != "telegram") {
         return Ok(());
