@@ -232,6 +232,8 @@ pub struct Transfers {
     handles: Mutex<Vec<Arc<TaskHandle>>>,
     // 子任务可能先完成，扫描是否结束不能从子任务数量猜，否则总任务过早 Done。
     scanning: Mutex<std::collections::BTreeSet<u64>>,
+    /// 没列完就中断了的批次。找到的全部成功也不能算完成，还有没找到的。
+    interrupted: Mutex<std::collections::BTreeSet<u64>>,
     pacer: Mutex<Pacer>,
 }
 
@@ -449,6 +451,12 @@ impl Transfers {
         self.refresh_group(app, parent_id);
     }
 
+    /// 没列完就中断了：已经找到的照样执行，总任务最后记成没做完。
+    pub fn interrupt_group_scan(&self, app: &tauri::AppHandle, parent_id: u64) {
+        if let Ok(mut interrupted) = self.interrupted.lock() { interrupted.insert(parent_id); }
+        self.finish_group_scan(app, parent_id);
+    }
+
     /// 按子任务实时汇总父任务状态与进度。
     pub fn refresh_group(&self, app: &tauri::AppHandle, parent_id: u64) {
         if self.refresh_group_state(parent_id)
@@ -479,6 +487,7 @@ impl Transfers {
             }
         }
         let scanning = self.scanning.lock().is_ok_and(|s| s.contains(&parent_id));
+        let interrupted = self.interrupted.lock().is_ok_and(|s| s.contains(&parent_id));
         let Some(parent) = tasks.iter_mut().find(|task| task.id == parent_id) else { return false };
         parent.total = total;
         parent.done = done;
@@ -489,6 +498,8 @@ impl Transfers {
                 TaskState::Running
             } else if failed {
                 TaskState::Failed { code: String::from("remote_batch_partial"), retryable }
+            } else if interrupted {
+                TaskState::Failed { code: String::from("remote_scan_interrupted"), retryable: false }
             } else if canceled && done == 0 {
                 TaskState::Canceled
             } else {
@@ -724,8 +735,10 @@ impl Transfers {
                 keep
             });
         }
-        if let Ok(mut scanning) = self.scanning.lock() {
-            scanning.retain(|id| !removed.contains(id));
+        for marks in [&self.scanning, &self.interrupted] {
+            if let Ok(mut marks) = marks.lock() {
+                marks.retain(|id| !removed.contains(id));
+            }
         }
         self.notify(app);
         removed
@@ -786,6 +799,41 @@ mod tests {
         assert_eq!(p.ask(at(130)), Pace::After(std::time::Duration::from_millis(70)), "补发之后的变化要另约");
         p.fire(at(200));
         assert_eq!(p.ask(at(400)), Pace::Now, "隔得久了就立即通知");
+    }
+
+    /// 列到一半断了：找到的照样做完，总任务记成没做完。
+    ///
+    /// 不这样会怎样：找到的几百个文件永远停在「等待中」；或者全部成功后总任务
+    /// 显示完成，用户以为整个对话都缓存好了。
+    #[test]
+    fn an_interrupted_scan_never_counts_as_complete() {
+        let t = Transfers::default();
+        let task = |id, parent_id, state| Task {
+            id,
+            parent_id,
+            is_group: parent_id.is_none(),
+            skipped: false,
+            kind: TaskKind::Download,
+            name: String::new(),
+            target: String::new(),
+            done: 0,
+            total: 0,
+            state,
+        };
+        let waiting = || TaskState::Waiting { until_secs: None };
+        *t.tasks.lock().unwrap() =
+            vec![task(1, None, TaskState::Running), task(2, Some(1), waiting()), task(3, Some(1), waiting())];
+        t.interrupted.lock().unwrap().insert(1);
+        let finish = |id: u64| {
+            t.tasks.lock().unwrap().iter_mut().find(|x| x.id == id).unwrap().state = TaskState::Done;
+            t.refresh_group_state(1)
+        };
+        assert!(!finish(2), "还有一个没做完");
+        assert_eq!(t.list().remove(0).state, TaskState::Running);
+        assert!(finish(3));
+        let parent = t.list().remove(0);
+        assert_eq!((parent.done, parent.total), (2, 2));
+        assert!(matches!(parent.state, TaskState::Failed { code, .. } if code == "remote_scan_interrupted"));
     }
 
     /// 限流时显示倒计时，过后恢复；不碰用户暂停的、也不碰还在排队的任务。

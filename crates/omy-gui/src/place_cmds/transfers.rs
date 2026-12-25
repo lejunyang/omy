@@ -231,23 +231,11 @@ pub async fn telegram_cache_all(
                 true
             })
             .await;
-        if let Err(error) = scan {
-            xfer_for_scan.finish(
-                &app_for_scan,
-                parent_id,
-                crate::transfers::TaskState::failed(to_cmd_err(&error).code),
-            );
-            return;
-        }
-        // 扫描结束后若一个候选都没有，总任务直接完成；否则由子任务汇总驱动。
-        if xfer_for_scan.child_ids(parent_id).is_empty() {
-            xfer_for_scan.finish(
-                &app_for_scan,
-                parent_id,
-                crate::transfers::TaskState::Done,
-            );
-        } else {
-            xfer_for_scan.finish_group_scan(&app_for_scan, parent_id);
+        // 没列完时，已经找到的照样下。原来直接把总任务记成失败就返回，找到的那些
+        // 永远停在「等待中」，取消和重试都碰不到它们
+        match scan {
+            Ok(_) => xfer_for_scan.finish_group_scan(&app_for_scan, parent_id),
+            Err(_) => xfer_for_scan.interrupt_group_scan(&app_for_scan, parent_id),
         }
         pump_cache_batches(
             app_for_scan,
