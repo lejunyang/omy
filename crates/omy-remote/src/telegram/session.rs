@@ -97,6 +97,17 @@ pub struct SavedSession {
     pub dc_options: Vec<DcOption>,
 }
 
+impl SavedSession {
+    /// 用哪个应用身份接着连，见 [`SessionIdentity::app_for`]。
+    ///
+    /// # Errors
+    ///
+    /// 建它用的那对自定义身份已经不在配置里。
+    pub fn app(&self, configured: &AppId) -> Result<AppId, SessionError> {
+        Ok(SessionIdentity { api_id: self.api_id }.app_for(configured)?)
+    }
+}
+
 /// 登录态持久化可能出的问题。
 ///
 /// 分得细是因为**界面要给的话完全不同**：没有凭据库要告诉用户「这台机器上
@@ -281,9 +292,7 @@ pub fn save(
     app: &AppId,
     account: &str,
 ) -> Result<PathBuf, SessionError> {
-    let saved = extract(session, app)?;
-    let path = session_path_of(account)?;
-    save_to(&saved, &path)
+    save_current(&extract(session, app)?, account)
 }
 
 /// 把一份现成的登录态落到某个账号的**产品路径**。
@@ -1313,7 +1322,7 @@ mod tests {
         let dir = std::env::temp_dir().join("omy-tg-session-test-3");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(TEST_FILE);
-        save_to(&saved(2040), &path).expect("写盘");
+        save_to(&saved(777), &path).expect("写盘");
 
         let mine = AppId::custom(4242, "0123456789abcdef0123456789abcdef").expect("合法");
         // 不用 expect_err：那要求 Ok 侧实现 Debug，而 SavedSession **刻意没有**
@@ -1323,7 +1332,7 @@ mod tests {
             panic!("api_id 不同必须被拒");
         };
         let text = err.to_string();
-        assert!(text.contains("2040") && text.contains("4242"), "{text}");
+        assert!(text.contains("777") && text.contains("4242"), "{text}");
         assert!(
             matches!(err, SessionError::Mismatch(_)),
             "必须归为「api_id 变了」，而不是笼统的读取失败"

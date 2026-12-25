@@ -122,7 +122,7 @@ pub async fn connect_saved(
     account: &str,
 ) -> Result<Connection, ConnectError> {
     let saved = session::load(app, account)?.ok_or(ConnectError::NoSession)?;
-    connect_with(&saved, app, device, proxy).await
+    connect_with(&saved, &saved.app(app)?, device, proxy).await
 }
 
 /// 用一批已解锁的 KEK 解开加密的 session 再连（per-place 槽格式）。
@@ -153,7 +153,7 @@ pub async fn connect_saved_with_keks(
         session::LoadOutcome::Locked => return Err(ConnectError::Locked),
         session::LoadOutcome::Absent => return Err(ConnectError::NoSession),
     };
-    connect_with(&saved, app, device, proxy).await
+    connect_with(&saved, &saved.app(app)?, device, proxy).await
 }
 
 /// 用「本进程能拿到的全部钥匙」连一个位置：机器回退 KEK + 现场密码派生出的 KEK。
