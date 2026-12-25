@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./api', () => ({ lock: vi.fn() }));
+const hideInRecents = vi.hoisted(() => vi.fn());
+vi.mock('./mobile-platform', () => ({ hideInRecents }));
 
 import { configureAutoLock, initAutoLock, markActive, playing } from './autolock';
 
@@ -38,5 +40,15 @@ describe('自动锁定', () => {
     vi.advanceTimersByTime(3600_000);
     markActive();
     expect(lock).not.toHaveBeenCalled();
+  });
+
+  it('「切后台立即锁定」同时让最近任务里看不到画面', () => {
+    configureAutoLock({ auto_lock_secs: 0, lock_on_background: true });
+    // 不这样会怎样：系统在切走的瞬间截图，页面还没换成锁定界面，设置里承诺的
+    // 「防任务切换器截图」在 Android 上完全不起作用
+    expect(hideInRecents).toHaveBeenLastCalledWith(true);
+    // 关掉设置要恢复，否则旧版 Android 上会一直不能截屏
+    configureAutoLock({ auto_lock_secs: 0, lock_on_background: false });
+    expect(hideInRecents).toHaveBeenLastCalledWith(false);
   });
 });

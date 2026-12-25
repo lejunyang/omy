@@ -775,7 +775,7 @@
     "keepassxc_proxy_desc": "标准安装会自动探测。使用便携版时填写 keepassxc-proxy.exe 的完整路径；路径失效时不会悄悄回退到另一份程序。",
     "background": "切到后台",
     "lock_on_background": "切到后台时立即锁定",
-    "lock_on_background_desc": "开启后切到后台的瞬间立即锁定（播放中也锁），可防任务切换器截图泄露；关闭时切后台只按闲置计时，播放中不会被锁。",
+    "lock_on_background_desc": "开启后切到后台的瞬间立即锁定（播放中也锁）。在 Android 上，离开应用后「最近任务」里也不再显示应用画面；Android 12 及更早的版本会因此同时禁止截屏。关闭时切后台只按闲置计时，播放中不会被锁。",
     "temp_plaintext": "临时明文",
     "wipe_temp": "外部程序关闭后立即删除",
     "session": "当前会话",

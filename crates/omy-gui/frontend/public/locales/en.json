@@ -775,7 +775,7 @@
     "keepassxc_proxy_desc": "Standard installations are detected automatically. For a portable build, enter the full path to keepassxc-proxy.exe; an invalid explicit path never falls back silently to another binary.",
     "background": "Backgrounding",
     "lock_on_background": "Lock immediately when backgrounded",
-    "lock_on_background_desc": "When on, locks the instant you background the app (even during playback) to prevent task-switcher snapshots; when off, backgrounding only counts as idle and playback is not locked.",
+    "lock_on_background_desc": "When on, omy locks the moment it goes to the background, even during playback. On Android the recent apps screen also stops showing the app content once you leave; on Android 12 and earlier this blocks screenshots too. When off, going to the background only counts as idle time, and playback is never locked.",
     "temp_plaintext": "Temporary plaintext",
     "wipe_temp": "Delete as soon as the external app closes",
     "session": "Current session",

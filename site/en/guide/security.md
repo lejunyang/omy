@@ -38,7 +38,7 @@ Every encryption tool has limits. Using one outside its design goals produces a 
 
 **Fully hiding metadata.** File sizes, counts and modification times are visible by default.
 
-**Screenshots or screen recording while unlocked.** Once content is on screen it is beyond control.
+**Screenshots or screen recording while unlocked.** Once content is on screen it is beyond control. The Android recent apps screen is an exception: turn on locking when the app goes to the background in Settings and it no longer shows the app content once you have left the app. Android 12 and earlier have no separate switch, so screenshots and screen casting are blocked too.
 
 **Secure erasure on SSDs.** Wear levelling and TRIM make overwrite-based erasure physically unreliable, so omy deliberately **does not offer** a "secure delete" feature — promising something unachievable is worse than not offering it.
 

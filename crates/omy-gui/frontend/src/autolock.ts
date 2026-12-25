@@ -22,6 +22,7 @@
 
 import { ref } from 'vue';
 import * as api from './api';
+import { hideInRecents } from './mobile-platform';
 
 /** 上次活跃时间戳。 */
 let lastActive = Date.now();
@@ -116,6 +117,7 @@ export function configureAutoLock(security) {
   idleMs = Math.max(0, Number(security?.auto_lock_secs || 0)) * 1000;
   // 只有显式 true 才立即锁；缺省/旧配置缺字段时按默认（切后台只算闲置）
   lockOnBackground = security?.lock_on_background === true;
+  hideInRecents(lockOnBackground);
 
   if (timer) {
     clearInterval(timer);

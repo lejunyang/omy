@@ -46,7 +46,7 @@ describe('Android 返回处理栈', () => {
 
   it('视频横屏同时切换根样式和原生方向', async () => {
     const setVideoLandscape = vi.fn();
-    window.omyAndroid = { setVideoLandscape };
+    window.omyAndroid = { setVideoLandscape, setHideInRecents: vi.fn() };
     const { requestVideoLandscape } = await import('./mobile-platform');
 
     requestVideoLandscape(true);
