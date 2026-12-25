@@ -38,7 +38,7 @@ async function invoke<T = unknown>(command: string, args?: Record<string, unknow
 }
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import type {
+import type { DeviceKeyEnrollResult,
   FeishuAppPreflight,
   FeishuLoginRequest,
   FeishuPermissionReport,
@@ -228,7 +228,8 @@ export const deviceKeyStatus = (dir: any): Promise<any> => invoke('device_key_st
 export const deviceKeyUnlock = (dir: any): Promise<any> => invoke('device_key_unlock', { dir });
 
 /** 给这个位置启用免密解锁。需要先验一次密码，之后会弹 Hello。 */
-export const deviceKeyEnroll = (path: any, password: any): Promise<any> => invoke('device_key_enroll', { path, password });
+export const deviceKeyEnroll = (path: string, password: string): Promise<DeviceKeyEnrollResult> =>
+  invoke('device_key_enroll', { path, password });
 
 /** 关闭免密解锁。只清这台机器上保管的密钥，文件不动。 */
 export const deviceKeyForget = (dir: any): Promise<any> => invoke('device_key_forget', { dir });

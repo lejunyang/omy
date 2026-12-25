@@ -819,26 +819,19 @@ const DEVICE_SERVICE: &str = "omy";
 ///
 /// 这台机器不支持设备密钥、密码不对、文件读写失败时返回错误。
 fn device(ctx: &Ctx<'_>, a: &DeviceArgs) -> Result<()> {
-    // 目录也要支持：树形的每个文件都用同一个 vault_salt，
-    // 所以设备密钥对整棵树是一把
-    let sample = if a.file.is_dir() {
-        omy_core::tree::find_any_file(&a.file).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} 看起来不是加密过的文件夹（里面找不到任何 .omy 文件）",
-                a.file.display()
-            )
-        })?
-    } else {
-        a.file.clone()
-    };
-    let head = read_prefix(&sample, omy_core::scan::MIN_PROBE_SIZE)?;
-    let h = omy_core::file::peek_header(&head)?;
-    let id = omy_core::devicekey::slot_id(&h.vault_salt);
-
+    // 一把设备密钥只管一个库，而普通文件夹里可能有好几个
+    let ids: Vec<String> = omy_core::devicekey::vaults_at(&a.file)
+        .with_context(|| format!("读取 {} 失败", a.file.display()))?
+        .iter()
+        .map(omy_core::devicekey::slot_id)
+        .collect();
+    if ids.is_empty() {
+        bail!("{} 里没有加密文件", a.file.display());
+    }
     match a.action {
-        DeviceAction::Status => device_status(ctx, a, &id),
-        DeviceAction::Add => device_add(ctx, a, &h, &sample, &id),
-        DeviceAction::Remove => device_remove(ctx, a, &id),
+        DeviceAction::Status => device_status(ctx, a, &ids),
+        DeviceAction::Add => device_add(ctx, a),
+        DeviceAction::Remove => device_remove(ctx, a, &ids),
     }
 }
 
@@ -855,7 +848,7 @@ fn device_protector() -> Result<Box<dyn omy_secret::Protector>> {
     })
 }
 
-fn device_status(ctx: &Ctx<'_>, a: &DeviceArgs, id: &str) -> Result<()> {
+fn device_status(ctx: &Ctx<'_>, a: &DeviceArgs, ids: &[String]) -> Result<()> {
     // 探测本身不该弹 Hello——用户只是想看看状态。
     // 所以只问「有没有这条记录」，不去解封它
     let p = match device_protector() {
@@ -877,7 +870,7 @@ fn device_status(ctx: &Ctx<'_>, a: &DeviceArgs, id: &str) -> Result<()> {
     // 钥匙串后端则回退到 retrieve（那些后端本来就不弹窗）。
     // 曾误写成 retrieve().is_ok()，导致 `omy key device status` 一跑就弹一次
     // 指纹确认——用户只是想看看状态。
-    let enrolled = omy_secret::Protector::has(&p, id);
+    let enrolled = ids.iter().any(|id| omy_secret::Protector::has(&p, id));
     let bio = omy_secret::Protector::name(&p).to_owned();
     let human = if enrolled {
         format!(
@@ -905,13 +898,7 @@ fn device_status(ctx: &Ctx<'_>, a: &DeviceArgs, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn device_add(
-    ctx: &Ctx<'_>,
-    a: &DeviceArgs,
-    h: &omy_core::header::FixedHeader,
-    sample: &std::path::Path,
-    id: &str,
-) -> Result<()> {
+fn device_add(ctx: &Ctx<'_>, a: &DeviceArgs) -> Result<()> {
     let p = device_protector()?;
 
     // 先验密码：挂设备密钥要求已知一个现有密码。
@@ -924,17 +911,13 @@ fn device_add(
         stdin: a.password_stdin,
     };
     let pw = read_password(&src, t("prompt.password"), false)?;
-    let cur = Kek::from_password(&pw, &h.vault_salt, h.argon2_params())?;
-
-    // 真的开一次，别只派生。
-    //
-    // from_password 只是算出一把 KEK，不校验它对不对——密码错了要到
-    // 后面 rewrite 时才暴露。而那时硬件密钥已经造好了：TPM 里留下一把
-    // 永远用不到的密钥，用户还白按了一次指纹。实测确认过这一幕
-    let sample_data = omy_core::scan::read_header_area(sample)
-        .with_context(|| format!("读取 {} 失败", sample.display()))?;
-    omy_core::file::open(&sample_data, &[cur.duplicate()])
-        .context("这个密码打不开该文件")?;
+    // 这一步会真的试开，密码不对时后面什么都不会发生。只派生不验的话，要到
+    // 改写文件时才暴露，而那时硬件密钥已经造好了，用户还白按了一次指纹
+    let plan = omy_core::devicekey::plan_enroll(&a.file, &pw)?;
+    if plan.vaults.is_empty() {
+        return Err(anyhow::Error::new(omy_core::Error::NoMatchingSlot))
+            .context("这个密码打不开这里的任何加密文件");
+    }
     ctx.out.detail("密码已验证");
 
     ctx.out.warn(
@@ -950,85 +933,70 @@ fn device_add(
         return Ok(());
     }
 
-    // 硬件里已经有就复用，没有才生成。复用时不会重复弹创建确认
     // 文案按后端实际名字输出（Windows 上是 Windows Hello，macOS 上是 Touch ID），
     // 不在 macOS 上写死「Windows Hello」。
     let bio = p.name().to_owned();
-    let secret = match omy_secret::Protector::retrieve(&p, id) {
-        Ok(k) => {
-            ctx.out.detail("复用这台机器上已保管的设备密钥");
-            k
+    let mut changed = 0usize;
+    let mut failed = Vec::new();
+    let mut at_risk = false;
+    for vault in &plan.vaults {
+        let id = omy_core::devicekey::slot_id(&vault.vault_salt);
+        // 硬件里已经有就复用，没有才生成。复用时不会重复弹创建确认
+        let (secret, created) = match omy_secret::Protector::retrieve(&p, &id) {
+            Ok(k) => {
+                ctx.out.detail("复用这台机器上已保管的设备密钥");
+                (k, false)
+            }
+            Err(omy_secret::Error::NotFound) => {
+                let k = omy_secret::random_key();
+                omy_secret::Protector::store(&p, &id, &k)
+                    .map_err(|e| anyhow::anyhow!("交给{bio}保管失败：{e}"))?;
+                ctx.out.detail(&format!("已生成设备密钥并交给{bio}保管"));
+                (k, true)
+            }
+            Err(e) => return Err(anyhow::anyhow!("读取设备密钥失败：{e}")),
+        };
+        let rep = vault.enroll(&omy_core::devicekey::kek_from_secret(&secret, &vault.vault_salt));
+        // 一个文件都没挂上就撤掉刚生成的密钥，否则 status 会一直说「已挂载」
+        if rep.changed == 0 && created {
+            let _ = omy_secret::Protector::delete(&p, &id);
         }
-        Err(omy_secret::Error::NotFound) => {
-            let k = omy_secret::random_key();
-            omy_secret::Protector::store(&p, id, &k)
-                .map_err(|e| anyhow::anyhow!("交给{bio}保管失败：{e}"))?;
-            ctx.out.detail(&format!("已生成设备密钥并交给{bio}保管"));
-            k
-        }
-        Err(e) => return Err(anyhow::anyhow!("读取设备密钥失败：{e}")),
-    };
-    let dev_kek = omy_core::devicekey::kek_from_secret(&secret, &h.vault_salt);
-
-    // 挂到文件（或整棵树）上，语义与 key add 相同
-    if a.file.is_dir() {
-        let keep = vec![cur.duplicate(), dev_kek];
-        let rep = omy_core::tree::rekey_tree_with_progress(
-            &a.file,
-            &[cur],
-            &keep,
-            omy_core::tree::RekeyParams {
-                vault_salt: &h.vault_salt,
-                cipher: h.cipher_id,
-                rotate: false,
-                others: omy_core::keyslot::OtherSlots::Carry,
-                newcomer: omy_core::slotdir::SlotKind::Device,
-            },
-            None,
-        )?;
-        ctx.out.result(
-            &format!(
-                "已给 {} 挂上设备密钥，处理 {} 个文件。\n\n\
-                 之后解锁这个文件夹只需{bio}。",
-                a.file.display(),
-                rep.changed,
-            ),
-            &json!({
-                "path": a.file.display().to_string(),
-                "files_changed": rep.changed,
-                "enrolled": true,
-            }),
-        );
-        return Ok(());
+        changed = changed.saturating_add(rep.changed);
+        at_risk |= rep.may_have_evicted;
+        failed.extend(rep.failed);
     }
-
-    // Carry：这个文件上可能还挂着恢复码，加设备密钥不该抹掉它。类型如实记成
-    // device，否则用户在清单里分不出哪个是指纹解锁
-    let out = omy_core::keyslot::rewrite_slots_file(
-        &a.file,
-        &[cur.duplicate()],
-        &[cur, dev_kek],
-        omy_core::keyslot::OtherSlots::Carry,
-        omy_core::keyslot::Newcomer { kind: omy_core::slotdir::SlotKind::Device, slot: None },
-    )
-    .with_context(|| format!("改写 {} 失败", a.file.display()))?;
-
+    for path in &plan.skipped {
+        ctx.out.warn(&format!("  {} 用着别的密码，没有处理", path.display()));
+    }
+    if at_risk {
+        ctx.out.warn(
+            "设备密钥占用的槽位上原本可能挂着别的密码（如恢复码），若有则已失效。\
+             如果设过恢复码，请重新生成并妥善保存。",
+        );
+    }
+    if !failed.is_empty() {
+        for (path, err) in &failed {
+            ctx.out.warn(&format!("  {} : {err}", path.display()));
+        }
+        bail!("{changed} 个文件已挂上设备密钥，{} 个失败。失败的仍然要用密码打开。", failed.len());
+    }
     ctx.out.result(
         &format!(
-            "已给 {} 挂上设备密钥。\n\n\
+            "已给 {} 挂上设备密钥，处理 {changed} 个文件。\n\n\
              之后解锁只需{bio}；密码仍然有效，请继续记住它。",
-            a.file.display()
+            a.file.display(),
         ),
         &json!({
             "path": a.file.display().to_string(),
-            "slots_in_use": out.slot_used,
+            "files_changed": changed,
+            "skipped": plan.skipped.len(),
             "enrolled": true,
         }),
     );
     Ok(())
 }
 
-fn device_remove(ctx: &Ctx<'_>, a: &DeviceArgs, id: &str) -> Result<()> {
+fn device_remove(ctx: &Ctx<'_>, a: &DeviceArgs, ids: &[String]) -> Result<()> {
     let p = device_protector()?;
 
     // 只清硬件里那把密钥，不动文件。
@@ -1046,8 +1014,10 @@ fn device_remove(ctx: &Ctx<'_>, a: &DeviceArgs, id: &str) -> Result<()> {
         return Ok(());
     }
 
-    omy_secret::Protector::delete(&p, id)
-        .map_err(|e| anyhow::anyhow!("移除设备密钥失败：{e}"))?;
+    for id in ids {
+        omy_secret::Protector::delete(&p, id)
+            .map_err(|e| anyhow::anyhow!("移除设备密钥失败：{e}"))?;
+    }
     ctx.out.result(
         &format!(
             "已移除 {} 的设备密钥。\n\n\

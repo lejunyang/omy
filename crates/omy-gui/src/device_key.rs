@@ -20,7 +20,6 @@
 use crate::commands::{CmdError, CmdResult, Shared};
 use omy_core::crypto::Kek;
 use omy_secret::Protector as _;
-use std::sync::Arc;
 use tauri::State;
 
 /// 服务名，与 CLI 保持一致——否则 CLI 挂的设备密钥 GUI 找不到。
@@ -186,150 +185,96 @@ pub async fn device_key_unlock(
 /// - `device_key_unavailable`：这台机器不支持
 /// - `wrong_password`：密码打不开那个样本文件
 #[tauri::command]
-pub async fn device_key_enroll(
-    state: State<'_, Shared>,
-    path: String,
-    password: String,
-) -> CmdResult<DeviceKeyEnrollResult> {
+pub async fn device_key_enroll(path: String, password: String) -> CmdResult<DeviceKeyEnrollResult> {
     if password.is_empty() {
         return Err(CmdError::code("empty_password"));
     }
-    let handle: Shared = Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || enroll(&handle, &path, &password))
-        .await
-        .map_err(|_| CmdError::code("internal"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = omy_secret::device_protector(DEVICE_SERVICE).map_err(|e| {
+            CmdError::with("device_key_unavailable", serde_json::json!({ "detail": e.to_string() }))
+        })?;
+        enroll(p.as_ref(), std::path::Path::new(&path), password.as_bytes())
+    })
+    .await
+    .map_err(|_| CmdError::code("internal"))?
 }
 
 /// 挂载结果。
 #[derive(Debug, serde::Serialize)]
 pub struct DeviceKeyEnrollResult {
-    /// 改写了几个文件（树形时 > 1）。
+    /// 改写了几个文件。
     pub files_changed: usize,
-    /// 挂载后这个文件上有几把有效钥匙。
-    pub slots_in_use: usize,
+    /// 没改成的文件，仍然要用密码打开。
+    pub failed: Vec<String>,
+    /// 用着别的密码、这次没有处理的文件数。
+    pub skipped: usize,
+    /// 可能顶掉了某个文件上的恢复码。
+    pub recovery_at_risk: bool,
 }
 
-fn enroll(state: &Shared, path: &str, password: &str) -> CmdResult<DeviceKeyEnrollResult> {
-    let target = std::path::Path::new(path);
-    // 目录也支持：树形的每个文件共用同一个 vault_salt，
-    // 所以一把设备密钥覆盖整棵树
-    let sample = if target.is_dir() {
-        omy_core::tree::find_any_file(target)
-            .ok_or_else(|| CmdError::code("not_encrypted_tree"))?
-    } else {
-        target.to_path_buf()
-    };
-    // 只读头部：派生密钥、验密码都只需要它，没必要把样本文件（可能是几 GB 的视频）整个读进内存
-    let data = omy_core::scan::read_header_area(&sample).map_err(|_| CmdError::code("io_error"))?;
-    let header = omy_core::file::peek_header(&data).map_err(|_| CmdError::code("not_omy_file"))?;
-
-    let cur = Kek::from_password(password.as_bytes(), &header.vault_salt, header.argon2_params())
-        .map_err(|_| CmdError::code("kdf_failed"))?;
-    // 真去开一次。from_password 只派生不校验，不验的话会先造好保管后端密钥
-    // 才发现密码不对——白弹一次生物识别确认，保管后端里还留下一把用不到的密钥。
-    // CLI 那边踩过这个坑
-    omy_core::file::open(&data, &[cur.duplicate()])
-        .map_err(|_| CmdError::code("wrong_password"))?;
-
-    let p = omy_secret::device_protector(DEVICE_SERVICE).map_err(|e| {
-        CmdError::with(
-            "device_key_unavailable",
-            serde_json::json!({ "detail": e.to_string() }),
-        )
+fn enroll(
+    p: &dyn omy_secret::Protector,
+    target: &std::path::Path,
+    password: &[u8],
+) -> CmdResult<DeviceKeyEnrollResult> {
+    // 先验密码再碰保管后端：反过来会白弹一次生物识别确认，还留下一把用不到的密钥
+    let plan = omy_core::devicekey::plan_enroll(target, password).map_err(|e| match e {
+        omy_core::Error::Io(_) => CmdError::code("io_error"),
+        _ => CmdError::code("not_omy_file"),
     })?;
-    let id = omy_core::devicekey::slot_id(&header.vault_salt);
-    // 已有就复用，避免重复弹创建确认
-    let secret = match p.retrieve(&id) {
-        Ok(k) => k,
-        Err(omy_secret::Error::NotFound) => {
-            let k = omy_secret::random_key();
-            p.store(&id, &k).map_err(|e| {
-                CmdError::with(
-                    "device_key_store_failed",
-                    serde_json::json!({ "detail": e.to_string() }),
-                )
-            })?;
-            k
-        }
-        Err(omy_secret::Error::UserCancelled) => return Err(CmdError::code("user_cancelled")),
-        Err(e) => {
-            return Err(CmdError::with(
-                "device_key_failed",
-                serde_json::json!({ "detail": e.to_string() }),
-            ));
-        }
-    };
-    let dev_kek = omy_core::devicekey::kek_from_secret(&secret, &header.vault_salt);
-
-    if target.is_dir() {
-        let keep = vec![cur.duplicate(), dev_kek];
-        let rep = omy_core::tree::rekey_tree_with_progress(
-            target,
-            &[cur],
-            &keep,
-            omy_core::tree::RekeyParams {
-                vault_salt: &header.vault_salt,
-                cipher: header.cipher_id,
-                rotate: false,
-                others: omy_core::keyslot::OtherSlots::Carry,
-                newcomer: omy_core::slotdir::SlotKind::Device,
-            },
-            None,
-        )
-        .map_err(|_| CmdError::code("rewrite_failed"))?;
-        let _ = state;
-        return Ok(DeviceKeyEnrollResult {
-            files_changed: rep.changed,
-            slots_in_use: 0,
+    if plan.vaults.is_empty() {
+        return Err(if plan.skipped.is_empty() {
+            CmdError::with(
+                "no_omy_file_found",
+                serde_json::json!({ "dir": target.display().to_string() }),
+            )
+        } else {
+            CmdError::code("wrong_password")
         });
     }
-
-    let opened = omy_core::file::open(&data, &[cur.duplicate()])
-        .map_err(|_| CmdError::code("wrong_password"))?;
-    let keep = vec![cur.duplicate(), dev_kek.duplicate()];
-    let out = if opened.is_slot_managed() {
-        // 可管理模式：类型如实记成 device，否则用户在清单里
-        // 分不出哪个是指纹解锁
-        use omy_core::keyslot::SlotPlan;
-        use omy_core::slotdir::{SlotEntry, SlotKind};
-        let mut dir = opened
-            .slot_directory()
-            .map_err(|_| CmdError::code("bad_slot_directory"))?;
-        let free = dir.first_free().ok_or_else(|| CmdError::code("slots_full"))?;
-        let mut plans: Vec<SlotPlan> = (0..omy_core::header::SLOT_COUNT)
-            .map(|_| SlotPlan::Keep)
-            .collect();
-        *plans.get_mut(free).ok_or_else(|| CmdError::code("internal"))? =
-            SlotPlan::Write(dev_kek);
-        dir.set(free, SlotEntry::of(SlotKind::Device))
-            .map_err(|_| CmdError::code("internal"))?;
-        omy_core::keyslot::rewrite_slots_managed(&data, &[cur.duplicate()], &plans, &dir)
-            .map_err(|_| CmdError::code("rewrite_failed"))?
-    } else {
-        omy_core::keyslot::rewrite_slots(
-            &data,
-            &[cur.duplicate()],
-            &keep,
-            // Carry：这个文件上可能还挂着恢复码，加设备密钥不该抹掉它
-            omy_core::keyslot::OtherSlots::Carry,
-        )
-        .map_err(|_| CmdError::code("rewrite_failed"))?
+    let mut out = DeviceKeyEnrollResult {
+        files_changed: 0,
+        failed: Vec::new(),
+        skipped: plan.skipped.len(),
+        recovery_at_risk: false,
     };
-
-    // 写回前自证每把保留的钥匙都能开。顺序不能反——先覆盖再发现打不开，
-    // 用户就同时失去了文件和访问权
-    for k in &keep {
-        omy_core::file::open(&out.bytes, &[k.duplicate()])
-            .map_err(|_| CmdError::code("rewrite_verify_failed"))?;
+    for vault in &plan.vaults {
+        let id = omy_core::devicekey::slot_id(&vault.vault_salt);
+        let (secret, created) = secret_for(p, &id)?;
+        let rep = vault.enroll(&omy_core::devicekey::kek_from_secret(&secret, &vault.vault_salt));
+        // 一个文件都没改成就把刚存的密钥撤掉。留着的话界面会显示「已启用」，
+        // 而按了指纹什么也打不开
+        if rep.changed == 0 && created {
+            let _ = p.delete(&id);
+        }
+        out.files_changed = out.files_changed.saturating_add(rep.changed);
+        out.failed.extend(crate::keymgmt::failed_names(&rep));
+        out.recovery_at_risk |= rep.may_have_evicted;
     }
-    omy_core::fsatomic::write_atomic(target, &out.bytes)
-        .map_err(|_| CmdError::code("io_error"))?;
+    if out.files_changed == 0 {
+        return Err(CmdError::with("rewrite_failed", serde_json::json!({ "files": out.failed })));
+    }
+    Ok(out)
+}
 
-    let _ = state;
-    Ok(DeviceKeyEnrollResult {
-        files_changed: 1,
-        slots_in_use: out.slot_used,
-    })
+/// 取这个库的设备密钥，没有就生成一把。第二个值表示是不是刚生成的。
+fn secret_for(
+    p: &dyn omy_secret::Protector,
+    id: &str,
+) -> CmdResult<(omy_secret::ProtectKey, bool)> {
+    let failed = |code: &str, e: omy_secret::Error| {
+        CmdError::with(code, serde_json::json!({ "detail": e.to_string() }))
+    };
+    match p.retrieve(id) {
+        Ok(k) => Ok((k, false)),
+        Err(omy_secret::Error::NotFound) => {
+            let k = omy_secret::random_key();
+            p.store(id, &k).map_err(|e| failed("device_key_store_failed", e))?;
+            Ok((k, true))
+        }
+        Err(omy_secret::Error::UserCancelled) => Err(CmdError::code("user_cancelled")),
+        Err(e) => Err(failed("device_key_failed", e)),
+    }
 }
 
 /// 移除这个库的设备密钥。
@@ -368,4 +313,79 @@ pub async fn device_key_forget(dir: String) -> CmdResult<()> {
     })
     .await
     .map_err(|_| CmdError::code("internal"))?
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use omy_core::crypto::Argon2Params;
+    use omy_core::file::{EncryptOptions, RandomMaterial, encrypt};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// 不弹系统确认框的保管后端。
+    #[derive(Default)]
+    struct FakeStore(Mutex<HashMap<String, [u8; 32]>>);
+
+    impl omy_secret::Protector for FakeStore {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn retrieve(&self, id: &str) -> omy_secret::Result<omy_secret::ProtectKey> {
+            let map = self.0.lock().unwrap();
+            map.get(id).map(|k| omy_secret::ProtectKey::new(*k)).ok_or(omy_secret::Error::NotFound)
+        }
+        fn store(&self, id: &str, key: &omy_secret::ProtectKey) -> omy_secret::Result<()> {
+            self.0.lock().unwrap().insert(id.to_owned(), **key);
+            Ok(())
+        }
+        fn delete(&self, id: &str) -> omy_secret::Result<()> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    fn put(path: &std::path::Path, pw: &str, salt: &[u8; 16]) {
+        let kek = Kek::from_password(pw.as_bytes(), salt, Argon2Params::TEST_WEAK).unwrap();
+        let opts = EncryptOptions { argon2: Argon2Params::TEST_WEAK, ..EncryptOptions::default() };
+        let enc = encrypt(b"hello", &[kek], salt, &opts, &RandomMaterial::generate()).unwrap();
+        std::fs::write(path, enc.bytes).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_only_kept_when_some_file_accepted_it() {
+        let dir = std::env::temp_dir().join(format!("omy-dk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FakeStore::default();
+
+        // 不这样会怎样：空文件夹、密码输错都会先存下密钥，设置页显示「已启用」
+        assert_eq!(enroll(&store, &dir, b"pw").unwrap_err().code, "no_omy_file_found");
+        let file = dir.join("a.omy");
+        put(&file, "pw", b"0123456789abcdef");
+        assert_eq!(enroll(&store, &dir, b"typo").unwrap_err().code, "wrong_password");
+        assert!(store.0.lock().unwrap().is_empty());
+
+        // 文件改不了（只读）时也一样：撤掉刚存的密钥
+        #[cfg(windows)]
+        {
+            let hold = std::fs::OpenOptions::new().read(true).open(&file).unwrap();
+            let mut perm = hold.metadata().unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&file, perm.clone()).unwrap();
+            let failed = enroll(&store, &dir, b"pw");
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(&file, perm).unwrap();
+            assert_eq!(failed.unwrap_err().code, "rewrite_failed");
+            assert!(store.0.lock().unwrap().is_empty());
+        }
+
+        let out = enroll(&store, &dir, b"pw").unwrap();
+        assert_eq!((out.files_changed, out.failed.len(), out.skipped), (1, 0, 0));
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

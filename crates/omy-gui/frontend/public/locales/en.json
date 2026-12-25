@@ -1067,6 +1067,8 @@
     "enroll_submit": "Enable",
     "enrolled": "Passwordless unlock is on",
     "enroll_done": "Enabled. Next time, Touch ID / Windows Hello is enough.",
+    "enroll_failed": "These files could not be enabled and still need the password: {{files}}",
+    "enroll_skipped": "{{n}} more file(s) use a different password and were left alone.",
     "forget": "Turn off passwordless unlock",
     "forget_done": "Turned off. A password is needed from now on.",
     "not_available": "This machine cannot use passwordless unlock",

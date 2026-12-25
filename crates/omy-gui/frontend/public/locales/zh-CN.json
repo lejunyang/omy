@@ -1067,6 +1067,8 @@
     "enroll_submit": "启用",
     "enrolled": "已启用免密解锁",
     "enroll_done": "已启用。下次打开只需 Touch ID / Windows Hello。",
+    "enroll_failed": "这些文件没有启用成功，仍要用密码打开：{{files}}",
+    "enroll_skipped": "另有 {{n}} 个文件用着别的密码，没有处理。",
     "forget": "关闭免密解锁",
     "forget_done": "已关闭。之后需要用密码打开。",
     "not_available": "这台电脑用不了免密解锁",

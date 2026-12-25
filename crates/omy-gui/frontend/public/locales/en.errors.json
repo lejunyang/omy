@@ -146,6 +146,7 @@
   "device_key_unavailable": "This machine cannot use passwordless unlock (Windows needs TPM+Hello, macOS needs a signed app+Touch ID)",
   "device_key_not_enrolled": "Passwordless unlock is not set up for this location",
   "device_key_failed": "Passwordless unlock failed",
+  "rewrite_failed": "The files could not be rewritten and nothing was changed. Check whether they are read-only or in use by another program",
   "device_key_store_failed": "The system biometrics could not store the key",
   "password_manager_unavailable": "Could not connect to the password manager. Make sure KeePassXC is running with Browser Integration enabled",
   "password_manager_locked": "The password manager database is locked; unlock it and try again",

@@ -686,7 +686,7 @@ fn run_tree(
 ///
 /// 路径里含密文目录名，又长又无意义。名字本身也是密文，用户认不出来，但足以
 /// 对上列表里的条目。
-fn failed_names(rep: &omy_core::tree::RekeyReport) -> Vec<String> {
+pub(crate) fn failed_names(rep: &omy_core::tree::RekeyReport) -> Vec<String> {
     rep.failed
         .iter()
         .map(|(p, err)| {

@@ -293,8 +293,10 @@ It is not a backup. Keep remembering your password.
 :::
 
 One device key covers a whole vault (every file sharing the same `vault_salt`), and
-different vaults are isolated automatically. Folders work too:
-`omy key device <encrypted folder> add`.
+different vaults are isolated automatically. Folders work too: `omy key device <folder> add`.
+An encrypted folder is handled as a whole; for a plain folder it handles the encrypted files and
+encrypted folders directly inside, and lists the ones that use a different password as skipped.
+If nothing could be enrolled no key is kept, and `status` still reports it as not enrolled.
 
 Current platform availability (read this first):
 

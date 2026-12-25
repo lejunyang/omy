@@ -278,3 +278,14 @@ export interface TgPendingBatch {
   selection: TgSelection;
   action: TgBatchAction;
 }
+
+/** 启用免密解锁的结果。没覆盖到的文件要逐项告诉用户。 */
+export interface DeviceKeyEnrollResult {
+  files_changed: number;
+  /** 没改成的文件，形如「文件名: 原因」。 */
+  failed: string[];
+  /** 用着别的密码、没有处理的文件数。 */
+  skipped: number;
+  /** 可能顶掉了某个文件上的恢复码。 */
+  recovery_at_risk: boolean;
+}

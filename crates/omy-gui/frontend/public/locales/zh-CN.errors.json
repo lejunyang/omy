@@ -146,6 +146,7 @@
   "device_key_unavailable": "这台电脑用不了免密解锁（Windows 需 TPM+Hello，macOS 需已签名应用+Touch ID）",
   "device_key_not_enrolled": "这个位置还没启用免密解锁",
   "device_key_failed": "免密解锁失败",
+  "rewrite_failed": "文件改写失败，没有任何改动。请检查文件是否只读或被别的程序占用",
   "device_key_store_failed": "交给系统生物识别保管失败",
   "password_manager_unavailable": "无法连接密码管理器，请确认 KeePassXC 已运行并启用了浏览器集成",
   "password_manager_locked": "密码管理器数据库尚未解锁，请解锁后重试",

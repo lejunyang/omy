@@ -540,10 +540,16 @@ async function dkEnroll() {
   dkNotice.value = '';
   error.value = '';
   try {
-    await api.deviceKeyEnroll(state.cwd, dkPassword.value);
+    const r = await api.deviceKeyEnroll(state.cwd, dkPassword.value);
     // 成功后立刻清掉密码：它没有必要在内存里多留一秒
     dkPassword.value = '';
-    dkNotice.value = i18n.t('devicekey.enroll_done');
+    // 没覆盖到的文件要说出来：用户以为全都能免密了，忘了密码就真的打不开它们
+    dkNotice.value = [
+      i18n.t('devicekey.enroll_done'),
+      r.failed.length ? i18n.t('devicekey.enroll_failed', { files: r.failed.join('、') }) : '',
+      r.skipped ? i18n.t('devicekey.enroll_skipped', { n: r.skipped }) : '',
+      r.recovery_at_risk ? i18n.t('keymgmt.recovery_at_risk') : '',
+    ].filter(Boolean).join(' ');
     await dkRefresh();
   } catch (e) {
     error.value = i18n.te(api.errCode(e), 'devicekey.enroll_title');
