@@ -291,20 +291,9 @@ pub(super) fn run_pin(
 ) -> CmdResult<u64> {
     use crate::transfers::TaskState;
 
-    let h2 = Arc::clone(h);
-    let app2 = app.clone();
-    let xfer2 = Arc::clone(xfer);
-    let r = tokio::task::block_in_place(|| {
-        source.pin_with_progress(&mut |done| {
-            h2.set_done(done);
-            xfer2.tick(&app2, &h2);
-            while h2.is_paused() && !h2.is_canceled() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            !h2.is_canceled()
-        })
-    })
-    .map_err(|e| to_cmd_err(&e));
+    let mut progress = crate::transfers::TaskProgress::new(app, xfer, h);
+    let r = tokio::task::block_in_place(|| source.pin_with_progress(&mut progress))
+        .map_err(|e| to_cmd_err(&e));
     if h.is_canceled() {
         return Err(CmdError::code("remote_canceled"));
     }

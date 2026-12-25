@@ -448,7 +448,12 @@ async fn run(ctx: &BatchContext, id: u64, handle: &Arc<TaskHandle>) -> CmdResult
             continue;
         }
         ctx.xfer.set_waiting(&ctx.app, child_id, false);
-        let result = execute(ctx, &req, work, &child).await;
+        let result = ctx
+            .xfer
+            .through_limits(&ctx.app, &child, || cooldown(ctx, &req), || {
+                execute(ctx, &req, work.clone(), &child)
+            })
+            .await;
         if child.is_canceled() {
             continue;
         }
@@ -476,6 +481,19 @@ async fn run(ctx: &BatchContext, id: u64, handle: &Arc<TaskHandle>) -> CmdResult
         }
     }
     Ok(())
+}
+
+/// 来源或目标还要被限流多久。
+fn cooldown(ctx: &BatchContext, req: &AdvancedBatchRequest) -> Option<std::time::Duration> {
+    let target = match &req.target {
+        Some(BatchTarget::Remote { place_id, .. }) => Some(place_id),
+        _ => None,
+    };
+    [Some(&req.place_id), target]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| ctx.reg.get(id)?.store.cooldown())
+        .max()
 }
 
 async fn execute(

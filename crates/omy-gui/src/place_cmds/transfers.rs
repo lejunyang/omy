@@ -296,8 +296,16 @@ pub(super) async fn run_cache_child(
 ) {
     use crate::transfers::TaskState;
 
-    let source = match build_remote_source(reg, cache, &child.req).await {
+    // 句柄没了说明刚被取消，不能再把它改成「失败」
+    let Some(handle) = xfer.handle(child.task_id) else { return };
+    // 建来源要先读一次文件头，限流期间同样会被拒
+    let cooldown = || reg.get(&child.req.place_id)?.store.cooldown();
+    let source = match xfer
+        .through_limits(app, &handle, cooldown, || build_remote_source(reg, cache, &child.req))
+        .await
+    {
         Ok(source) => source,
+        Err(_) if handle.is_canceled() => return,
         Err(error) => {
             xfer.finish(app, child.task_id, TaskState::failed(error.code));
             return;
@@ -307,24 +315,10 @@ pub(super) async fn run_cache_child(
         xfer.mark_skipped(app, child.task_id);
         return;
     }
-    let Some(handle) = xfer.handle(child.task_id) else {
-        xfer.finish(app, child.task_id, TaskState::failed("remote_failed"));
-        return;
-    };
-    let h = Arc::clone(&handle);
-    let app2 = app.clone();
-    let xfer2 = Arc::clone(xfer);
-    let result = tokio::task::block_in_place(|| {
-        source.prefetch_all_with_progress(&mut |done| {
-            h.set_done(done);
-            xfer2.tick(&app2, &h);
-            while h.is_paused() && !h.is_canceled() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            !h.is_canceled()
-        })
-    });
-    if h.is_canceled() {
+    let mut progress = crate::transfers::TaskProgress::new(app, xfer, &handle);
+    let result =
+        tokio::task::block_in_place(|| source.prefetch_all_with_progress(&mut progress));
+    if handle.is_canceled() {
         return;
     }
     match result {

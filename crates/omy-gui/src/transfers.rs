@@ -189,6 +189,41 @@ impl TaskHandle {
     }
 }
 
+/// 把一个长任务的进度、暂停、取消与限流等待接到任务表上。
+///
+/// 下载、永久保留、复制都用这一个：各写一份回调时，加了限流等待的只会是其中一处。
+pub struct TaskProgress {
+    app: tauri::AppHandle,
+    xfer: Arc<Transfers>,
+    handle: Arc<TaskHandle>,
+}
+
+impl TaskProgress {
+    /// 为 `handle` 这条任务报进度。
+    #[must_use]
+    pub fn new(app: &tauri::AppHandle, xfer: &Arc<Transfers>, handle: &Arc<TaskHandle>) -> Self {
+        Self { app: app.clone(), xfer: Arc::clone(xfer), handle: Arc::clone(handle) }
+    }
+}
+
+impl omy_remote::source::Progress for TaskProgress {
+    fn advance(&mut self, done: u64) -> bool {
+        self.xfer.set_limited(&self.app, self.handle.id(), None);
+        self.handle.set_done(done);
+        self.xfer.tick(&self.app, &self.handle);
+        while self.handle.is_paused() && !self.handle.is_canceled() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        !self.handle.is_canceled()
+    }
+
+    fn limited(&mut self, left: std::time::Duration) -> bool {
+        self.xfer.set_limited(&self.app, self.handle.id(), Some(left));
+        std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
+        !self.handle.is_canceled()
+    }
+}
+
 /// 任务表。
 #[derive(Debug, Default)]
 pub struct Transfers {
@@ -436,6 +471,72 @@ impl Transfers {
         self.notify(app);
     }
 
+    /// 执行 `step`；被限流时显示倒计时，时间到了自动再做一次。
+    ///
+    /// 被限流的请求服务端没有执行，重做是安全的。不等的话，一批任务里后面每一个
+    /// 都会接着去撞，整批连环失败，限制也越来越久。
+    ///
+    /// `cooldown` 答「还要等多久」。答不上来就按普通失败处理，不猜时间。
+    pub async fn through_limits<T, F>(
+        &self,
+        app: &tauri::AppHandle,
+        handle: &TaskHandle,
+        cooldown: impl Fn() -> Option<std::time::Duration>,
+        mut step: impl FnMut() -> F,
+    ) -> crate::commands::CmdResult<T>
+    where
+        F: Future<Output = crate::commands::CmdResult<T>>,
+    {
+        loop {
+            let e = match step().await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            if e.code != "remote_rate_limited" || cooldown().is_none() {
+                return Err(e);
+            }
+            while let Some(left) = cooldown().filter(|_| !handle.is_canceled()) {
+                self.set_limited(app, handle.id(), Some(left));
+                tokio::time::sleep(left.min(std::time::Duration::from_millis(500))).await;
+            }
+            self.set_limited(app, handle.id(), None);
+            while handle.is_paused() && !handle.is_canceled() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if handle.is_canceled() {
+                return Err(e);
+            }
+        }
+    }
+
+    /// 标出任务在等限流结束，`None` 表示已经恢复。
+    ///
+    /// 只在倒计时的秒数变了才通知界面：执行体一秒会来问好几次。
+    pub fn set_limited(&self, app: &tauri::AppHandle, id: u64, left: Option<std::time::Duration>) {
+        if self.mark_limited(id, left) {
+            self.notify(app);
+        }
+    }
+
+    /// [`Self::set_limited`] 的状态部分，返回有没有变化。
+    fn mark_limited(&self, id: u64, left: Option<std::time::Duration>) -> bool {
+        let Ok(mut tasks) = self.tasks.lock() else { return false };
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else { return false };
+        let next = match (&task.state, left) {
+            // 向上取整：显示「还要 0 秒」却不动，看着像卡住了
+            (TaskState::Running | TaskState::Waiting { .. }, Some(left)) => TaskState::Waiting {
+                until_secs: Some(left.as_millis().div_ceil(1000).try_into().unwrap_or(u64::MAX)),
+            },
+            // 只收回限流造成的等待；排队中的任务不是我们该动的
+            (TaskState::Waiting { until_secs: Some(_) }, None) => TaskState::Running,
+            // 用户暂停、取消的，以他的操作为准
+            _ => return false,
+        };
+        let changed = task.state != next;
+        task.state = next;
+        changed
+    }
+
     /// 暂停或继续单条任务。继续后执行体从已缓存分块处接着跑。
     pub fn pause(&self, app: &tauri::AppHandle, id: u64, paused: bool) {
         if let Ok(handles) = self.handles.lock()
@@ -604,6 +705,45 @@ impl Transfers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 限流时显示倒计时，过后恢复；不碰用户暂停的、也不碰还在排队的任务。
+    ///
+    /// 不这样会怎样：进度条停着不动又没有说明，看起来像卡死了；而用户刚点的暂停
+    /// 被倒计时盖掉，过一会儿自己又开始下载。
+    #[test]
+    fn a_limited_task_counts_down_and_comes_back() {
+        let t = Transfers::default();
+        let set = |state| {
+            if let Ok(mut tasks) = t.tasks.lock() {
+                *tasks = vec![Task {
+                    id: 1,
+                    parent_id: None,
+                    is_group: false,
+                    skipped: false,
+                    kind: TaskKind::Download,
+                    name: String::from("a"),
+                    target: String::new(),
+                    done: 0,
+                    total: 9,
+                    state,
+                }];
+            }
+        };
+        let state = || t.list().remove(0).state;
+        let ms = |n| Some(std::time::Duration::from_millis(n));
+
+        set(TaskState::Running);
+        assert!(t.mark_limited(1, ms(29_200)));
+        assert_eq!(state(), TaskState::Waiting { until_secs: Some(30) });
+        assert!(!t.mark_limited(1, ms(29_100)), "秒数没变就不该通知界面");
+        assert!(t.mark_limited(1, None));
+        assert_eq!(state(), TaskState::Running);
+
+        set(TaskState::Paused);
+        assert!(!t.mark_limited(1, ms(5000)));
+        set(TaskState::Waiting { until_secs: None });
+        assert!(!t.mark_limited(1, None), "还在排队，没轮到它");
+    }
 
     /// 三类任务共用一张表——这正是「一处汇总」的意义。
     ///

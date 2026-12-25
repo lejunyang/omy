@@ -120,6 +120,14 @@ impl From<FeishuStore> for PlaceStore {
 }
 
 impl RemoteStore for PlaceStore {
+    fn cooldown(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::WebDav(s) => s.cooldown(),
+            Self::Telegram(s) => s.cooldown(),
+            Self::Feishu(s) => s.cooldown(),
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         match self {
             Self::WebDav(s) => s.capabilities(),

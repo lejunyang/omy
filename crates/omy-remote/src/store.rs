@@ -132,6 +132,14 @@ pub trait RemoteStore: Send + Sync {
     /// 显示写入口」这类粗判断。
     fn capabilities(&self) -> Capabilities;
 
+    /// 服务端要求暂停请求时，还要等多久；没有限制时为空。
+    ///
+    /// 限制期内读取会直接返回 [`crate::Error::RateLimited`]，不再碰网络：继续请求
+    /// 只会让限制更久，对账号也有风险。长任务据此等到时间再接着做。
+    fn cooldown(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// 在某个目录下的**有效能力**。
     ///
     /// 默认等于位置级能力——这对目录间能力一致的位置（本地、WebDAV）是正确的，

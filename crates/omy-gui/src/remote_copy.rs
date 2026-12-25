@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use omy_remote::source::Progress as _;
 use omy_remote::{Error as RemoteError, RemoteStore, UploadMediaHint};
 use tokio::io::AsyncWriteExt as _;
 
@@ -14,7 +14,7 @@ use crate::commands::{CmdError, CmdResult, Shared};
 use crate::place_cmds::{build_remote_source_with_cache, RemoteFileRef};
 use crate::place_files::RemoteCache;
 use crate::places::PlaceRegistry;
-use crate::transfers::{TaskHandle, TaskKind, TaskState, Transfers};
+use crate::transfers::{TaskHandle, TaskKind, TaskProgress, TaskState, Transfers};
 
 /// 每次从源端读取 8 MiB。一次请求可合并多个缓存块，减少高速链路上的调度与请求开销。
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
@@ -192,13 +192,25 @@ fn spawn_copy(
     handle: Arc<TaskHandle>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let result = execute_copy(&app, &reg, &cache, &xfer, &req, &handle).await;
+        let cooldown = || {
+            [&req.source.place_id, &req.target_place_id]
+                .into_iter()
+                .filter_map(|id| reg.get(id)?.store.cooldown())
+                .max()
+        };
+        let result = xfer
+            .through_limits(&app, &handle, cooldown, || async {
+                execute_copy(&app, &reg, &cache, &xfer, &req, &handle)
+                    .await
+                    .map_err(|code| CmdError::code(&code))
+            })
+            .await;
         if handle.is_canceled() {
             return;
         }
         match result {
             Ok(()) => xfer.finish(&app, handle.id(), TaskState::Done),
-            Err(code) => xfer.finish(&app, handle.id(), TaskState::failed(code)),
+            Err(e) => xfer.finish(&app, handle.id(), TaskState::failed(e.code)),
         }
     });
 }
@@ -234,20 +246,14 @@ pub(crate) async fn execute_copy(
         .map_err(|e| { crate::feishu_cmds::emit_permission(app, &e, &req.source.place_id); e.code })?;
     if req.mode == CopyMode::PermanentCache {
         // 首次永久缓存也会读网络，必须离开 async worker，且与后续上传一样响应暂停/取消。
-        tokio::task::block_in_place(|| source.pin_with_progress(&mut |done| {
-            handle.set_done(done);
-            xfer.tick(app, handle);
-            while handle.is_paused() && !handle.is_canceled() { std::thread::sleep(Duration::from_millis(100)); }
-            !handle.is_canceled()
-        })).map_err(|e| task_error(app, &e, &req.source.place_id))?;
+        let mut progress = TaskProgress::new(app, xfer, handle);
+        tokio::task::block_in_place(|| source.pin_with_progress(&mut progress)).map_err(|e| task_error(app, &e, &req.source.place_id))?;
     }
 
     let (mut writer, reader) = tokio::io::duplex(PIPE_CAPACITY);
     let total = source.total_size();
     if total != req.source.size { return Err(String::from("remote_conflict")); }
-    let producer_handle = Arc::clone(handle);
-    let app_for_progress = app.clone();
-    let xfer_for_progress = Arc::clone(xfer);
+    let mut progress = TaskProgress::new(app, xfer, handle);
 
     // RemoteSource 在内部用 runtime Handle 驱动异步 provider，因此整段读取必须
     // 离开 async worker。写端进入有界 duplex；队列满时 write_all 阻塞，背压下载。
@@ -255,18 +261,13 @@ pub(crate) async fn execute_copy(
         let runtime = tokio::runtime::Handle::current();
         let mut offset = 0u64;
         while offset < total {
-            if producer_handle.is_canceled() {
+            // 先报进度再读：暂停、取消都在这里停住，不会多发一次请求
+            if !progress.advance(offset) {
                 return Err(String::from("remote_canceled"));
-            }
-            while producer_handle.is_paused() {
-                if producer_handle.is_canceled() {
-                    return Err(String::from("remote_canceled"));
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
             let want = (total - offset).min(COPY_CHUNK);
             let bytes = source
-                .read_raw_range(offset, want)
+                .read_raw_range_with(offset, want, &mut progress)
                 .map_err(|_| String::from("remote_network"))?;
             if bytes.is_empty() {
                 return Err(String::from("remote_copy_short_read"));
@@ -275,8 +276,9 @@ pub(crate) async fn execute_copy(
                 .block_on(writer.write_all(&bytes))
                 .map_err(|_| String::from("remote_copy_target_closed"))?;
             offset = offset.saturating_add(bytes.len() as u64);
-            producer_handle.set_done(offset);
-            xfer_for_progress.tick(&app_for_progress, &producer_handle);
+        }
+        if !progress.advance(total) {
+            return Err(String::from("remote_canceled"));
         }
         runtime
             .block_on(writer.shutdown())

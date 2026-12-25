@@ -137,7 +137,7 @@ In a Telegram location's conversation list, right-click a group on desktop, or t
 
 All selected conditions are combined with **AND**. Confirming creates a global download parent task immediately; child file tasks appear progressively while history is scanned. Files already fully present in temporary cache or permanent storage are marked as skipped. The parent or any child can be paused, resumed, or cancelled; retryable failures can be retried individually or together from the parent. Downloads go to the temporary block cache governed by its size limit and LRU eviction—they are not silently promoted to permanent storage.
 
-Set the number of simultaneous child downloads under **Settings → Remote locations → Parallel downloads**. This is separate from the directory-scan concurrency setting; raising it consumes more bandwidth and increases the chance of Telegram rate limiting.
+Set the number of simultaneous child downloads under **Settings → Remote locations → Parallel downloads**. This is separate from the directory-scan concurrency setting; raising it consumes more bandwidth and increases the chance of Telegram rate limiting. When Telegram does limit you, tasks show how many seconds are left and then carry on from where they stopped; omy sends no further download requests in the meantime.
 
 ## Feishu Drive
 
