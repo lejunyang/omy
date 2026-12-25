@@ -89,6 +89,8 @@
   "bad_fingerprint": "Malformed fingerprint",
   "no_such_device": "No such device",
   "pair_failed": "Pairing failed: wrong or expired code, or the other side is not omy",
+  "pair_pin_exhausted": "Too many wrong attempts, so the code was cancelled. Show a new one.",
+  "pair_timeout": "No device connected within 2 minutes, so the code has expired.",
   "connect_failed": "Could not reach the device. Check the address and network.",
   "cancelled": "Cancelled",
   "media_error_1": "Loading aborted",

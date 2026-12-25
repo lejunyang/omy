@@ -299,6 +299,10 @@ pub enum DeviceError {
     /// 密码**错。两者都报同一个码的话，用户会去改设备库密码，
     /// 而真正该重试的是配对码。
     PairFailed,
+    /// 配对码被输错太多次，已作废。
+    PinExhausted,
+    /// 等待配对超时，没有人连进来。
+    PairTimeout,
     /// 连接对方失败。
     ConnectFailed,
     /// 用户主动取消。
@@ -337,6 +341,8 @@ impl DeviceError {
             Self::NotOpen => "store_not_open",
             Self::NoSuchDevice => "no_such_device",
             Self::PairFailed => "pair_failed",
+            Self::PinExhausted => "pair_pin_exhausted",
+            Self::PairTimeout => "pair_timeout",
             Self::ConnectFailed => "connect_failed",
             Self::Cancelled => "cancelled",
             Self::AuthExpired => "auth_expired",

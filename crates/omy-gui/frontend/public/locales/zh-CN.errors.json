@@ -89,6 +89,8 @@
   "bad_fingerprint": "指纹格式不正确",
   "no_such_device": "找不到这台设备",
   "pair_failed": "配对失败：配对码不正确、已过期，或对方不是 omy",
+  "pair_pin_exhausted": "配对码输错次数过多，已作废。请重新显示一个。",
+  "pair_timeout": "2 分钟内没有设备连进来，配对码已失效。",
   "connect_failed": "连不上这台设备，检查地址和网络。",
   "cancelled": "已取消",
   "media_error_1": "加载被中止",

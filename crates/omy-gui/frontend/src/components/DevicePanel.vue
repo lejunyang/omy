@@ -103,6 +103,13 @@ async function startListen() {
   }
 }
 
+/** 展开「输入对方的配对码」。 */
+function openConnect(addr = '') {
+  pairAddr.value = addr;
+  pairPin.value = '';
+  showConnect.value = true;
+}
+
 /** 主动连接对方。 */
 async function connectPair() {
   if (!pairAddr.value || !pairPin.value) return;
@@ -164,7 +171,6 @@ async function stopSharing() {
   share.value = await api.stopShare().catch(() => share.value);
 }
 
-/** 点一台发现到的设备：已配对就填地址去连，未配对则提示先配对。 */
 /** 点一台发现到的设备。
  *
  * 已配对且未过期的直接去浏览它的共享——它已经配过了，
@@ -177,10 +183,13 @@ function useDevice(d) {
     emit('connect', { fingerprint: d.fingerprint, addr: d.addr || null });
     return;
   }
-  if (d.addr) {
-    pairAddr.value = d.addr;
-    showConnect.value = true;
-  }
+  // 只取 IP：广播里的端口是共享服务的，配对走另一个端口，照填过去必然连不上
+  if (d.addr) openConnect(hostOf(d.addr));
+}
+
+/** `192.168.1.5:50123` → `192.168.1.5`，`[fe80::1]:50123` → `fe80::1`。 */
+function hostOf(addr: string): string {
+  return addr.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
 }
 
 onMounted(async () => {
@@ -239,7 +248,7 @@ onBeforeUnmount(() => window.clearInterval(timer as unknown as number));
         <!-- 配对进行中 -->
         <div v-if="pair.phase === 'waiting'" class="pairbox">
           <div class="pin">{{ pair.pin }}</div>
-          <div class="hint">{{ i18n.t('device.pin_hint', { port: pair.port }) }}</div>
+          <div class="hint">{{ i18n.t('device.pin_hint', { addr: pair.addr }) }}</div>
           <button class="btn small" @click="cancelPair">{{ i18n.t('actions.cancel') }}</button>
         </div>
         <div v-else-if="pair.phase === 'handshaking'" class="pairbox">
@@ -265,8 +274,29 @@ onBeforeUnmount(() => window.clearInterval(timer as unknown as number));
         <div class="sect">
           <div class="sect-h">
             <span>{{ i18n.t('device.paired_list') }}</span>
-            <button class="btn small" @click="startListen"><AppIcon name="plus" /> {{ i18n.t('device.pair_new') }}</button>
+            <button class="btn small show-pin" @click="startListen"><AppIcon name="plus" /> {{ i18n.t('device.pair_new') }}</button>
+            <button class="btn small enter-pin" @click="openConnect()"><AppIcon name="key" /> {{ i18n.t('device.pair_enter') }}</button>
           </div>
+          <!-- 主动连接配对。放在这里而不是只在点了「附近的设备」之后才出现：
+               对方要先开共享才会被发现，而第一次配对时两边都还没有共享 -->
+          <form v-if="showConnect" class="pairform" @submit.prevent="connectPair">
+            <div class="field">
+              <label class="flabel" for="pa">{{ i18n.t('device.peer_addr') }}</label>
+              <input id="pa" v-model="pairAddr" type="text" placeholder="192.168.1.5" autocapitalize="off" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label class="flabel" for="pp">{{ i18n.t('device.enter_pin') }}</label>
+              <input id="pp" v-model="pairPin" type="text" inputmode="numeric" maxlength="6" autocomplete="off" />
+            </div>
+            <div class="acts">
+              <button type="button" class="btn" @click="showConnect = false">
+                {{ i18n.t('actions.cancel') }}
+              </button>
+              <button type="submit" class="btn primary" :disabled="busy || !pairAddr || !pairPin">
+                {{ i18n.t('device.do_pair') }}
+              </button>
+            </div>
+          </form>
           <div v-if="!paired.length" class="muted">{{ i18n.t('device.no_paired') }}</div>
           <div v-for="d in paired" :key="d.fingerprint" class="drow">
             <span class="ic"><AppIcon :name="d.expired ? 'hourglass' : 'laptop'" /></span>
@@ -318,29 +348,6 @@ onBeforeUnmount(() => window.clearInterval(timer as unknown as number));
             <span v-else class="tag">{{ i18n.t('device.not_paired') }}</span>
           </div>
           <div class="hint">{{ i18n.t('device.name_untrusted') }}</div>
-        </div>
-
-        <!-- 主动连接配对 -->
-        <div v-if="showConnect" class="sect">
-          <div class="hr"></div>
-          <form @submit.prevent="connectPair">
-            <div class="field">
-              <label class="flabel" for="pa">{{ i18n.t('device.peer_addr') }}</label>
-              <input id="pa" v-model="pairAddr" type="text" placeholder="192.168.1.5:5000" />
-            </div>
-            <div class="field">
-              <label class="flabel" for="pp">{{ i18n.t('device.enter_pin') }}</label>
-              <input id="pp" v-model="pairPin" type="text" inputmode="numeric" maxlength="6" />
-            </div>
-            <div class="acts">
-              <button type="button" class="btn" @click="showConnect = false">
-                {{ i18n.t('actions.cancel') }}
-              </button>
-              <button type="submit" class="btn primary" :disabled="busy || !pairAddr || !pairPin">
-                {{ i18n.t('device.do_pair') }}
-              </button>
-            </div>
-          </form>
         </div>
 
         <div class="hr"></div>

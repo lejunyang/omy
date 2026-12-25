@@ -38,8 +38,9 @@ pub enum PairPhase {
     Waiting {
         /// 要念给对方听的 6 位配对码。
         pin: String,
-        /// 本机监听端口，对方要用它连过来。
-        port: u16,
+        /// 对方要输入的地址。端口是默认值时只有 IP，少输一段少错一处；
+        /// 拿不到本机 IP（没有网络）时只有端口。
+        addr: String,
     },
     /// 正在握手。
     Handshaking,
@@ -287,15 +288,13 @@ pub async fn pair_listen_start(
         return Err(DeviceError::NotOpen);
     }
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .map_err(|_| DeviceError::Internal)?;
+    let listener = omy_net::pairing::bind_listener(port).await.map_err(|_| DeviceError::Internal)?;
     let local = listener.local_addr().map_err(|_| DeviceError::Internal)?;
 
     let pin = omy_net::pairing::generate_pin();
     let phase = PairPhase::Waiting {
         pin: pin.clone(),
-        port: local.port(),
+        addr: shown_addr(omy_net::pairing::local_ip(), local.port()),
     };
     task.set(phase.clone());
 
@@ -314,78 +313,44 @@ pub async fn pair_listen_start(
     Ok(phase)
 }
 
-/// 等对方连入并完成配对握手。
-///
-/// # 为什么失败要继续等，而不是结束
-///
-/// 这个端口在配对期间是**开放**的，谁都能连。实测中发现：
-/// 只要有人连一下（哪怕是端口扫描器、另一个程序的探测），
-/// 握手就会失败，整轮配对随之作废——用户盯着屏幕上还显示着的
-/// 配对码，在另一台设备上怎么输都没用，且没有任何提示。
-///
-/// 所以单次握手失败只跳过这一个连接，继续等下一个。真正结束的
-/// 条件只有三个：配对成功、总时限到、用户取消。
-///
-/// 这不会削弱安全性：PAKE 的抗猜测能力本来就不依赖「只允许试一次」，
-/// 而且总时限仍然限制着尝试次数。
+/// 屏幕上给用户照着输入的地址。
+fn shown_addr(ip: Option<std::net::IpAddr>, port: u16) -> String {
+    match ip {
+        Some(ip) if port == omy_net::pairing::PAIR_PORT => ip.to_string(),
+        Some(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        None => format!(":{port}"),
+    }
+}
+
+/// 等对方连入并完成配对握手。限时、限猜错次数都在
+/// [`omy_net::handshake::host_pairing`]，与命令行共用。
 async fn wait_for_peer(
     listener: &tokio::net::TcpListener,
     session: &DeviceSession,
     pin: &str,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<omy_net::handshake::PairedDevice, DeviceError> {
-    // 配对必须限时：一直挂着等于把 PIN 的有效期无限延长，
-    // 而 6 位数字只有一百万种可能
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    let mut cancel = cancel;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(DeviceError::PairFailed);
+    let (keypair, name) = session.read(identity)?;
+    tokio::select! {
+        r = omy_net::handshake::host_pairing(listener, pin, Arc::new(keypair), &name, Duration::from_secs(120)) => {
+            r.map_err(|e| match e {
+                omy_net::NetError::PinExhausted => DeviceError::PinExhausted,
+                omy_net::NetError::Timeout => DeviceError::PairTimeout,
+                _ => DeviceError::PairFailed,
+            })
         }
-
-        let accept = tokio::time::timeout(remaining, listener.accept());
-        let (mut sock, _) = tokio::select! {
-            r = accept => match r {
-                Err(_) => return Err(DeviceError::PairFailed), // 到点了
-                Ok(Err(_)) => continue,                        // accept 出错，接着等
-                Ok(Ok(pair)) => pair,
-            },
-            _ = &mut cancel => return Err(DeviceError::Cancelled),
-        };
-
-        // keypair 与 device_name 要在同一次 read 里取出——分两次的话，
-        // 中间可能被 close() 掉，第二次就拿不到了
-        let (keypair, name) = session.read(|s| {
-            (
-                omy_net::channel::StaticKeypair::from_parts(
-                    s.public_key().to_vec(),
-                    s.keypair().private_bytes().to_vec(),
-                ),
-                s.device_name().to_owned(),
-            )
-        })?;
-
-        // 单次握手也要限时：对方连上后不说话会一直占着这一轮
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(20),
-            omy_net::handshake::pair_over(
-                &mut sock,
-                pin,
-                omy_net::pairing::Role::Responder,
-                &keypair,
-                &name,
-            ),
-        )
-        .await;
-
-        match attempt {
-            Ok(Ok(device)) => return Ok(device),
-            // 握手失败或超时：这个连接不算数，继续等真正的对端
-            Ok(Err(_)) | Err(_) => continue,
-        }
+        _ = cancel => Err(DeviceError::Cancelled),
     }
+}
+
+/// 本机的握手身份与名称，要在同一次 `read` 里取：分两次的话，中间可能被
+/// `close()` 掉。
+fn identity(s: &omy_net::store::Store) -> (omy_net::channel::StaticKeypair, String) {
+    let kp = omy_net::channel::StaticKeypair::from_parts(
+        s.public_key().to_vec(),
+        s.keypair().private_bytes().to_vec(),
+    );
+    (kp, s.device_name().to_owned())
 }
 
 /// 主动连接对方完成配对。
@@ -410,15 +375,8 @@ pub async fn pair_connect(
 
     task.set(PairPhase::Handshaking);
 
-    let (keypair, name) = session.read(|s| {
-        (
-            omy_net::channel::StaticKeypair::from_parts(
-                s.public_key().to_vec(),
-                s.keypair().private_bytes().to_vec(),
-            ),
-            s.device_name().to_owned(),
-        )
-    })?;
+    let (keypair, name) = session.read(identity)?;
+    let addr = omy_net::pairing::peer_addr(&addr);
 
     let outcome = async {
         // 连不上和握手失败要分开报：前者是地址或网络的问题，
@@ -603,12 +561,23 @@ mod tests {
         assert!(st.dir.is_none(), "未运行时不该泄露目录");
     }
 
+    #[test]
+    fn shown_address_can_be_typed_back_in() {
+        // 不这样会怎样：用户照着屏幕输入，却因为少了端口连不上
+        let ip = Some(std::net::IpAddr::from([192, 168, 1, 5]));
+        for port in [omy_net::pairing::PAIR_PORT, 50_000] {
+            let shown = shown_addr(ip, port);
+            assert_eq!(omy_net::pairing::peer_addr(&shown), format!("192.168.1.5:{port}"));
+        }
+        assert_eq!(shown_addr(ip, omy_net::pairing::PAIR_PORT), "192.168.1.5", "默认端口不必让人输");
+    }
+
     /// 阶段序列化必须带 `phase` 标签，前端靠它分支。
     #[test]
     fn phase_serializes_with_tag() {
         let j = serde_json::to_string(&PairPhase::Waiting {
             pin: String::from("123456"),
-            port: 5000,
+            addr: String::from("192.168.1.5"),
         })
         .unwrap();
         assert!(j.contains(r#""phase":"waiting""#), "实得 {j}");
@@ -633,7 +602,7 @@ mod tests {
         let p = PairTask::new();
         p.set(PairPhase::Waiting {
             pin: String::from("000000"),
-            port: 1,
+            addr: String::new(),
         });
         assert!(p.is_busy());
 
@@ -659,7 +628,7 @@ mod tests {
         let p = PairTask::new();
         p.set(PairPhase::Waiting {
             pin: String::from("123456"),
-            port: 1,
+            addr: String::new(),
         });
         p.cancel();
         assert!(matches!(p.phase(), PairPhase::Idle));
@@ -676,7 +645,7 @@ mod tests {
         let s = DeviceSession::new();
         p.set(PairPhase::Waiting {
             pin: String::from("123456"),
-            port: 1,
+            addr: String::new(),
         });
         p.cancel();
         assert!(matches!(p.phase(), PairPhase::Idle));
