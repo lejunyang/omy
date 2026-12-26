@@ -366,16 +366,21 @@ crates.io 发布走名为 **`crates-io`** 的 environment，首次发布前需�
    `crates-io`；
 2. （可选但推荐）勾选 **Required reviewers**，把自己加为审批人——上传前
    流水线会暂停等人确认，对一个发出去删不掉的动作值得有这道闸门；
-3. 在该环境的 **Environment secrets** 里加：
+3. 不用配 token。每个包在 crates.io 的 **Settings → Trusted Publishing** 里登记
+   下面这四项，流水线上传前凭它换一个 30 分钟有效的临时 token：
 
-| Secret 名 | 值 |
+| 栏目 | 填 |
 |---|---|
-| `CARGO_REGISTRY_TOKEN` | crates.io → Account Settings → API Tokens 生成的 token（publish-new 权限） |
+| Repository owner | `lejunyang` |
+| Repository name | `omy` |
+| Workflow filename | `release.yml` |
+| Environment | `crates-io` |
 
-配在仓库级 Secrets 工作流也能读到，但放在 environment 里才能配合
-required reviewers。环境名拼错不会报错，只会读到空 secret，所以
-publish 的第一步就显式检查 token 非空（`--dry-run` 不查 token，缺它时
-会一路绿灯到真上传才失败，而那时可能已发出一部分包）。
+现有 8 个包都登记过了。改了工作流文件名或环境名，要去 crates.io 一起改，
+否则换不到 token，一个包都不会发出去。
+
+**新增的包不能从流水线首发**：crates.io 上还没有的包没法登记。先在本地用
+普通 token（publish-new 权限）发一次，再去登记，以后就走流水线。
 
 `GITHUB_TOKEN` 由 Actions 自动提供（Release 的 `contents: write` 权限），
 不需要额外配置。
